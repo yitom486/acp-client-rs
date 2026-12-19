@@ -4,7 +4,7 @@ TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统�
 
 ## 最小接入
 
-原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。建议新接入锁定 `647fc4c19b514cd28b0927abd952970123e1c035`，包含 ACP 待审交互失效、模型目录刷新与 Codex 轮次核对。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。建议新接入锁定 `edb3ee42a664b28f150ee5138dc3d42eab27606d`，包含 ACP 待审交互失效、模型目录刷新、Codex 轮次核对、文件变更回调和 Claude 任务快照。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
 
 ```toml
 [dependencies]
@@ -12,7 +12,7 @@ acp-client = { path = "../acp-client", default-features = false, features = ["ru
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 ```
 
-推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "647fc4c19b514cd28b0927abd952970123e1c035"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
+推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "edb3ee42a664b28f150ee5138dc3d42eab27606d"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
 
 [可编译的双会话示例](../examples/turnforge.rs)展示了流式输出、延后提交 B、等待 A/B 各自的结果和清理。下面是一轮的核心调用，假设已在 Tokio 本地执行器中取得 `program: &Path` 和 `cwd: &Path`，两者均为可信绝对路径。
 
@@ -108,12 +108,12 @@ Codex 和 Pi 的空闲会话可显式调用 `session.refresh_model_ids().await` 
 | 当前模型与切换 | ✅ 快照 `model` / `model_choices`，`model_ids`、`select_model` | Pi 用 provider/model，Codex 使用默认推理强度，ACP 需唯一模型配置项。 |
 | 推理等级 | 🟡 `thinking` / `thinking_choices`、`set_thinking` | Claude 为十进制 token 预算，Pi 用等级，Codex 依模型目录，ACP 按 ThoughtLevel。没有目录时不编造候选。 |
 | 模式、配置 | 🟡 快照 `mode` / `mode_choices` / `config`，`Session::set_mode`、`Session::set_config_option`，组方法首参为 `&id` | 仅空闲 ACP 会话。模式优先使用配置项，旧协议走 session/set_mode。其他协议返回 MethodNotFound，沙箱按原生配置。 |
-| Slash Commands | 🟡 `command_names`、`Session::wait_for_command_names` | 等待首份目录仅用于 ACP。Claude / Pi 走原生目录。Codex Skills 不等于命令。 |
+| Slash Commands | 🟡 `command_names`、`Session::wait_for_command_names` | 等待首份目录仅用于 ACP。Claude 使用初始化目录和 `commands_changed`，Pi 主动查询。Codex Skills 不等于命令。 |
 | 有序多模态 | 🟡 `PromptRequest::new(id, blocks)` | 原顺序校验。ACP 按声明接受图片、音频、嵌入资源和资源链接。Codex 图片、音频核实模型。Claude 文本与图片，Pi 要求非空文本在图片前。 |
 | 任意本地文件路径 | ❌ `Feature::File` | 不自动读取、上传或重排文件。宿主授权后按模型能力构造资源或媒体块。 |
 | MCP、发现及撤销 | 🟡 SDK 请求中的 MCP 配置、`require_mcp_tool`、`ensure_mcp`、`McpMonitor::discovered_tools` / `revoke` | ACP 的 monitor_mcp 由宿主登记已认证传输发现的工具并持有 McpConnection，Codex 走原生检查。按[绑定规范](bindings.md)验证，不能从握手推断某个工具就绪。 |
 | Skills | 🟡 Codex `Conversation::skills(force_reload)`、`SessionEvent::SkillsChanged` | 当前工作区目录摘要，保留启用状态及错误数量。 |
-| 公开的后台活动 | 🟡 `subscribe`、`children` | 保留最近活跃的 256 个子 ID。没有通用后台任务控制、完整历史或自动接管。 |
+| 公开的后台活动 | 🟡 `subscribe`、`children`、`tasks` | 子会话和 Claude 任务各自保留最近 256 个标识。没有通用后台任务控制、完整历史或自动接管。 |
 | 原生 Code Mode、PTC | ❌ `Feature::CodeMode` / `Ptc` | 当前绑定没有可验证的调用入口。⚪ 可选 Code Mode 和调度由 TurnForge 负责。 |
 
 ## 动态并发与统一轮次
@@ -191,12 +191,31 @@ Linux 实测 Codex 0.178.0 在第一条用户消息前尚未创建可读历史�
 | --- | --- |
 | ✅ 正文和结构化更新 | 提交前注册 `on_update`，在同步回调中按 SessionNotification.session_id 接收 AgentMessageChunk、可用的工具、计划和配置更新。不经过可丢失的广播。回调须快速接收并自行保存，断线后没有通用补发，最终结果不含完整正文。 |
 | ✅ 最终结果、错误、中断 | 等待每个 `TurnFuture`，配合 `TurnHandle::snapshot`。没有持久回执，丢弃 future 不保证远端中断。 |
-| 🟡 工具与命令 | ACP `Conversation::on_tool_event`，Codex `Config::with_tool_events` 保留可用的 item / tool ID、线程、轮次、名称、状态、进度、输出和补丁计数。失败看终态 status，退出码仅在收到对应 ShellExit 时可用。通用事件不保证原始参数或完整输出。 |
+| 🟡 工具与命令 | ACP `Conversation::on_tool_event`，Codex `Config::with_tool_events` 保留可用的 item / tool ID、线程、轮次、名称、状态、进度、输出和补丁计数。Claude `tool_progress` 与 Pi `tool_execution_update` 映射到 `on_update` 的 ToolCallUpdate 和广播 Tool，保留原 ID，省略工具参数与部分输出。失败看终态 status，退出码仅在收到对应 ShellExit 时可用。 |
+| 🟡 逐工具文件变更 | 标准 ACP 可选 `ClientServices::on_tool_diffs`，Codex 可选 `Config::with_turn_details` 的 `Detail::FileChanges`。文件正文与路径只交给显式开启的专用回调。 |
 | 🟡 思考摘要、原生 Diff、交互 ID | Codex `Config::with_turn_details` 只交付匹配的 thread / turn，`Detail::Summary` 是公开摘要增量，`Diff` 是整轮替换快照，`Interaction` 保留匹配的原始 RPC ID。不要将补丁、正文和交互内容写入通用日志。 |
 | 🟡 进度、重试、子任务、配置、用量 | `subscribe()` 或组 `subscribe(&id)` 的 [SessionEvent](../src/adapters/events.rs) 广播容量为 64，慢读者可收到 Lagged。用 children、capabilities、usage_snapshot、账户和目录查询刷新当前状态。无法由快照重建全部增量、工具输出或重试顺序。 |
 | ✅ 审批和输入 | 专用回调直接等待宿主决定。每个请求使用独立的一次性应答通道，绑定租约、连接代次、会话、轮次和可选原生交互 ID。UI 在应答接收端关闭后丢弃迟到结果，不能交给下一次请求。 |
 
 在组首次打开前通过 `with_acp_services`、`with_codex_config`、`with_native_tools` 工厂为每个会话创建独立回调。工厂本身不接收远端 ID，可在创建时捕获独立的宿主标识，再关联打开结果。共享连接无法归属到会话的扩展不应跨会话路由，改用独立 Session。原生 ID 未提供时保持空缺。
+
+### 文件变更的接收与替换
+
+`Feature::ToolDiffs` 表示当前会话是否安装了专用接收回调。即使可用，智能体也可能不提供变更。回调同步执行，数据只在本次调用期间借用。按连接、会话、轮次及工具 ID 保存，避免把不同会话的同名工具合并。
+
+- 标准 ACP 的 `stdio::ToolDiffSnapshot` 提供 `session_id`、`tool_call_id` 和按原顺序排列的 SDK `Diff` 引用。新增文件可能没有 `old_text`。更新省略 content 时保持原展示，显式替换 content 时以本次差异列表为准，空列表表示清除。SDK 可能忽略无法解析的内容。
+- Codex 的 `Detail::FileChanges` 保留 `item_id` 及每个文件的 `path`、`kind`、`diff`。更新操作可能带 `move_path`。任一项缺少必要字段或操作无法识别时跳过该份列表。单独的 `Detail::Diff` 仍代表整轮补丁。
+- 文件变更可能在工具执行前出现。宿主需要核对工具终态，不能据此判断写盘成功、读取本地路径或自动应用补丁。路径、文件内容和 SDK 元数据都可能含有私密信息。
+
+### Claude 任务和动态命令
+
+通过 `SessionEvent::Task` 接收 `task_started`、`task_updated`、`task_progress` 和 `task_notification`。用 `session.tasks()` 或 `group.tasks(&id)?` 查询当前快照，组内忙碌时也能读取。按会话内的 `task_id` 关联，保留 CLI 实际给出的 `run_id`、`tool_use_id`、`parent_task_id`、任务类型、后台标记和状态。进度计数只反映收到的通知数。开始消息本身没有明确状态时保留空值。已有运行 ID 时忽略更早或没有运行 ID 的通知。旧版始终没有运行 ID 时无法可靠区分重启的任务。
+
+`Feature::TaskActivity` 在首次观察前为 Unknown。组内执行中的能力快照保持轮次开始时的值，轮次结束后重新查询。快照可能落后于远端，库只在调用方驱动协议读取时处理通知。慢订阅者可以重新读取快照，无法恢复已经丢失的中间事件。任务 ID 不能用于恢复原生会话。任务描述、提示词、文件路径和摘要不进入广播。
+
+Claude 的 `api_retry` 发布 `Notice::Retry`，不要因此重发输入。收到新的命令列表时更新 `commands` 与 `compact` 可用性，相同列表不会重复发布 `CommandsChanged`。空列表会撤下旧命令。
+
+### 审批、授权和取消
 
 | 入口 | 审批、授权和取消边界 |
 | --- | --- |
@@ -204,9 +223,9 @@ Linux 实测 Codex 0.178.0 在第一条用户消息前尚未创建可读历史�
 | 🟡 Codex | `Config::with_reviewer`、`with_user_input`、`with_mcp_form`、`with_openai_form`、`with_structured_form`、`with_mcp_url`。在 Config 设置 sandbox，空闲时用 `Conversation::set_approval_policy` 切换审批策略。serverRequest/resolved、轮次结束或取消会废弃未决应答。 |
 | 🟡 Claude | `NativeTools::new` / `with_claude_reviewer` 只审 CLI 发来的 can_use_tool，不更改参数。control_cancel_request、终态或取消后不再发送迟到回答。CLI 可能自行决定工具是否放行。 |
 | ❌ Pi 逐次审批 | 仅预先允许工具清单，无统一逐次审批、结构化提问或沙箱保证。 |
+| ⚪ 跨连接授权与撤销 | 宿主持有授权记录，ACP / Codex 可用 `with_mcp_approval` 在调用时重查。对已授予远端的权限不能假定本地撤销能追溯生效，必要时撤销服务端凭据、断开并重建。 |
 
 ACP 在每轮内按顺序处理宿主请求，等待审批时继续交付正文、配置和终态。轮次结束、取消或断线时释放未完成的回调，未开始的请求不会转交下一轮。对端已经收到的决定及已经执行的工具操作无法撤回。宿主回调必须异步让出执行权，等待用户期间暂停空闲计时，整轮超时仍生效。每轮最多缓冲 32 个待处理的宿主请求，溢出会终止该轮并使本地路由失效。
-| ⚪ 跨连接授权与撤销 | 宿主持有授权记录，ACP / Codex 可用 `with_mcp_approval` 在调用时重查。对已授予远端的权限不能假定本地撤销能追溯生效，必要时撤销服务端凭据、断开并重建。 |
 
 ## 用量与额度
 
