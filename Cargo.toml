@@ -7,8 +7,8 @@ publish = false
 
 [features]
 default = []
-stdio = ["agent-client-protocol/process", "dep:tokio", "dep:futures-util"]
-test-agent = ["stdio", "dep:serde_json"]
+stdio = ["agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
+test-agent = ["stdio"]
 
 [[bin]]
 name = "acp-test-agent"
@@ -17,6 +17,7 @@ required-features = ["test-agent"]
 test = false
 
 [dependencies]
+http = "1"
 serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["macros", "time", "rt"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }

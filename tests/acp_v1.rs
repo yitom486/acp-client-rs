@@ -6,6 +6,21 @@ use agent_client_protocol::{
 };
 use std::time::Duration;
 
+fn servers() -> Vec<McpServer> {
+    vec![
+        McpServer::Stdio(
+            McpServerStdio::new("local", "tool")
+                .args(vec!["--stdio".into()])
+                .env(vec![EnvVariable::new("LANG", "en")]),
+        ),
+        McpServer::Http(
+            McpServerHttp::new("remote", "https://example.test/mcp")
+                .headers(vec![HttpHeader::new("X-Session", "demo")]),
+        ),
+        McpServer::Sse(McpServerSse::new("events", "http://localhost:1234/events")),
+    ]
+}
+
 #[tokio::test]
 async fn official_endpoints_negotiate_and_restore_the_original_session() {
     let agent = Agent
@@ -15,6 +30,7 @@ async fn official_endpoints_negotiate_and_restore_the_original_session() {
                 assert_eq!(req.protocol_version, ProtocolVersion::V1);
                 let sessions = SessionCapabilities::new().resume(SessionResumeCapabilities::new());
                 let caps = AgentCapabilities::new()
+                    .mcp_capabilities(McpCapabilities::new().http(true).sse(true))
                     .load_session(true)
                     .session_capabilities(sessions);
                 reply
@@ -25,27 +41,33 @@ async fn official_endpoints_negotiate_and_restore_the_original_session() {
         .on_receive_request(
             async |req: NewSessionRequest, reply, _| {
                 assert_eq!(req.cwd, std::env::current_dir().unwrap());
-                assert!(req.mcp_servers.is_empty());
+                assert_eq!(req.mcp_servers, servers());
                 reply.respond(NewSessionResponse::new("first"))
             },
             on_receive_request!(),
         )
         .on_receive_request(
-            async |req: ResumeSessionRequest, reply, _| match req.session_id.to_string().as_str() {
-                "first" => reply.respond(ResumeSessionResponse::new()),
-                "legacy" => {
-                    reply.respond_with_error(agent_client_protocol::Error::method_not_found())
+            async |req: ResumeSessionRequest, reply, _| {
+                assert_eq!(req.mcp_servers, servers());
+                match req.session_id.to_string().as_str() {
+                    "first" => reply.respond(ResumeSessionResponse::new()),
+                    "legacy" => {
+                        reply.respond_with_error(agent_client_protocol::Error::method_not_found())
+                    }
+                    "locked" => {
+                        reply.respond_with_error(agent_client_protocol::Error::auth_required())
+                    }
+                    "stop" => {
+                        reply.respond_with_error(agent_client_protocol::Error::request_cancelled())
+                    }
+                    _ => panic!("unexpected id"),
                 }
-                "locked" => reply.respond_with_error(agent_client_protocol::Error::auth_required()),
-                "stop" => {
-                    reply.respond_with_error(agent_client_protocol::Error::request_cancelled())
-                }
-                _ => panic!("unexpected id"),
             },
             on_receive_request!(),
         )
         .on_receive_request(
             async |req: LoadSessionRequest, reply, _| {
+                assert_eq!(req.mcp_servers, servers());
                 assert_eq!(req.session_id.to_string(), "legacy");
                 reply.respond(LoadSessionResponse::new())
             },
@@ -54,7 +76,11 @@ async fn official_endpoints_negotiate_and_restore_the_original_session() {
 
     let exchange = Client.v1().connect_with(agent, async |cx| {
         let cwd = std::env::current_dir().unwrap();
-        let mut backend = AcpV1::initialize(cx).await.unwrap();
+        let mut backend = AcpV1::initialize(cx)
+            .await
+            .unwrap()
+            .with_mcp_servers(servers())
+            .unwrap();
         assert_eq!(
             backend.capabilities(),
             Capabilities {

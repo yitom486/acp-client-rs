@@ -1,4 +1,8 @@
-use super::{Conversation, StopReason, Stream};
+use super::{
+    Conversation, StopReason, Stream,
+    host::{self, CreateElicitationRequest, Host},
+    permissions::{self, Review},
+};
 use crate::{Error, adapters::acp_v1::classify};
 use agent_client_protocol::{
     Agent,
@@ -6,9 +10,8 @@ use agent_client_protocol::{
     v1::{
         ConnectionTo, SessionMessage,
         schema::{
-            CancelNotification, ContentBlock, ContentChunk, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, SessionId, SessionNotification,
-            SessionUpdate,
+            CancelNotification, ContentBlock, ContentChunk, RequestPermissionRequest, SessionId,
+            SessionNotification, SessionUpdate,
         },
     },
 };
@@ -56,7 +59,10 @@ impl Conversation {
             let Some(message) = stream.read_update().now_or_never() else {
                 break;
             };
-            if matches!(decode(message.map_err(classify)?).await?, Event::Done(_)) {
+            if matches!(
+                decode(message.map_err(classify)?, None).await?,
+                Event::Done(_)
+            ) {
                 self.stream = None;
                 return Err(Error::SessionClosed);
             }
@@ -75,7 +81,7 @@ impl Conversation {
                 biased;
                 _ = &mut cancel => break Error::Cancelled,
                 _ = &mut deadline => break Error::TimedOut,
-                event = next(&mut stream) => match event {
+                event = next(&mut stream, Some(&mut self.host)) => match event {
                     Ok(event) => event,
                     Err(error) => {
                         pending.session = None;
@@ -142,7 +148,7 @@ async fn await_cancel(stream: &mut Stream, grace: std::time::Duration) -> Result
         let event = tokio::select! {
             biased;
             _ = &mut deadline => return Err(Error::CancelUnconfirmed),
-            event = next(stream) => event,
+            event = next(stream, None) => event,
         };
         match event {
             Ok(Event::Done(StopReason::Cancelled)) => return Ok(()),
@@ -158,17 +164,21 @@ enum Event {
     Other,
 }
 
-async fn next(stream: &mut Stream) -> Result<Event, Error> {
+async fn next(stream: &mut Stream, host: Option<&mut Host>) -> Result<Event, Error> {
     let connection = stream.connection().clone();
     let message = tokio::select! {
         biased;
         message = stream.read_update() => message.map_err(classify)?,
         _ = connection.incoming_closed() => return Err(Error::Disconnected),
     };
-    decode(message).await
+    tokio::select! {
+        biased;
+        event = decode(message, host) => event,
+        _ = connection.incoming_closed() => Err(Error::Disconnected),
+    }
 }
 
-async fn decode(message: SessionMessage) -> Result<Event, Error> {
+async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Event, Error> {
     let dispatch = match message {
         SessionMessage::PromptResponse(reply) => {
             return match reply.map_err(classify) {
@@ -179,6 +189,18 @@ async fn decode(message: SessionMessage) -> Result<Event, Error> {
         }
         SessionMessage::Message(dispatch) => dispatch,
         _ => return Err(Error::SessionClosed),
+    };
+    let (approvals, forms) = match host {
+        Some(host) => (Some(&mut host.approvals), host.forms.as_ref()),
+        None => (None, None),
+    };
+    let params = match &dispatch {
+        agent_client_protocol::Dispatch::Request(req, _)
+            if req.method() == "session/request_permission" =>
+        {
+            req.params().clone()
+        }
+        _ => serde_json::Value::Null,
     };
     let mut event = Event::Other;
     MatchDispatch::new(dispatch.into_raw())
@@ -193,10 +215,12 @@ async fn decode(message: SessionMessage) -> Result<Event, Error> {
             Ok(())
         })
         .await
-        .if_request(async |_: RequestPermissionRequest, reply| {
-            reply.respond(RequestPermissionResponse::new(
-                RequestPermissionOutcome::Cancelled,
-            ))
+        .if_request(async |request: RequestPermissionRequest, reply| {
+            permissions::respond(approvals, Review { request, params }, reply).await
+        })
+        .await
+        .if_request(async |request: CreateElicitationRequest, reply| {
+            host::form(forms, request, reply).await
         })
         .await
         .otherwise_ignore()

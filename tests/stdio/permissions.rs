@@ -1,0 +1,299 @@
+use super::{assert_released, fixture, limits, trace};
+use acp_client::{
+    Error, OpenMode,
+    adapters::{mcp::*, stdio::*},
+};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use tempfile::tempdir;
+
+fn ask(name: &str, call: &str, n: u32) -> Value {
+    json!({
+        "toolCall":{"toolCallId":call,"name":name,"title":"mcp__math__add","rawInput":{"n":n}},
+        "options":[
+            {"optionId":"always","name":"Always","kind":"allow_always"},
+            {"optionId":"no","name":"No","kind":"reject_once"},
+            {"optionId":"yes","name":"Yes","kind":"allow_once"}
+        ]
+    })
+}
+
+fn local(name: &str) -> McpServer {
+    McpServer::Stdio(McpServerStdio::new(name, "fixture"))
+}
+
+async fn run(
+    policy: Permissions,
+    servers: Vec<McpServer>,
+    requests: &[Value],
+) -> Result<Vec<String>, Error> {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let options = SessionOptions {
+        limits: limits(),
+        permissions: policy,
+        mcp_servers: servers,
+        forms: None,
+    };
+    let result = with_session(
+        fixture(dir, "policy"),
+        dir,
+        OpenMode::New,
+        options,
+        async |chat| {
+            let mut answers = vec![];
+            for request in requests {
+                let mut answer = String::new();
+                assert_eq!(
+                    chat.prompt(&request.to_string(), |s| answer.push_str(s))
+                        .await?,
+                    StopReason::EndTurn
+                );
+                answers.push(answer);
+            }
+            Ok(answers)
+        },
+    )
+    .await;
+    if dir.join("alive").exists() {
+        assert_released(dir).await;
+        if result.is_err() {
+            assert_eq!(trace(dir), ["initialize", "eof"]);
+        }
+    }
+    result
+}
+
+#[tokio::test]
+async fn automatic_mode_never_guesses_or_grants_persistent_access() {
+    let base = ask("read", "a", 1);
+    let mut requests = vec![base.clone()];
+    for (pointer, value) in [
+        ("/kind", json!("question")),
+        ("/toolCall/name", json!(false)),
+        ("/toolCall/providerWarning", json!("needs review")),
+        ("/toolCall/rawInput/question", json!("continue?")),
+        ("/kind", json!("elicitation")),
+        ("/securityWarning", json!({"message":"review"})),
+        ("/nonAutoApprovable", json!(true)),
+        ("/toolCall/name", json!("AskUserQuestion")),
+        ("/toolCall/toolCallId", json!(" ")),
+        ("/toolCall/rawInput/questions", json!([])),
+        ("/options/0/_meta", json!({"warning":true})),
+        ("/options/0/kind", json!("allow_once")),
+        ("/options/0/optionId", json!("yes")),
+        ("/options/2/kind", json!("allow_always")),
+        ("/options/2/optionId", json!(" ")),
+    ] {
+        let mut req = base.clone();
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        req.pointer_mut(parent).unwrap()[field] = value;
+        requests.push(req);
+    }
+    let answers = run(Permissions::new(PermissionMode::Auto), vec![], &requests)
+        .await
+        .unwrap();
+    assert_eq!(answers[0], "yes");
+    assert!(answers[1..].iter().all(|a| a == "cancelled"), "{answers:?}");
+}
+
+#[tokio::test]
+async fn host_reviews_sensitive_extensions_and_must_select_an_offered_id() {
+    let mut req = ask("read", "a", 1);
+    req["securityWarning"] = json!("needs review");
+    let review = Permissions::new(PermissionMode::Auto).with_reviewer(|r| async move {
+        assert_eq!(r.params["securityWarning"], "needs review");
+        assert_eq!(r.request.session_id.to_string(), "fixture-1");
+        Some("no".into())
+    });
+    assert_eq!(run(review, vec![], &[req.clone()]).await.unwrap(), ["no"]);
+    let invalid = Permissions::default().with_reviewer(|_| async { Some("invented".into()) });
+    assert_eq!(run(invalid, vec![], &[req]).await.unwrap(), ["cancelled"]);
+}
+
+#[tokio::test]
+async fn session_remembers_only_same_input_and_options_within_current_connection() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let policy = || {
+        let calls = calls.clone();
+        Permissions::new(PermissionMode::Session).with_reviewer(move |_| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move { Some(if n == 0 { "yes" } else { "no" }.into()) }
+        })
+    };
+    let a = ask("read", "1", 1);
+    let b = ask("read", "2", 1);
+    let c = ask("read", "3", 2);
+    let mut d = ask("read", "4", 1);
+    d["options"][2]["name"] = json!("changed");
+    let mut e = a.clone();
+    e["toolCall"]["rawInput"] = Value::Null;
+    let answers = run(policy(), vec![], &[a.clone(), b, c.clone(), c, d, e])
+        .await
+        .unwrap();
+    assert_eq!(answers, ["yes", "yes", "no", "no", "no", "no"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(run(policy(), vec![], &[a]).await.unwrap(), ["no"]);
+}
+
+#[tokio::test]
+async fn trusted_tools_require_registered_unambiguous_structured_names() {
+    let policy = || {
+        Permissions::default()
+            .trust_tool("math", "add")
+            .trust_tool("math", "more_add")
+    };
+    let requests = [
+        "mcp_math_add",
+        "mcp__math__add",
+        "mcp_other_add",
+        "mcp_math_add_all",
+        "mcp_math_more_add",
+        "read",
+    ]
+    .map(|name| ask(name, "t", 2));
+    let answers = run(policy(), vec![local("math"), local("math_more")], &requests)
+        .await
+        .unwrap();
+    assert_eq!(
+        answers,
+        [
+            "yes",
+            "yes",
+            "cancelled",
+            "cancelled",
+            "cancelled",
+            "cancelled"
+        ]
+    );
+    assert_eq!(run(policy(), vec![], &[]).await, Err(Error::InvalidMcp));
+}
+
+#[tokio::test]
+async fn invalid_servers_and_unadvertised_transports_fail_before_open() {
+    for servers in [
+        vec![local("dup"), local("dup")],
+        vec![local(" ")],
+        vec![McpServer::Stdio(McpServerStdio::new("ok", ""))],
+    ] {
+        assert_eq!(
+            run(Permissions::default(), servers, &[]).await,
+            Err(Error::InvalidMcp)
+        );
+    }
+    for server in [
+        McpServer::Http(McpServerHttp::new("api", "https://example.test")),
+        McpServer::Sse(McpServerSse::new("api", "https://example.test")),
+    ] {
+        assert_eq!(
+            run(Permissions::default(), vec![server], &[]).await,
+            Err(Error::UnsupportedMcp)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_during_host_review_responds_cancelled_without_waiting_on_the_host() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Mutex::new(Some(tx));
+    let permissions = Permissions::default().with_reviewer(move |_| {
+        tx.lock().unwrap().take().unwrap().send(()).unwrap();
+        std::future::pending()
+    });
+    let options = SessionOptions {
+        permissions,
+        limits: limits(),
+        ..SessionOptions::default()
+    };
+    let result = with_session(
+        fixture(dir, "review-cancel"),
+        dir,
+        OpenMode::New,
+        options,
+        async move |chat| {
+            chat.prompt_until(
+                &ask("read", "c", 1).to_string(),
+                async { rx.await.unwrap() },
+                |_| panic!(),
+            )
+            .await
+        },
+    )
+    .await;
+    assert_eq!(result, Err(Error::Cancelled));
+    assert_released(dir).await;
+    assert_eq!(
+        trace(dir),
+        [
+            "initialize",
+            "session/new",
+            "session/prompt",
+            "answer",
+            "session/cancel",
+            "eof"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn forms_are_independent_of_auto_permissions_and_validate_reply_shape() {
+    for mode in ["forms", "no-forms"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let options = SessionOptions {
+            permissions: Permissions::new(PermissionMode::Auto)
+                .with_reviewer(|_| async { panic!("unrelated permission request") }),
+            forms: (mode == "forms").then(|| {
+                FormHandler::new(|req| async move {
+                    match req.message.as_str() {
+                        "valid" => FormAnswer::Submit([("language".into(), "ja".into())].into()),
+                        "decline" => FormAnswer::Decline,
+                        "missing" => FormAnswer::Submit(Default::default()),
+                        "extra" => FormAnswer::Submit(
+                            [
+                                ("language".into(), "ja".into()),
+                                ("unrequested".into(), "value".into()),
+                            ]
+                            .into(),
+                        ),
+                        "wrong" => {
+                            FormAnswer::Submit([("language".into(), Field::Boolean(true))].into())
+                        }
+                        _ => FormAnswer::Cancel,
+                    }
+                })
+            }),
+            limits: limits(),
+            ..SessionOptions::default()
+        };
+        with_session(
+            fixture(dir, mode),
+            dir,
+            OpenMode::New,
+            options,
+            async |chat| {
+                for (input, expected) in [
+                    ("valid", "accept"),
+                    ("decline", "decline"),
+                    ("missing", "cancel"),
+                    ("extra", "cancel"),
+                    ("wrong", "cancel"),
+                    ("dismiss", "cancel"),
+                ] {
+                    let mut answer = String::new();
+                    chat.prompt(input, |s| answer.push_str(s)).await?;
+                    assert_eq!(answer, if mode == "forms" { expected } else { "cancel" });
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_released(dir).await;
+    }
+}

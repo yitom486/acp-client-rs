@@ -1,7 +1,13 @@
 use agent_client_protocol::{
     Agent, ErrorCode,
     schema::ProtocolVersion,
-    v1::{ActiveSession, ConnectionTo, schema::InitializeRequest},
+    v1::{
+        ActiveSession, ConnectionTo,
+        schema::{
+            ClientCapabilities, InitializeRequest, LoadSessionRequest, McpCapabilities, McpServer,
+            NewSessionRequest, ResumeSessionRequest,
+        },
+    },
 };
 use std::path::Path;
 
@@ -15,6 +21,8 @@ use crate::{
 pub struct AcpV1 {
     connection: ConnectionTo<Agent>,
     capabilities: Capabilities,
+    mcp_caps: McpCapabilities,
+    servers: Vec<McpServer>,
     active: Option<ActiveSession<'static, Agent>>,
 }
 
@@ -25,10 +33,27 @@ impl AcpV1 {
         self.active.take()
     }
 
+    /// Attach trusted host descriptors to every subsequent new, resume and load request.
+    /// A descriptor instructs the agent to connect. It does not prove tool availability.
+    pub fn with_mcp_servers(mut self, servers: Vec<McpServer>) -> Result<Self, Error> {
+        super::mcp::validate(&servers, &self.mcp_caps)?;
+        self.servers = servers;
+        Ok(self)
+    }
+
     /// Initialize a fresh connection once. No host file or terminal access is advertised.
     pub async fn initialize(connection: ConnectionTo<Agent>) -> Result<Self, Error> {
+        Self::initialize_with(connection, ClientCapabilities::new()).await
+    }
+
+    pub(super) async fn initialize_with(
+        connection: ConnectionTo<Agent>,
+        capabilities: ClientCapabilities,
+    ) -> Result<Self, Error> {
         let reply = connection
-            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+            .send_request(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
+            )
             .block_task()
             .await
             .map_err(classify)?;
@@ -39,6 +64,8 @@ impl AcpV1 {
         Ok(Self {
             connection,
             active: None,
+            mcp_caps: caps.mcp_capabilities,
+            servers: Vec::new(),
             capabilities: Capabilities {
                 resume: caps.session_capabilities.resume.is_some(),
                 load: caps.load_session,
@@ -57,9 +84,10 @@ impl SessionBackend for AcpV1 {
         // replay history before its RPC completes.
         self.active = None;
         let cx = &self.connection;
+        let servers = self.servers.clone();
         let session = match request {
             Request::New => {
-                cx.build_session(cwd)
+                cx.build_session_from(NewSessionRequest::new(cwd).mcp_servers(servers))
                     .block_task()
                     .start_session()
                     .await
@@ -67,20 +95,24 @@ impl SessionBackend for AcpV1 {
                     .session
             }
             Request::Resume(id) => {
-                cx.resume_session(id.to_owned(), cwd)
-                    .block_task()
-                    .start_session()
-                    .await
-                    .map_err(classify)?
-                    .session
+                cx.resume_session_from(
+                    ResumeSessionRequest::new(id.to_owned(), cwd).mcp_servers(servers),
+                )
+                .block_task()
+                .start_session()
+                .await
+                .map_err(classify)?
+                .session
             }
             Request::Load(id) => {
-                cx.load_session(id.to_owned(), cwd)
-                    .block_task()
-                    .start_session()
-                    .await
-                    .map_err(classify)?
-                    .session
+                cx.load_session_from(
+                    LoadSessionRequest::new(id.to_owned(), cwd).mcp_servers(servers),
+                )
+                .block_task()
+                .start_session()
+                .await
+                .map_err(classify)?
+                .session
             }
         };
         let id = session.session_id().to_string();

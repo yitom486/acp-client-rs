@@ -28,7 +28,34 @@ printf '第一轮\n第二轮\n' | target/debug/examples/stdio "$agent" "$state" 
 printf '第三轮\n' | ACP_RESTORE_ID=fixture-1 target/debug/examples/stdio "$agent" "$state" normal
 ```
 
-[stdio 示例](examples/stdio.rs)把每行输入作为一轮，只将助手文本写到标准输出。打开方式、会话 ID 和停止原因写到标准错误。接入真实 Agent 时，程序会继承宿主环境，可自行联网、读取本地文件或产生模型费用。ACP 工作目录不提供系统隔离。当前客户端对协议内的权限请求一律回复取消。
+[stdio 示例](examples/stdio.rs)把每行输入作为一轮，只将助手文本写到标准输出。打开方式、会话 ID 和停止原因写到标准错误。接入真实 Agent 时，程序会继承宿主环境，可自行联网、读取本地文件或产生模型费用。ACP 工作目录不提供系统隔离。默认取消无人处理的权限请求。
+
+## MCP 与授权
+
+`with_session` 的第四个参数可以传 `Limits` 或 `SessionOptions`。后者支持官方 ACP 的 stdio、HTTP、SSE 描述。每次新建、恢复或加载会话都会携带本次配置，Agent 负责启动或连接服务。只传递允许该 Agent 使用的命令、环境变量和请求头。
+
+```rust
+use acp_client::adapters::{
+    mcp::{McpServer, McpServerStdio},
+    stdio::{Permissions, SessionOptions},
+};
+
+let options = SessionOptions {
+    mcp_servers: vec![McpServer::Stdio(McpServerStdio::new("math", "/opt/tools/calculator"))],
+    permissions: Permissions::default().trust_tool("math", "add"),
+    ..SessionOptions::default()
+};
+```
+
+| 宿主配置 | 当前会话的行为 |
+| --- | --- |
+| `Permissions::default()` | 手动模式。未匹配显式信任规则时咨询 `with_reviewer` 回调，未配置则取消 |
+| `Permissions::new(PermissionMode::Session)` | 重复请求的工具、输入、选项等完全相同，可复用本次连接上已明确批准的一次性选择。重连清空 |
+| `Permissions::new(PermissionMode::Auto)` | 对普通授权请求选择唯一的 `allow_once`。范围包含非 MCP 工具，例如 Agent 的命令执行。只应对可信 Agent 和工作区启用 |
+
+`trust_tool` 接受已配置的服务名与精确工具名，适合仅放行指定工具。自动决策遇到风险提示、未知扩展、交互提问或缺少唯一一次性选项时会交给宿主。全自动模式不会代答用户表单。通过 `SessionOptions.forms` 显式注册 `FormHandler` 才声明支持会话表单。更多细节见[宿主交互设计](docs/architecture.md)。
+
+命令行示例可在 Agent 路径之前重复传入 `--mcp-stdio 名称 可执行路径`。另加 `--auto` 才启用全自动。示例只处理文本批次，不提供交互审批界面。
 
 ## 使用已有连接
 

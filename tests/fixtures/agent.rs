@@ -40,12 +40,22 @@ fn main() {
         match method {
             "$/cancel_request" if mode == "stall-open" => continue,
             "initialize" if mode == "stall-open" => continue,
+            "initialize" if mode == "forms" || mode == "no-forms" => {
+                assert_eq!(
+                    params["clientCapabilities"]["elicitation"]["form"].is_object(),
+                    mode == "forms"
+                );
+                assert!(params["clientCapabilities"]["elicitation"]["url"].is_null());
+                respond(id, json!({"protocolVersion":1,"agentCapabilities":{}}));
+            }
             "initialize" => respond(
                 id,
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
             ),
             "session/new" => {
-                assert!(params["mcpServers"].as_array().is_none_or(Vec::is_empty));
+                if mode != "policy" {
+                    assert!(params["mcpServers"].as_array().is_none_or(Vec::is_empty));
+                }
                 fs::write(dir.join("session"), session).unwrap();
                 respond(id, json!({"sessionId":session}));
             }
@@ -63,6 +73,25 @@ fn main() {
                 assert_eq!(params["sessionId"], session);
                 assert!(pending.is_none());
                 let text = params["prompt"][0]["text"].as_str().unwrap();
+                if mode == "forms" || mode == "no-forms" {
+                    pending = Some(id.clone());
+                    send(
+                        json!({"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{
+                            "sessionId":session,"mode":"form","message":text,
+                            "requestedSchema":{"type":"object","properties":{"language":{"type":"string"}},"required":["language"]}
+                        }}),
+                    );
+                    continue;
+                }
+                if mode == "policy" || mode == "review-cancel" {
+                    let mut request: Value = serde_json::from_str(text).unwrap();
+                    request["sessionId"] = json!(session);
+                    pending = Some(id.clone());
+                    send(
+                        json!({"jsonrpc":"2.0","id":"allow","method":"session/request_permission","params":request}),
+                    );
+                    continue;
+                }
                 match text {
                     "disconnect" => {
                         chunk(session, "agent_message_chunk", "partial");
@@ -112,7 +141,33 @@ fn main() {
                 }
             }
             "answer" => {
+                if id == "form" {
+                    let action = msg["result"]["action"].as_str().unwrap();
+                    if action == "accept" {
+                        assert_eq!(msg["result"]["content"], json!({"language":"ja"}));
+                    } else {
+                        assert!(msg["result"]["content"].is_null());
+                    }
+                    chunk(session, "agent_message_chunk", action);
+                    respond(&pending.take().unwrap(), json!({"stopReason":"end_turn"}));
+                    continue;
+                }
                 assert_eq!(id, "allow");
+                if mode == "policy" {
+                    let outcome = &msg["result"]["outcome"];
+                    let value = match outcome["outcome"].as_str().unwrap() {
+                        "cancelled" => "cancelled",
+                        "selected" => outcome["optionId"].as_str().unwrap(),
+                        _ => panic!("unexpected outcome"),
+                    };
+                    chunk(session, "agent_message_chunk", value);
+                    respond(&pending.take().unwrap(), json!({"stopReason":"end_turn"}));
+                    continue;
+                }
+                if mode == "review-cancel" {
+                    assert_eq!(msg["result"]["outcome"]["outcome"], "cancelled");
+                    continue;
+                }
                 assert_eq!(msg["result"]["outcome"]["outcome"], "cancelled");
                 respond(&pending.take().unwrap(), json!({"stopReason":"refusal"}));
             }

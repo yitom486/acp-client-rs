@@ -59,6 +59,12 @@ pub enum Error {
     /// No compatible restoration method is available.
     #[error("session restoration is unsupported")]
     RestoreUnsupported,
+    /// Malformed, ambiguous or duplicate MCP configuration.
+    #[error("invalid MCP configuration")]
+    InvalidMcp,
+    /// The peer did not advertise the requested MCP transport.
+    #[error("unsupported MCP transport")]
+    UnsupportedMcp,
     /// The peer rejected this RPC method.
     #[error("method not supported")]
     MethodNotFound,

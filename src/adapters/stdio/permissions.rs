@@ -1,0 +1,229 @@
+//! Decisions are scoped to one open conversation, never to an agent process or user.
+use crate::{
+    Error,
+    adapters::mcp::{self, McpServer},
+};
+pub use agent_client_protocol::v1::schema::RequestPermissionRequest;
+use agent_client_protocol::{
+    Responder,
+    v1::schema::{
+        PermissionOptionKind, RequestPermissionOutcome as Outcome,
+        RequestPermissionResponse as Response, SelectedPermissionOutcome,
+    },
+};
+use serde_json::Value;
+use std::{collections::HashSet, future::Future, pin::Pin};
+
+/// Automatic decisions apply only to unambiguous one-time grants.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Consult the host unless an explicit trusted MCP rule matches.
+    #[default]
+    Manual,
+    /// Remember a host-approved, identical request for this live session only.
+    Session,
+    /// Allow ordinary permission requests once, including non-MCP tools.
+    Auto,
+}
+
+/// A host review includes extension data that the typed ACP schema may omit.
+/// Treat all fields as untrusted and potentially sensitive.
+pub struct Review {
+    /// Typed v1 request with the agent's advertised options.
+    pub request: RequestPermissionRequest,
+    /// Original parameters, including dialect warnings and questions.
+    pub params: Value,
+}
+
+type Decision = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
+
+/// Host policy. By default, unanswered permission requests are cancelled.
+#[derive(Default)]
+pub struct Permissions {
+    mode: PermissionMode,
+    trusted: HashSet<(String, String)>,
+    reviewer: Option<Box<dyn Fn(Review) -> Decision + Send + Sync>>,
+}
+
+impl Permissions {
+    /// Start with a mode and no trusted rules or reviewer.
+    pub fn new(mode: PermissionMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
+    /// Trust one exact tool on a server supplied to this session.
+    /// The peer must provide a structured, unambiguous MCP tool name.
+    pub fn trust_tool(mut self, server: impl Into<String>, tool: impl Into<String>) -> Self {
+        self.trusted.insert((server.into(), tool.into()));
+        self
+    }
+
+    /// Review requests without an automatic decision. Return an advertised option ID
+    /// or None to cancel. The future is dropped if the turn or request is cancelled.
+    pub fn with_reviewer<F, Fut>(mut self, review: F) -> Self
+    where
+        F: Fn(Review) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Option<String>> + Send + 'static,
+    {
+        self.reviewer = Some(Box::new(move |r| Box::pin(review(r))));
+        self
+    }
+}
+
+pub(super) struct Approvals {
+    policy: Permissions,
+    servers: Vec<String>,
+    remembered: HashSet<String>,
+}
+
+impl Approvals {
+    pub(super) fn new(policy: Permissions, servers: &[McpServer]) -> Result<Self, Error> {
+        let servers = servers
+            .iter()
+            .map(|s| mcp::name(s).map(str::to_owned))
+            .collect::<Result<Vec<_>, _>>()?;
+        if policy.trusted.iter().any(|(s, t)| {
+            !servers.contains(s)
+                || t.is_empty()
+                || t.contains(char::is_whitespace)
+                || t.contains(char::is_control)
+                || t == "*"
+        }) {
+            return Err(Error::InvalidMcp);
+        }
+        Ok(Self {
+            policy,
+            servers,
+            remembered: HashSet::new(),
+        })
+    }
+
+    // Both common MCP prefixes may collide when server names contain underscores.
+    // Reject every ambiguous match, even if only one of the servers is trusted.
+    fn trusted(&self, name: &str) -> bool {
+        if self.policy.trusted.is_empty() {
+            return false;
+        }
+        let mut matched = None;
+        for server in &self.servers {
+            for prefix in [format!("mcp_{server}_"), format!("mcp__{server}__")] {
+                if let Some(tool) = name.strip_prefix(&prefix) {
+                    if matched.is_some() || tool.is_empty() {
+                        return false;
+                    }
+                    matched = Some((server.clone(), tool.to_owned()));
+                }
+            }
+        }
+        matched.is_some_and(|pair| self.policy.trusted.contains(&pair))
+    }
+
+    async fn choose(&self, review: Review) -> Option<(String, Option<String>)> {
+        let request = &review.request;
+        let mut ids = HashSet::new();
+        for o in &request.options {
+            let id = o.option_id.to_string();
+            if id.trim().is_empty() || !ids.insert(id) {
+                return None;
+            }
+        }
+        if ids.is_empty() || request.tool_call.tool_call_id.to_string().trim().is_empty() {
+            return None;
+        }
+        let mut allows = request
+            .options
+            .iter()
+            .filter(|o| o.kind == PermissionOptionKind::AllowOnce);
+        let once = allows
+            .next()
+            .filter(|_| allows.next().is_none() && ordinary(&review))
+            .map(|o| o.option_id.to_string());
+        let mut remember = None;
+        if let Some(id) = &once {
+            let call = &request.tool_call.fields;
+            let name = call.name.as_deref().unwrap_or_default();
+            if self.policy.mode == PermissionMode::Auto || self.trusted(name) {
+                return Some((id.clone(), None));
+            }
+            if self.policy.mode == PermissionMode::Session
+                && !name.trim().is_empty()
+                && call.raw_input.is_some()
+            {
+                let mut params = review.params.clone();
+                params["toolCall"].as_object_mut()?.remove("toolCallId");
+                let key = serde_json::to_string(&params).ok()?;
+                if key.len() <= 4096 {
+                    if self.remembered.contains(&key) {
+                        return Some((id.clone(), None));
+                    }
+                    remember = Some(key);
+                }
+            }
+        }
+        let id = self.policy.reviewer.as_ref()?(review).await?;
+        if !ids.contains(&id) {
+            return None;
+        }
+        if once.as_ref() != Some(&id) {
+            remember = None;
+        }
+        Some((id, remember))
+    }
+}
+
+// Unknown extension fields, questions and security metadata need host review.
+// Never infer the identity of a trusted tool from a human-readable title.
+fn ordinary(review: &Review) -> bool {
+    let params = &review.params;
+    let call = &params["toolCall"];
+    if params.get("kind").is_some_and(|v| v != "permission")
+        || params.get("nonAutoApprovable").is_some_and(|v| v != false)
+        || !params["securityWarning"].is_null()
+        || call["rawInput"].get("questions").is_some()
+        || call["rawInput"].get("question").is_some()
+        || matches!(
+            call["name"].as_str(),
+            Some("AskUserQuestion" | "ask_user_question" | "ask_user" | "question")
+        )
+        || review.request.meta.is_some()
+        || review.request.tool_call.meta.is_some()
+        || review.request.options.iter().any(|o| o.meta.is_some())
+    {
+        return false;
+    }
+    // The SDK is deliberately permissive on decode. If a field was lost or
+    // normalized (including unrecognized security extensions), consult the host.
+    let Ok(mut standard) = serde_json::to_value(&review.request) else {
+        return false;
+    };
+    for key in ["kind", "nonAutoApprovable", "securityWarning"] {
+        if let Some(value) = params.get(key) {
+            standard[key] = value.clone();
+        }
+    }
+    standard == *params
+}
+
+pub(super) async fn respond(
+    approvals: Option<&mut Approvals>,
+    review: Review,
+    reply: Responder<Response>,
+) -> Result<(), agent_client_protocol::Error> {
+    let key = super::host::answer(reply, Response::new(Outcome::Cancelled), async {
+        let (id, key) = approvals.as_deref()?.choose(review).await?;
+        Some((
+            Response::new(Outcome::Selected(SelectedPermissionOutcome::new(id))),
+            key,
+        ))
+    })
+    .await?;
+    if let (Some(state), Some(key)) = (approvals, key.flatten())
+        && state.remembered.len() < 128
+    {
+        state.remembered.insert(key);
+    }
+    Ok(())
+}

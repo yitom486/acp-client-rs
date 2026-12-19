@@ -1,5 +1,8 @@
 #![cfg(feature = "test-agent")]
 
+#[path = "stdio/permissions.rs"]
+mod permissions;
+
 use acp_client::{
     Error, Method, OpenMode,
     adapters::stdio::{AcpAgentConfig, Limits, StopReason, with_session},
