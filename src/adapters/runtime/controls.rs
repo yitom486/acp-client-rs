@@ -193,6 +193,14 @@ impl Session {
             _ => Err(Error::MethodNotFound),
         }
     }
+    /// Ask Pi to compact with explicit instructions. Observe the summary via on_update.
+    /// Other backends reject this request rather than discarding the instructions.
+    pub async fn compact_with_instructions(&mut self, instructions: &str) -> Result<(), Error> {
+        match &mut self.0 {
+            Backend::Native(c) if c.pi => c.compact(Some(instructions)).await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
     /// Request compaction. Codex returns the confirmed turn ID. An advertised /compact
     /// command ending normally confirms the command turn, not how much history was saved.
     pub async fn compact(&mut self) -> Result<Option<String>, Error> {
@@ -223,7 +231,7 @@ impl Session {
                 }
                 Ok(None)
             }
-            Backend::Native(c) => c.compact().await.map(|()| None),
+            Backend::Native(c) => c.compact(None).await.map(|()| None),
         }
     }
     /// Close the remote session without deleting it.

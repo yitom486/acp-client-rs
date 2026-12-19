@@ -10,7 +10,9 @@ use crate::{
     ports::{Request, SessionBackend},
 };
 use crate::{adapters::events::Events, prompt::ContentBlock};
-use agent_client_protocol::v1::schema::{StopReason, Usage};
+use agent_client_protocol::v1::schema::{
+    CompactionStatus, CompactionUpdate, SessionUpdate, StopReason, Usage,
+};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio::time::timeout;
@@ -208,28 +210,14 @@ impl<F: FnMut(&str)> Output<F> {
             .publish(crate::adapters::events::SessionEvent::Notice(notice));
     }
 
-    pub(super) fn compacting(
-        &mut self,
-        status: agent_client_protocol::v1::schema::CompactionStatus,
-    ) {
-        use crate::adapters::events::Notice;
-        use agent_client_protocol::v1::schema::{
-            CompactionStatus, CompactionUpdate, SessionUpdate,
-        };
+    pub(super) fn compacting(&mut self, status: CompactionStatus) {
         let id = self
             .compaction
-            .get_or_insert_with(|| Uuid::new_v4().to_string())
-            .clone();
-        self.events
-            .update(|| SessionUpdate::CompactionUpdate(CompactionUpdate::new(id, status.clone())));
+            .get_or_insert_with(|| Uuid::new_v4().to_string());
+        publish_compaction(&self.events, id, status.clone(), None);
         if status != CompactionStatus::InProgress {
             self.compaction = None;
         }
-        self.notice(match status {
-            CompactionStatus::InProgress => Notice::Compacting,
-            CompactionStatus::Completed => Notice::Compacted,
-            _ => Notice::CompactionFailed,
-        });
     }
     pub(super) fn text(&mut self, text: &str) -> Result<(), Error> {
         self.remaining = self
@@ -248,6 +236,22 @@ impl<F: FnMut(&str)> Output<F> {
             msg=process.read()=>msg,
         }
     }
+}
+
+fn publish_compaction(events: &Events, id: &str, status: CompactionStatus, summary: Option<&str>) {
+    use crate::adapters::events::{Notice, SessionEvent};
+    events.update(|| {
+        let mut update = CompactionUpdate::new(id.to_owned(), status.clone());
+        if let Some(text) = summary {
+            update = update.summary(vec![ContentBlock::from(text.to_owned())]);
+        }
+        SessionUpdate::CompactionUpdate(update)
+    });
+    events.publish(SessionEvent::Notice(match status {
+        CompactionStatus::InProgress => Notice::Compacting,
+        CompactionStatus::Completed => Notice::Compacted,
+        _ => Notice::CompactionFailed,
+    }));
 }
 
 pub(super) enum InputFrame<'a> {
@@ -466,12 +470,37 @@ impl Chat {
             .publish(crate::adapters::events::SessionEvent::ConfigChanged);
         Ok(())
     }
-    pub async fn compact(&mut self) -> Result<(), Error> {
+    pub async fn compact(&mut self, instructions: Option<&str>) -> Result<(), Error> {
         if !self.pi {
             return Err(Error::MethodNotFound);
         }
-        self.control("compact", json!({})).await?;
-        Ok(())
+        if self.process.is_none() {
+            return Err(Error::SessionClosed);
+        }
+        let params = match instructions {
+            Some(text) if text.trim().is_empty() => return Err(Error::Configuration),
+            Some(text) if text.len() > crate::prompt::MAX_INPUT_BYTES => {
+                return Err(Error::InputLimit);
+            }
+            Some(text) => json!({"customInstructions":text}),
+            None => json!({}),
+        };
+        let id = Uuid::new_v4().to_string();
+        publish_compaction(&self.events, &id, CompactionStatus::InProgress, None);
+        let result = self.control("compact", params).await;
+        match result {
+            Ok(data) => {
+                let summary = data["summary"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= self.limits.text_bytes);
+                publish_compaction(&self.events, &id, CompactionStatus::Completed, summary);
+                Ok(())
+            }
+            Err(e) => {
+                publish_compaction(&self.events, &id, CompactionStatus::Failed, None);
+                Err(e)
+            }
+        }
     }
 }
 

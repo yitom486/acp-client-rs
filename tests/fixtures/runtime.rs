@@ -320,7 +320,16 @@ fn pi(msg: &Value) {
                 assert_eq!(msg["level"], "high");
                 json!({})
             }
-            "compact" => json!({}),
+            "compact" => match msg.get("customInstructions") {
+                None => json!({}),
+                Some(text) if text == "preserve tests" => json!({"summary":"kept tests"}),
+                Some(text) if text == "fail" => {
+                    return send(
+                        json!({"type":"response","id":id,"command":"compact","success":false,"error":"sensitive"}),
+                    );
+                }
+                _ => panic!("unexpected compaction instructions"),
+            },
             "steer" => {
                 if msg["message"] == "image" {
                     assert_eq!(

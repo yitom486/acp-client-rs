@@ -905,3 +905,55 @@ async fn missing_command_announcement_is_optional_and_does_not_close_the_session
     chat.prompt("still open", |_| {}).await.unwrap();
     chat.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn pi_manual_compaction_reports_scoped_progress_and_summary() {
+    use agent_client_protocol::v1::schema::{CompactionStatus, SessionUpdate};
+    let dir = tempdir().unwrap();
+    let mut chat = launch("pi").open(dir.path(), OpenMode::New).await.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    chat.on_update(move |note| {
+        let SessionUpdate::CompactionUpdate(update) = note.update else {
+            panic!("unexpected update")
+        };
+        tx.send(update).unwrap();
+    });
+    assert_eq!(
+        chat.compact_with_instructions("  ").await,
+        Err(Error::Configuration)
+    );
+    assert!(rx.try_recv().is_err());
+    chat.compact_with_instructions("preserve tests")
+        .await
+        .unwrap();
+    let start = rx.try_recv().unwrap();
+    let done = rx.try_recv().unwrap();
+    assert_eq!(start.status, CompactionStatus::InProgress);
+    assert_eq!(done.status, CompactionStatus::Completed);
+    assert_eq!(start.compaction_id, done.compaction_id);
+    assert_eq!(
+        serde_json::to_value(&done).unwrap()["summary"][0]["text"],
+        "kept tests"
+    );
+    assert_eq!(
+        chat.compact_with_instructions("fail").await,
+        Err(Error::TurnFailed)
+    );
+    let second = rx.try_recv().unwrap();
+    let failed = rx.try_recv().unwrap();
+    assert_ne!(done.compaction_id, second.compaction_id);
+    assert_eq!(second.compaction_id, failed.compaction_id);
+    assert_eq!(failed.status, CompactionStatus::Failed);
+    assert!(serde_json::to_value(failed).unwrap().get("error").is_none());
+    assert!(rx.try_recv().is_err());
+    chat.disconnect().await.unwrap();
+    let mut other = launch("claude")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    assert_eq!(
+        other.compact_with_instructions("preserve tests").await,
+        Err(Error::MethodNotFound)
+    );
+    other.disconnect().await.unwrap();
+}
