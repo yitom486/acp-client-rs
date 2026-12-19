@@ -1,0 +1,153 @@
+use super::Limits;
+use crate::{
+    Error,
+    adapters::mcp::{self, McpServer},
+};
+use agent_client_protocol::v1::schema::McpCapabilities;
+use serde_json::{Map, Value, json};
+use std::{
+    collections::HashSet,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
+
+/// Workspace access requested from Codex. No unrestricted mode is selected implicitly.
+#[derive(Default, Clone, Copy)]
+pub enum Sandbox {
+    /// Request a read-only workspace.
+    #[default]
+    ReadOnly,
+    /// Permit writes under Codex's workspace policy.
+    WorkspaceWrite,
+}
+
+/// A single native request, scoped to the running thread and turn.
+/// The parameters can contain sensitive workspace data.
+pub struct Approval {
+    /// Command or file change approval method.
+    pub method: String,
+    /// Full App Server parameters.
+    pub params: Value,
+}
+type Reviewer = Box<dyn Fn(Approval) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Native Codex approval behavior, independent of the sandbox.
+#[derive(Default)]
+pub enum ApprovalPolicy {
+    /// Ask on demand and decline when there is no host reviewer.
+    #[default]
+    OnRequest,
+    /// Run without asking the host for sandbox exceptions.
+    Never,
+}
+
+/// Trusted process and thread settings. Authentication belongs to the local CLI.
+pub struct Config {
+    /// Executable started directly with app-server --listen stdio://.
+    pub program: PathBuf,
+    /// Optional model for both new and resumed threads.
+    pub model: Option<String>,
+    /// Optional native reasoning effort for every prompt.
+    pub effort: Option<String>,
+    /// File access policy.
+    pub sandbox: Sandbox,
+    /// Whether Codex may ask for approval.
+    pub approval: ApprovalPolicy,
+    /// Optional native stdio and HTTP MCP overrides.
+    pub mcp_servers: Vec<McpServer>,
+    /// Setup, turn, output and cancellation limits.
+    pub limits: Limits,
+    pub(super) reviewer: Option<Reviewer>,
+    trusted: HashSet<(String, String)>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            program: "codex".into(),
+            model: None,
+            effort: None,
+            sandbox: Sandbox::default(),
+            approval: ApprovalPolicy::default(),
+            mcp_servers: vec![],
+            limits: Limits::default(),
+            reviewer: None,
+            trusted: HashSet::new(),
+        }
+    }
+}
+impl Config {
+    /// Configure native automatic approval for one exact tool of an explicitly
+    /// supplied MCP server. This applies on every invocation in this thread.
+    pub fn trust_tool(mut self, server: impl Into<String>, tool: impl Into<String>) -> Self {
+        self.trusted.insert((server.into(), tool.into()));
+        self
+    }
+
+    /// Consult a host for a single command or file change. True grants this call only.
+    pub fn with_reviewer<F, Fut>(mut self, review: F) -> Self
+    where
+        F: Fn(Approval) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        self.reviewer = Some(Box::new(move |r| Box::pin(review(r))));
+        self
+    }
+
+    pub(super) fn thread_params(&self, cwd: &Path) -> Result<Value, Error> {
+        if cwd.to_str().is_none()
+            || [&self.model, &self.effort]
+                .into_iter()
+                .flatten()
+                .any(|s| s.trim().is_empty())
+        {
+            return Err(Error::Configuration);
+        }
+        let sandbox = match self.sandbox {
+            Sandbox::ReadOnly => "read-only",
+            Sandbox::WorkspaceWrite => "workspace-write",
+        };
+        let policy = match self.approval {
+            ApprovalPolicy::Never => "never",
+            ApprovalPolicy::OnRequest => "on-request",
+        };
+        let mut params = json!({"cwd":cwd,"sandbox":sandbox,"approvalPolicy":policy});
+        if let Some(model) = &self.model {
+            params["model"] = json!(model);
+        }
+        mcp::validate_rules(&self.mcp_servers, &self.trusted)?;
+        if !self.mcp_servers.is_empty() {
+            mcp::validate(&self.mcp_servers, &McpCapabilities::new().http(true))?;
+            let mut servers = Map::new();
+            for server in &self.mcp_servers {
+                let settings = match server {
+                    McpServer::Stdio(s) => {
+                        let env: Map<_, _> = s
+                            .env
+                            .iter()
+                            .map(|e| (e.name.clone(), json!(e.value)))
+                            .collect();
+                        json!({"command":s.command,"args":s.args,"env":env})
+                    }
+                    McpServer::Http(s) => {
+                        let headers: Map<_, _> = s
+                            .headers
+                            .iter()
+                            .map(|h| (h.name.clone(), json!(h.value)))
+                            .collect();
+                        json!({"url":s.url,"http_headers":headers})
+                    }
+                    _ => return Err(Error::UnsupportedMcp),
+                };
+                servers.insert(mcp::name(server)?.to_owned(), settings);
+            }
+            for (server, tool) in &self.trusted {
+                let entry = servers.get_mut(server).ok_or(Error::InvalidMcp)?;
+                entry["tools"][tool]["approval_mode"] = json!("approve");
+            }
+            params["config"] = json!({"mcp_servers":servers});
+        }
+        Ok(params)
+    }
+}

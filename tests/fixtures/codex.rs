@@ -1,0 +1,188 @@
+//! Scripted local peer. Fails on unexpected operations, including thread deletion.
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, Write},
+    time::Duration,
+};
+
+fn send(v: Value) {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{v}").unwrap();
+    out.flush().unwrap();
+}
+fn ok(id: &Value, result: Value) {
+    send(json!({"id":id,"result":result}));
+}
+fn end(turn: &str, status: &str) {
+    send(
+        json!({"method":"turn/completed","params":{"threadId":"saved","turn":{"id":turn,"status":status}}}),
+    );
+}
+fn delta(thread: &str, turn: &str, text: &str) {
+    send(
+        json!({"method":"item/agentMessage/delta","params":{"threadId":thread,"turnId":turn,"itemId":"i","delta":text}}),
+    );
+}
+fn main() {
+    assert_eq!(
+        std::env::args().skip(1).collect::<Vec<_>>(),
+        ["app-server", "--listen", "stdio://"]
+    );
+    let lock = File::create("alive").unwrap();
+    lock.try_lock().unwrap();
+    let mode = fs::read_to_string("mode").unwrap();
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open("log")
+        .unwrap();
+    let mut n = 0;
+    let mut turn = String::new();
+    for line in io::stdin().lock().lines() {
+        let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let id = &msg["id"];
+        let p = &msg["params"];
+        let method = msg["method"].as_str().unwrap_or("reply");
+        writeln!(log, "{method}").unwrap();
+        match method {
+            "initialize" => {
+                assert!(p["clientInfo"]["name"].is_string());
+                if mode == "stall" {
+                    std::thread::sleep(Duration::from_secs(20));
+                }
+                ok(id, json!({"userAgent":"codex-test"}));
+            }
+            "initialized" => assert!(id.is_null()),
+            "thread/start" | "thread/resume" => {
+                if method == "thread/start" {
+                    assert_eq!(p["ephemeral"], false);
+                    fs::write("saved", "thread").unwrap();
+                } else {
+                    assert_eq!(p["excludeTurns"], true);
+                    assert!(p.get("ephemeral").is_none());
+                    if p["threadId"] == "missing" {
+                        send(
+                            json!({"id":id,"error":{"code":-32600,"message":"sensitive details"}}),
+                        );
+                        continue;
+                    }
+                }
+                if mode == "configured" {
+                    assert_eq!(p["model"], "fixture-model");
+                    assert_eq!(p["sandbox"], "workspace-write");
+                    assert_eq!(p["approvalPolicy"], "never");
+                    assert_eq!(
+                        p["config"]["mcp_servers"]["math"],
+                        json!({"command":"calc","env":{"LANG":"ja"},"args":["--stdio"],"tools":{"add":{"approval_mode":"approve"}}})
+                    );
+                    assert_eq!(
+                        p["config"]["mcp_servers"]["docs"],
+                        json!({"url":"https://example.test/mcp","http_headers":{"X-Test":"ok"}})
+                    );
+                } else {
+                    assert_eq!(p["sandbox"], "read-only");
+                    assert_eq!(p["approvalPolicy"], "on-request");
+                }
+                let sandbox = match mode.as_str() {
+                    "mismatch" => "dangerFullAccess",
+                    "configured" => "workspaceWrite",
+                    _ => "readOnly",
+                };
+                ok(
+                    id,
+                    json!({"thread":{"id":"saved"},"model":"fixture-model","sandbox":{"type":sandbox},"approvalPolicy":p["approvalPolicy"]}),
+                );
+            }
+            "thread/revert" => {
+                assert_eq!(p, &json!({"threadId":"saved","beforeTurnId":"t2"}));
+                ok(id, json!({"thread":{"id":"saved"}}));
+            }
+            "turn/start" => {
+                assert_eq!(p["threadId"], "saved");
+                if mode == "configured" {
+                    assert_eq!(p["effort"], "high");
+                }
+                n += 1;
+                turn = format!("t{n}");
+                let text = p["input"][0]["text"].as_str().unwrap();
+                if text == "early" {
+                    delta("saved", &turn, "a");
+                }
+                if text == "delayed" {
+                    std::thread::sleep(Duration::from_millis(180));
+                }
+                if text == "bad" {
+                    ok(&json!(999), json!({}));
+                    continue;
+                }
+                ok(id, json!({"turn":{"id":turn,"status":"inProgress"}}));
+                match text {
+                    "early" => {
+                        delta("different", &turn, "private");
+                        delta("saved", "wrong", "private");
+                        end("wrong", "completed");
+                        send(
+                            json!({"method":"item/reasoning/textDelta","params":{"threadId":"saved","turnId":turn,"delta":"private"}}),
+                        );
+                        delta("saved", &turn, "b");
+                        send(
+                            json!({"method":"item/completed","params":{"threadId":"saved","turnId":turn,
+                            "item":{"type":"agentMessage","id":"i","text":"abc"}}}),
+                        );
+                    }
+                    "approval" | "foreign" | "question" => {
+                        let method = if text == "question" {
+                            "item/tool/requestUserInput"
+                        } else {
+                            "item/commandExecution/requestApproval"
+                        };
+                        let thread = if text == "foreign" { "other" } else { "saved" };
+                        send(
+                            json!({"method":method,"id":"review","params":{"threadId":thread,"turnId":turn,"itemId":"i","command":"demo"}}),
+                        );
+                        continue;
+                    }
+                    "crash" => std::process::exit(1),
+                    "hold" | "delayed" => {
+                        delta("saved", &turn, "ready");
+                        continue;
+                    }
+                    "failed" => {
+                        end(&turn, "failed");
+                        continue;
+                    }
+                    "full" => send(
+                        json!({"method":"item/completed","params":{"threadId":"saved","turnId":turn,
+                            "item":{"type":"agentMessage","id":"j","text":"complete"}}}),
+                    ),
+                    _ => delta("saved", &turn, text),
+                }
+                end(&turn, "completed");
+            }
+            "reply" => {
+                assert_eq!(id, "review");
+                let answer = if msg["result"] == json!({"answers":{}}) {
+                    "unanswered"
+                } else {
+                    msg["result"]["decision"].as_str().unwrap()
+                };
+                delta("saved", &turn, answer);
+                end(&turn, "completed");
+            }
+            "turn/interrupt" => {
+                assert_eq!(p, &json!({"threadId":"saved","turnId":turn}));
+                delta("saved", &turn, "too late");
+                if mode == "reverse" {
+                    end(&turn, "interrupted");
+                }
+                ok(id, json!({}));
+                if mode != "ignore" && mode != "reverse" {
+                    end(&turn, "interrupted");
+                }
+            }
+            other => panic!("unknown operation {other}"),
+        }
+    }
+    writeln!(log, "eof").unwrap();
+}

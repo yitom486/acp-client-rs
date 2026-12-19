@@ -5,6 +5,7 @@ mod host;
 mod permissions;
 mod turn;
 
+pub use super::limits::Limits;
 use crate::{
     Error, OpenMode, OpenedSession,
     adapters::{AcpV1, mcp::McpServer},
@@ -16,32 +17,7 @@ use host::Host;
 pub use host::{CreateElicitationRequest, Field, FormAnswer, FormHandler};
 use permissions::Approvals;
 pub use permissions::{PermissionMode, Permissions, RequestPermissionRequest, Review};
-use std::{path::Path, time::Duration};
-
-/// Bounds on setup, individual prompts and cooperative cancellation.
-/// Process shutdown has its own bounded grace period in the SDK.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// Handshake and all session opening attempts combined.
-    pub setup: Duration,
-    /// Total deadline for a single prompt, including time spent streaming.
-    pub turn: Duration,
-    /// Time to wait for the peer to confirm a cancelled prompt.
-    pub cancel_grace: Duration,
-    /// Maximum cumulative UTF-8 bytes of assistant text delivered per turn.
-    pub text_bytes: usize,
-}
-
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            setup: Duration::from_secs(30),
-            turn: Duration::from_secs(300),
-            cancel_grace: Duration::from_secs(2),
-            text_bytes: 4 * 1024 * 1024,
-        }
-    }
-}
+use std::path::Path;
 
 /// Explicit per-session settings. Passing only Limits uses the defaults below.
 #[derive(Default)]

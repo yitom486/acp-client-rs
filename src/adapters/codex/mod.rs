@@ -1,0 +1,163 @@
+//! Native Codex App Server over stdio. A scope owns the process and preserves saved threads.
+mod config;
+mod turn;
+mod wire;
+
+pub use super::limits::Limits;
+use crate::{
+    Capabilities, Error, OpenMode, OpenedSession, open_session,
+    ports::{Request, SessionBackend},
+};
+pub use config::{Approval, ApprovalPolicy, Config, Sandbox};
+use serde_json::{Value, json};
+use std::path::Path;
+use tokio::time::timeout;
+use wire::Wire;
+
+struct Backend<'a> {
+    wire: &'a mut Wire,
+    params: Value,
+    model: Option<String>,
+}
+
+impl SessionBackend for Backend<'_> {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: true,
+            load: false,
+        }
+    }
+
+    async fn execute(&mut self, _: &Path, request: Request<'_>) -> Result<String, Error> {
+        let mut params = self.params.clone();
+        let method = match request {
+            Request::New => {
+                params["ephemeral"] = json!(false);
+                "thread/start"
+            }
+            Request::Resume(id) => {
+                params["threadId"] = json!(id);
+                params["excludeTurns"] = json!(true);
+                "thread/resume"
+            }
+            Request::Load(_) => return Err(Error::RestoreUnsupported),
+        };
+        let result = self.wire.rpc(method, params).await?;
+        let id = string(&result["thread"]["id"])?;
+        let sandbox = if self.params["sandbox"] == "read-only" {
+            "readOnly"
+        } else {
+            "workspaceWrite"
+        };
+        if result["sandbox"]["type"] != sandbox
+            || result["approvalPolicy"] != self.params["approvalPolicy"]
+            || self
+                .params
+                .get("model")
+                .is_some_and(|model| result["model"] != *model)
+        {
+            return Err(Error::Configuration);
+        }
+        self.model = Some(string(&result["model"])?.to_owned());
+        Ok(id.to_owned())
+    }
+}
+
+fn string(v: &Value) -> Result<&str, Error> {
+    v.as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Error::InvalidResponse)
+}
+
+/// A single loaded persistent thread, borrowed within with_session.
+pub struct Conversation {
+    wire: Option<Wire>,
+    opened: OpenedSession,
+    model: String,
+    config: Config,
+}
+impl Conversation {
+    /// Confirmed thread ID and actual open method.
+    pub fn opened(&self) -> &OpenedSession {
+        &self.opened
+    }
+    /// Model reported by the server when opening the thread.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Explicitly remove this turn and every subsequent turn from saved history.
+    /// Does not undo filesystem edits. Requires a paginated persistent thread.
+    pub async fn revert_before(&mut self, turn_id: &str) -> Result<(), Error> {
+        if turn_id.trim().is_empty() {
+            return Err(Error::Configuration);
+        }
+        let mut wire = self.wire.take().ok_or(Error::SessionClosed)?;
+        let result = timeout(
+            self.config.limits.setup,
+            wire.rpc(
+                "thread/revert",
+                json!({
+                    "threadId":self.opened.id,"beforeTurnId":turn_id
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)??;
+        if result["thread"]["id"] != self.opened.id {
+            return Err(Error::SessionMismatch);
+        }
+        self.wire = Some(wire);
+        Ok(())
+    }
+}
+
+/// Run a scoped native Codex connection on Tokio with IO and time enabled.
+/// Save the opened ID to resume. Teardown preserves history and never retries a turn.
+pub async fn with_session<T>(
+    config: Config,
+    cwd: &Path,
+    mode: OpenMode<'_>,
+    run: impl AsyncFnOnce(&mut Conversation) -> Result<T, Error>,
+) -> Result<T, Error> {
+    if !cwd.is_absolute() {
+        return Err(Error::RelativeDirectory);
+    }
+    let params = config.thread_params(cwd)?;
+    let mut wire = Wire::spawn(&config.program, cwd)?;
+    let setup = async {
+        let client = json!({
+            "name":"acp_client",
+            "title":"ACP Client",
+            "version":env!("CARGO_PKG_VERSION")
+        });
+        let init = wire.rpc("initialize", json!({"clientInfo":client})).await?;
+        string(&init["userAgent"])?;
+        wire.send(json!({"method":"initialized","params":{}}))
+            .await?;
+        let mut backend = Backend {
+            wire: &mut wire,
+            params,
+            model: None,
+        };
+        let opened = open_session(&mut backend, cwd, mode).await?;
+        Ok::<_, Error>((opened, backend.model.ok_or(Error::InvalidResponse)?))
+    };
+    let (opened, model) = timeout(config.limits.setup, setup)
+        .await
+        .map_err(|_| Error::TimedOut)??;
+    let mut chat = Conversation {
+        wire: Some(wire),
+        opened,
+        model,
+        config,
+    };
+    let outcome = run(&mut chat).await;
+    if let Some(mut wire) = chat.wire {
+        let closed = wire.close().await;
+        if outcome.is_ok() {
+            closed?;
+        }
+    }
+    outcome
+}

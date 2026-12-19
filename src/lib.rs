@@ -1,4 +1,4 @@
-//! ACP session setup on host connections and supervised text turns with the `stdio` feature.
+//! Agent sessions over ACP v1 and optional native Codex App Server connections.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 

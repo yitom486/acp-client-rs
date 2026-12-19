@@ -10,6 +10,7 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 - Linux 本机互通已用 AgentPools 的独立测试 Agent 完成两轮。另用 OpenCode 2.5.1 的 `opencode acp` 连接本地模拟模型，完成新建、两轮输出、进程退出、同 ID 恢复和第三轮输出。第三次提问发给模拟模型的请求仍含前两轮提问，宿主只收到新回答。未使用真实模型或账号。Windows 只做过交叉编译检查，Android 只检查默认库配置。
 - [权限测试](../tests/stdio/permissions.rs)覆盖权限模式、精确工具名、跨连接隔离、扩展字段、表单与审批中断。官方 SDK 端点验证 stdio、HTTP 和 SSE 描述在 new、resume、load 中完整传递。
 - Linux 本机另测了 OpenCode 2.5.1 和 AgentPools 的 Rust `agentpools-mcp-add` 服务。由本地模拟模型通过 OpenCode 的 Code Mode 调用真实加法工具。新会话返回 17，重启后原 ID 恢复返回 23，服务端两个不同 PID 各记录一次调用。此项为本机互通记录，不属于默认 CI，也不代表所有 Agent 已兼容。
+- [Codex 原生测试](../tests/codex.rs)覆盖持久线程、恢复 ID 不一致、配置差异、事件乱序、授权、取消和进程回收。Linux 本机另用 Codex CLI 0.178.0、隔离的 `CODEX_HOME` 与本地模拟 Responses 服务验证了两轮对话后重启续聊。另一条测试先撤销第二轮再重启，第三轮的请求只包含第一、第三轮提问。中断流式输出后还能再提问。使用 `never` 和精确的 `calculator.add` 授权，AgentPools 的 Rust MCP 服务在重启前后分别返回 17、23。未使用真实模型或收费账户。
 - 有意收紧的行为包括拒绝空白恢复 ID，未知错误或 ID 不符时停止，禁用隐式重试。TS 还支持瞬时失败重试、MCP 健康恢复和厂商扩展。这些能力需要单独对照，不能从当前样本推断完整等价。
 
 ## 交付顺序
@@ -19,7 +20,7 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 | 1. 核心会话 | 单会话完成 | 新建、严格恢复、显式允许新建、历史隔离和连接关闭已覆盖。多会话并发由宿主另行验证 |
 | 2. 标准 ACP 对话 | 文本链路已验证 | 受控进程验证多轮流式文本、取消、超时、断线后不重发和进程回收。仍需各平台原生实测与非文本事件支持 |
 | 3. 宿主能力与 MCP | 标准链路已验证 | 权限策略、会话表单、MCP 配置及 OpenCode 重启后调用已覆盖。待验证实际 HTTP 和 SSE 服务、各厂商的工具就绪检测、工作区约束与故障恢复 |
-| 4. 原生适配器 | 待实现 | 对照 Codex App Server 的持久线程、模型配置、恢复与撤销。独立对照 Claude CLI 的双向 stream-json。按可验证能力开放功能 |
+| 4. 原生适配器 | Codex 核心链路通过 | 待扩展原生用户提问、MCP 表单、历史分页和工具事件。Claude CLI 的双向 stream-json 单独验证 |
 | 5. 下游接入 | 待实现 | AgentPools 先验证长短会话和取消回收，TurnForge 验证恢复与审批，LexDistill 验证主聊、专题和导入隔离 |
 | 6. 分发与替换 | 待决策 | 分平台实测干净安装、新进程启动、内存、首个事件、吞吐和包大小。按真实需要提供 Node 或 Python 绑定。下游用正式版本逐个切换，保留回退路径 |
 
@@ -27,7 +28,7 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 
 | TS 入口 | 初步安排 |
 | --- | --- |
-| `codex-native` | 第一优先的原生接入。先核对已有 AgentPools 实现的能力和会话清理语义 |
+| `codex-native` | 已通过 `codex` 功能接入 App Server。默认保留线程，无需 ACP 桥 |
 | `claude-native` | 保留 CLI 方向，独立验证权限、恢复和版本兼容 |
 | `opencode`、`opencode-v2`、`deepseek`、`gemini`、`copilot`、`cursor-cli`、`antigravity-cli`、自定义运行时 | 逐项验证实际启动命令、登录方式、传输协议和能力，不凭名称宣称兼容 |
 | `pi-native` | 单独评估原生协议和控制能力 |

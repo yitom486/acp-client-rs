@@ -80,6 +80,15 @@ pub enum Error {
     /// Transport or provider failure with no safe automatic retry.
     #[error("agent RPC failed (code {0})")]
     Rpc(i32),
+    /// The peer sent malformed data or violated message ordering.
+    #[error("invalid agent response")]
+    InvalidResponse,
+    /// The agent ended the turn unsuccessfully.
+    #[error("agent turn failed")]
+    TurnFailed,
+    /// Configuration was invalid or the server did not honor the requested settings.
+    #[error("agent configuration mismatch")]
+    Configuration,
     /// The stdio connection could not start or closed unexpectedly.
     #[error("agent connection unavailable")]
     Disconnected,

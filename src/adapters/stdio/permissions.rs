@@ -81,19 +81,7 @@ pub(super) struct Approvals {
 
 impl Approvals {
     pub(super) fn new(policy: Permissions, servers: &[McpServer]) -> Result<Self, Error> {
-        let servers = servers
-            .iter()
-            .map(|s| mcp::name(s).map(str::to_owned))
-            .collect::<Result<Vec<_>, _>>()?;
-        if policy.trusted.iter().any(|(s, t)| {
-            !servers.contains(s)
-                || t.is_empty()
-                || t.contains(char::is_whitespace)
-                || t.contains(char::is_control)
-                || t == "*"
-        }) {
-            return Err(Error::InvalidMcp);
-        }
+        let servers = mcp::validate_rules(servers, &policy.trusted)?;
         Ok(Self {
             policy,
             servers,

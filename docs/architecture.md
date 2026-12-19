@@ -19,7 +19,11 @@ flowchart TD
     P --> D
     A["AcpV1"] -. 实现 .-> P
     A --> S["官方 Rust SDK v1"]
-    N["规划中的 Codex / Claude 原生适配器"] -. 实现 .-> P
+    H --> N["codex · with_session"]
+    N --> U
+    N --> B["Codex Backend"]
+    B -. 实现 .-> P
+    B --> W["Codex App Server · stdio"]
 ```
 
 图中箭头表示代码依赖。运行时由宿主注入适配器。
@@ -62,3 +66,13 @@ flowchart TD
 - [授权策略](../src/adapters/stdio/permissions.rs)只在 SDK 路由到本会话时运行。针对指定 MCP 工具的信任规则只匹配结构化 `toolCall.name`，识别 `mcp_服务_工具` 和 `mcp__服务__工具`。有多个可能的服务名时不按规则放行。工具名由 Agent 报告，不能独立证明调用来源。启用 Auto 会放行其他符合条件的工具，白名单无法限制 Auto。
 - 自动批准必须有唯一的一次性允许选项。出现风险提示、未知扩展或字段丢失时交给宿主。选项 ID 缺失或重复时取消。人工选择只接受本次选项中的 ID。会话记忆键为去掉 `toolCallId` 后的请求，要求工具名和输入均存在。单键上限 4096 字节，最多 128 条。请求内容可能敏感，记忆只保存在当前连接中。
 - [宿主回调](../src/adapters/stdio/host.rs)异步等待人工决定，受本轮期限和取消信号约束。`elicitation/create` 中的会话表单单独处理。仅向 Agent 交付用户提交的字段，检查必填项、字段名和基本类型。枚举、正则和数值范围由宿主校验。当前不声明 URL 和认证阶段的表单处理能力。外部 CLI 自己的沙箱、认证和审批设置仍然有效。
+
+## 架构决策 004 · 原生 Codex App Server
+
+[Codex 适配器](../src/adapters/codex/mod.rs)使用[官方 App Server 协议](https://developers.openai.com/codex/app-server/)。协议字段对照 Codex CLI 0.178.0 的 `codex app-server generate-json-schema` 输出。共享 `open_session`、`Limits` 和 MCP 配置校验。原生请求、审批和事件仅在适配器中处理。调用方只需一个 Codex 可执行程序。
+
+1. 连接通过 `initialize` 和 `initialized` 握手。新建显式发送 `ephemeral=false`，恢复按指定 ID 调用 `thread/resume` 并设置 `excludeTurns=true`。会话打开时检查实际 ID、模型、审批策略和沙箱类型。未知 RPC 错误不会触发重建或重发。宿主负责授权目录、可信程序和 CLI 配置。
+2. [传输层](../src/adapters/codex/wire.rs)使用 Tokio 和 process-wrap 管理进程、管道和退出期限。Unix 使用独立进程组，Windows 使用 Job Object。每条消息上限 8 MiB。正常关闭输入后最多等两秒，超时终止并再等两秒。直接丢弃进行中的操作会终止进程，原生线程保留。错误分类只携带状态或 RPC 数字码。
+3. [轮次处理](../src/adapters/codex/turn.rs)只接受匹配线程与轮次的消息。`turn/start` 响应之前可暂存最多 256 条相关通知，合计不超过 8 MiB。助手文本按 item 合并增量和完整消息，过滤推理内容与其他轮次。超时、取消、输出超限时等待 `turn/interrupt` 回执和对应 `turn/completed` 的 `interrupted` 终态。无法确认时连接失效。
+4. 命令和文件变更由宿主逐次决定。额外权限请求只返回空授权，用户提问和 MCP 表单不会自动生成答案。免询问、工作区权限和 MCP 精确授权分别配置。标准 ACP 会话的授权记忆不会传入原生 Codex。MCP 服务注册不代表实际工具调用成功。
+5. `thread/revert` 只接受宿主明确给出的轮次 ID，要求持久化分页线程。原生撤销会改变会话历史，不能撤销工具产生的文件或外部副作用。客户端退出不会自动调用撤销、归档或删除。

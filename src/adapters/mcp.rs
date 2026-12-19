@@ -18,6 +18,27 @@ pub(super) fn name(server: &McpServer) -> Result<&str, Error> {
     }
 }
 
+#[cfg(any(feature = "codex", feature = "stdio"))]
+pub(super) fn validate_rules(
+    servers: &[McpServer],
+    trusted: &HashSet<(String, String)>,
+) -> Result<Vec<String>, Error> {
+    let servers = servers
+        .iter()
+        .map(|s| name(s).map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()?;
+    if trusted.iter().any(|(s, t)| {
+        !servers.contains(s)
+            || t.is_empty()
+            || t.contains(char::is_whitespace)
+            || t.contains(char::is_control)
+            || t == "*"
+    }) {
+        return Err(Error::InvalidMcp);
+    }
+    Ok(servers)
+}
+
 pub(super) fn validate(servers: &[McpServer], caps: &McpCapabilities) -> Result<(), Error> {
     let mut names = HashSet::new();
     for server in servers {

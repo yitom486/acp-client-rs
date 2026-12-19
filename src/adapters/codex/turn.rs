@@ -1,0 +1,249 @@
+use super::{Approval, ApprovalPolicy, Conversation, Wire, string, wire};
+use crate::Error;
+use futures_util::FutureExt;
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::{Future, pending},
+};
+use tokio::time::{Instant, timeout_at};
+
+impl Conversation {
+    /// Stream assistant text in order. Returns the completed native turn ID.
+    /// Keep the sink nonblocking. An abandoned future closes the process.
+    pub async fn prompt(&mut self, text: &str, emit: impl FnMut(&str)) -> Result<String, Error> {
+        self.prompt_until(text, pending(), emit).await
+    }
+
+    /// Interrupt on cancellation, deadline or output overflow. The connection
+    /// is only reused after a matching terminal event and interrupt response.
+    pub async fn prompt_until(
+        &mut self,
+        text: &str,
+        cancel: impl Future<Output = ()>,
+        mut emit: impl FnMut(&str),
+    ) -> Result<String, Error> {
+        if text.trim().is_empty() {
+            return Err(Error::EmptyPrompt);
+        }
+        let mut cancel = std::pin::pin!(cancel);
+        if cancel.as_mut().now_or_never().is_some() {
+            return Err(Error::Cancelled);
+        }
+        let limits = self.config.limits;
+        if limits.turn.is_zero() {
+            return Err(Error::TimedOut);
+        }
+        let deadline = Instant::now() + limits.turn;
+        let thread = &self.opened.id;
+        let mut params = json!({"threadId":thread,"input":[{"type":"text","text":text}]});
+        if let Some(effort) = &self.config.effort {
+            params["effort"] = json!(effort);
+        }
+        let mut wire = self.wire.take().ok_or(Error::SessionClosed)?;
+        let signal = async {
+            tokio::select! {
+                biased;
+                _ = &mut cancel => Error::Cancelled,
+                _ = tokio::time::sleep_until(deadline) => Error::TimedOut,
+            }
+        };
+        tokio::pin!(signal);
+        let stopping = |reason| (reason, Instant::now() + limits.cancel_grace);
+
+        // A cancellation can race the server assigning the turn ID. Keep
+        // reading the original response within grace, never send a second start.
+        let mut early = VecDeque::new();
+        let mut stop = None;
+        let turn = {
+            let start = begin(&mut wire, params, thread, &mut early);
+            tokio::pin!(start);
+            tokio::select! {
+                biased;
+                result = &mut start => result?,
+                reason = &mut signal => {
+                    let (reason,end)=stopping(reason);
+                    stop=Some((reason,end));
+                    timeout_at(end, start).await
+                        .map_err(|_| Error::CancelUnconfirmed)?
+                        .map_err(|_| Error::CancelUnconfirmed)?
+                }
+            }
+        };
+        let mut output = Output {
+            remaining: limits.text_bytes,
+            items: HashMap::new(),
+        };
+        while stop.is_none() {
+            let msg = tokio::select! {
+                biased;
+                reason = &mut signal => {
+                    stop = Some(stopping(reason));
+                    break;
+                }
+                event = async {
+                    match early.pop_front() {
+                        Some(msg) => Ok(msg),
+                        None => wire.read().await,
+                    }
+                } => event?,
+            };
+            let method = string(&msg["method"])?;
+            let params = &msg["params"];
+            let matches = params["threadId"] == *thread && params["turnId"] == turn;
+            if msg.get("id").is_some() {
+                let mut allow = false;
+                if matches
+                    && matches!(self.config.approval, ApprovalPolicy::OnRequest)
+                    && matches!(
+                        method,
+                        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
+                    )
+                    && string(&params["itemId"]).is_ok()
+                    && let Some(review) = &self.config.reviewer
+                {
+                    tokio::select! {
+                        biased;
+                        reason = &mut signal => stop = Some(stopping(reason)),
+                        decision = review(Approval {
+                            method: method.into(),
+                            params: params.clone(),
+                        }) => allow = decision,
+                    }
+                }
+                let until = stop.as_ref().map_or(deadline, |(_, end)| *end);
+                timeout_at(until, wire.reply(&msg, allow))
+                    .await
+                    .map_err(|_| Error::TimedOut)??;
+            } else if let Some(status) = terminal(&msg, thread, &turn) {
+                self.wire = Some(wire);
+                return match status {
+                    "completed" => Ok(turn),
+                    "interrupted" => Err(Error::Cancelled),
+                    "failed" => Err(Error::TurnFailed),
+                    _ => {
+                        self.wire = None;
+                        Err(Error::InvalidResponse)
+                    }
+                };
+            } else if matches {
+                match output.push(method, params, &mut emit) {
+                    Ok(()) => (),
+                    Err(Error::OutputLimit) => stop = Some(stopping(Error::OutputLimit)),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let (reason, end) = stop.ok_or(Error::InvalidResponse)?;
+        if !matches!(
+            timeout_at(end, interrupt(&mut wire, thread, &turn)).await,
+            Ok(Ok(()))
+        ) {
+            return Err(Error::CancelUnconfirmed);
+        }
+        self.wire = Some(wire);
+        Err(reason)
+    }
+}
+
+async fn begin(
+    wire: &mut Wire,
+    params: Value,
+    thread: &str,
+    early: &mut VecDeque<Value>,
+) -> Result<String, Error> {
+    let id = wire.request("turn/start", params).await?;
+    let mut budget = wire::MAX_FRAME;
+    loop {
+        let msg = wire.read().await?;
+        if msg.get("method").is_none() {
+            let result = wire::result(msg, id)?;
+            return Ok(string(&result["turn"]["id"])?.to_owned());
+        }
+        if msg.get("id").is_some() {
+            wire.reply(&msg, false).await?;
+        } else if msg["params"]["threadId"] == thread
+            && matches!(
+                msg["method"].as_str(),
+                Some("item/agentMessage/delta" | "item/completed" | "turn/completed")
+            )
+        {
+            budget = budget
+                .checked_sub(msg.to_string().len())
+                .ok_or(Error::OutputLimit)?;
+            if early.len() >= 256 {
+                return Err(Error::OutputLimit);
+            }
+            early.push_back(msg);
+        }
+    }
+}
+
+fn terminal<'a>(msg: &'a Value, thread: &str, turn: &str) -> Option<&'a str> {
+    let p = &msg["params"];
+    (msg["method"] == "turn/completed" && p["threadId"] == thread && p["turn"]["id"] == turn)
+        .then(|| p["turn"]["status"].as_str().unwrap_or_default())
+}
+
+async fn interrupt(wire: &mut Wire, thread: &str, turn: &str) -> Result<(), Error> {
+    let id = wire
+        .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
+        .await?;
+    let (mut ack, mut ended) = (false, false);
+    while !ack || !ended {
+        let msg = wire.read().await?;
+        if msg.get("method").is_none() {
+            wire::result(msg, id)?;
+            ack = true;
+        } else if msg.get("id").is_some() {
+            wire.reply(&msg, false).await?;
+        } else if let Some(status) = terminal(&msg, thread, turn) {
+            if status != "interrupted" {
+                return Err(Error::CancelUnconfirmed);
+            }
+            ended = true;
+        }
+    }
+    Ok(())
+}
+
+struct Output {
+    remaining: usize,
+    items: HashMap<String, String>,
+}
+
+impl Output {
+    fn push(
+        &mut self,
+        method: &str,
+        params: &Value,
+        emit: &mut impl FnMut(&str),
+    ) -> Result<(), Error> {
+        let item = &params["item"];
+        let (id, text, complete) = match method {
+            "item/agentMessage/delta" => (string(&params["itemId"])?, &params["delta"], false),
+            "item/completed" if item["type"] == "agentMessage" => {
+                (string(&item["id"])?, &item["text"], true)
+            }
+            _ => return Ok(()),
+        };
+        let mut part = text.as_str().ok_or(Error::InvalidResponse)?;
+        if complete && let Some(seen) = self.items.remove(id) {
+            part = part.strip_prefix(&seen).ok_or(Error::InvalidResponse)?;
+        }
+        if !part.is_empty() {
+            self.remaining = self
+                .remaining
+                .checked_sub(part.len())
+                .ok_or(Error::OutputLimit)?;
+            if !complete {
+                if id.len() > 1024 || (self.items.len() >= 256 && !self.items.contains_key(id)) {
+                    return Err(Error::OutputLimit);
+                }
+                self.items.entry(id.to_owned()).or_default().push_str(part);
+            }
+            emit(part);
+        }
+        Ok(())
+    }
+}

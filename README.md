@@ -2,7 +2,7 @@
 
 一个独立的 Rust 客户端库，负责应用如何连接 Agent 和控制会话。当前可在 [ACP 官方 Rust SDK](https://github.com/agentclientprotocol/rust-sdk) 的 v1 连接上握手、新建和恢复会话。TS 版 [@yitom/acp-client 0.4.11](https://github.com/yitom486/acp-client/tree/v0.4.11) 继续供现有应用使用。
 
-本地开发版本为 `0.1.0`，尚未发布。启用 `stdio` 后可启动本地 ACP Agent，在同一个会话中进行多轮流式文本对话。当前没有 Node 或 Python 绑定。架构与后续工作见[设计说明](docs/architecture.md)和[迁移清单](docs/migration.md)。
+本地开发版本为 `0.1.0`，尚未发布。启用 `stdio` 后可启动本地 ACP Agent，在同一个会话中进行多轮流式文本对话。可单独启用 `codex` 连接原生 Codex App Server。当前没有 Node 或 Python 绑定。架构与后续工作见[设计说明](docs/architecture.md)和[迁移清单](docs/migration.md)。
 
 ## 运行
 
@@ -14,7 +14,20 @@ cargo run --locked --example in_process
 
 预期输出为 `New -> Load (demo)`。示例 Agent 只声明了 load 能力。完整调用见 [examples/in_process.rs](examples/in_process.rs)。
 
-## 运行本地 Agent
+## Codex App Server
+
+启用 `codex` 会直接运行 `codex app-server --listen stdio://`。需要宿主提供已配置的 Codex CLI。默认使用只读工作区和按需审批，无审核回调时拒绝命令与文件变更请求。以下命令会使用当前账户或配置的模型服务，可能产生费用。输入每行一轮，输出的线程和轮次 ID 在标准错误中。
+
+```sh
+printf '请简述当前项目的用途\n给出一句话总结\n' | cargo run --locked --features codex --example codex
+printf '延续上次讨论\n' | CODEX_THREAD_ID="<上次的线程 ID>" cargo run --locked --features codex --example codex
+```
+
+[示例](examples/codex.rs)也接受一个可执行文件绝对路径。宿主通过 [codex::with_session](src/adapters/codex/mod.rs) 传入 `Config`、已批准的绝对工作目录和 `OpenMode`。保存 `chat.opened().id` 供后续恢复。`chat.prompt` 返回完成的轮次 ID。`chat.revert_before(id)` 会明确删除该轮及之后的持久化对话历史，文件变化保留。示例不会执行撤销。
+
+[配置](src/adapters/codex/config.rs)可指定模型、推理强度、工作区权限、命令与文件变更审批回调以及 stdio 或 HTTP MCP 服务。`ApprovalPolicy::Never` 关闭询问，需要额外批准的操作可能被拒绝。若仅希望特定 MCP 工具免询问，先配置对应服务，再调用 `config.trust_tool("math", "add")`。该规则按原生工具名设置，影响该工具的每次调用。详见[官方 MCP 配置](https://developers.openai.com/codex/mcp/)。
+
+## 运行本地 ACP Agent
 
 通常只需启用 `stdio`。用 [with_session](src/adapters/stdio/mod.rs) 指定受信任的可执行程序、绝对工作目录、打开方式和时限。回调中先保存 `conversation.opened().id`，随后调用 `prompt`，或传入取消信号并等待 `prompt_until` 返回。回调结束时 SDK 关闭连接并回收进程。不要在文本回调里执行阻塞操作。
 
@@ -30,7 +43,7 @@ printf '第三轮\n' | ACP_RESTORE_ID=fixture-1 target/debug/examples/stdio "$ag
 
 [stdio 示例](examples/stdio.rs)把每行输入作为一轮，只将助手文本写到标准输出。打开方式、会话 ID 和停止原因写到标准错误。接入真实 Agent 时，程序会继承宿主环境，可自行联网、读取本地文件或产生模型费用。ACP 工作目录不提供系统隔离。默认取消无人处理的权限请求。
 
-## MCP 与授权
+## 标准 ACP 的 MCP 与授权
 
 `with_session` 的第四个参数可以传 `Limits` 或 `SessionOptions`。后者支持官方 ACP 的 stdio、HTTP、SSE 描述。每次新建、恢复或加载会话都会携带本次配置，Agent 负责启动或连接服务。只传递允许该 Agent 使用的命令、环境变量和请求头。
 
