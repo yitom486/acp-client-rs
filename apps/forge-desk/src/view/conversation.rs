@@ -1,93 +1,97 @@
 use super::*;
 impl Desk {
-    pub(super) fn transcript(&self) -> impl IntoElement {
-        let stream =
-            (!self.question.is_empty()).then_some((self.question.as_str(), self.partial.as_str()));
-        let rows = self
-            .data
-            .turns
-            .iter()
-            .map(|turn| (turn.input.as_str(), turn.output.as_str()))
-            .chain(stream);
+    pub(super) fn transcript(&self, cx: &Context<Self>) -> impl IntoElement {
+        let desk = cx.entity();
+        list(self.transcript_list.clone(), move |ix, _, cx| {
+            desk.read(cx).turn_row(ix, desk.clone()).into_any_element()
+        })
+        .w_full()
+        .min_h_0()
+        .flex_1()
+    }
+
+    fn turn_row(&self, ix: usize, desk: Entity<Self>) -> impl IntoElement {
+        let active = ix == self.data.turns.len();
+        let (question, answer) = match self.data.turns.get(ix) {
+            Some(turn) => (turn.input.as_str(), turn.output.as_str()),
+            None => (self.question.as_str(), self.partial.as_str()),
+        };
         v_flex()
-            .id("transcript")
-            .track_scroll(&self.scroll)
-            .overflow_y_scroll()
-            .size_full()
-            .min_h_0()
-            .flex_1()
-            .py_5()
-            .gap_6()
-            .children(rows.enumerate().map(|(ix, (question, answer))| {
-                let response = answer.to_string();
-                let active = ix == self.data.turns.len();
-                v_flex()
-                    .flex_shrink_0()
-                    .w_full()
-                    .gap_3()
-                    .px_2()
-                    .child(
-                        div()
-                            .rounded_lg()
-                            .bg(rgb(CARD))
-                            .p_4()
-                            .child(question.to_string())
-                            .when(active && self.job.is_none(), |el| {
-                                let input = question.to_owned();
-                                el.child(
-                                    Button::new("copy-task")
-                                        .small()
-                                        .ghost()
-                                        .icon(I::Copy)
-                                        .label("复制任务")
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                input.clone(),
-                                            ))
-                                        }),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(icon(I::SquareTerminal, PEACH, 18.))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Codex"))
-                            .when(active, |el| {
-                                el.child(div().text_color(rgb(DIM)).child(if self.cancelling {
-                                    "正在停止…".into()
-                                } else if self.job.is_none() {
-                                    "未完成".into()
-                                } else {
-                                    self.status.clone()
-                                }))
-                            })
-                            .child(div().flex_1())
-                            .when(!answer.is_empty(), |el| {
-                                el.child(
-                                    Button::new(("copy", ix))
-                                        .ghost()
-                                        .small()
-                                        .icon(I::Copy)
-                                        .tooltip("复制回复")
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                response.clone(),
-                                            ))
-                                        }),
-                                )
-                            }),
-                    )
+            .py_3()
+            .w_full()
+            .gap_3()
+            .px_2()
+            .child(
+                div()
+                    .rounded_lg()
+                    .bg(rgb(CARD))
+                    .p_4()
+                    .child(question.to_string())
+                    .when(active && self.job.is_none() && !self.loading, |el| {
+                        let input = question.to_owned();
+                        el.child(
+                            Button::new("copy-task")
+                                .small()
+                                .ghost()
+                                .icon(I::Copy)
+                                .label("复制任务")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(input.clone()))
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(icon(I::SquareTerminal, PEACH, 18.))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Codex"))
+                    .when(active, |el| {
+                        el.child(div().text_color(rgb(DIM)).child(if self.cancelling {
+                            "正在停止…".into()
+                        } else if self.loading && self.notice.is_none() {
+                            "已完成".into()
+                        } else if self.job.is_none() {
+                            "未完成".into()
+                        } else {
+                            self.status.clone()
+                        }))
+                    })
+                    .child(div().flex_1())
                     .when(!answer.is_empty(), |el| {
                         el.child(
-                            TextView::markdown(("answer", ix), answer.to_owned())
-                                .scrollable(false)
-                                .selectable(true)
-                                .image_source(|_| ImageSource::from("icons/file.svg"))
-                                .link(|_, _| None),
+                            Button::new(("copy", ix))
+                                .ghost()
+                                .small()
+                                .icon(I::Copy)
+                                .tooltip("复制回复")
+                                .on_click(move |_, _, cx| {
+                                    let source = desk.read(cx);
+                                    let text = source
+                                        .data
+                                        .turns
+                                        .get(ix)
+                                        .map(|t| &t.output)
+                                        .unwrap_or(&source.partial)
+                                        .clone();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text))
+                                }),
                         )
+                    }),
+            )
+            .when(!answer.is_empty(), |el| {
+                el.child(
+                    (if active {
+                        TextView::new(&self.reply).stream_fade(self.job.is_some())
+                    } else {
+                        TextView::markdown(("answer", ix), answer.to_owned())
                     })
-            }))
+                    .scrollable(false)
+                    .selectable(true)
+                    .image_source(|_| ImageSource::from("icons/file.svg"))
+                    .link(|_, _| None),
+                )
+            })
     }
 }
 impl Desk {

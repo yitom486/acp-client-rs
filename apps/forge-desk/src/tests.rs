@@ -69,6 +69,7 @@ fn app_server_resume_replay_cancel_and_crash() {
             id: request.into(),
         })
         .unwrap()
+        .0
     };
     let finish = |job: Job| {
         wait_for(|| job.done());
@@ -116,7 +117,7 @@ fn unconfirmed_interrupt_keeps_receipt_pending() {
     let project = Workspace::open(tmp.path()).unwrap();
     let id = fresh_id();
     fs::write(tmp.path().join("mode"), "desk-ignore").unwrap();
-    let job = Job::start(Request {
+    let (job, _events) = Job::start(Request {
         db: db.clone(),
         cwd: project.root.clone(),
         key: project.key(&id),
@@ -136,4 +137,43 @@ fn unconfirmed_interrupt_keeps_receipt_pending() {
     assert!(job.finish().unwrap_err().contains("无法确认停止"));
     let snapshot = project.load(&db, &id).unwrap();
     assert!(snapshot.pending && snapshot.turns.is_empty());
+}
+
+#[test]
+#[ignore = "requires the local codex-test-server"]
+fn slow_consumer_keeps_all_chunks_and_silent_replay_closes() {
+    use tokio::sync::mpsc::error::TryRecvError;
+    let tmp = tempdir().unwrap();
+    fs::write(tmp.path().join("mode"), "desk-read").unwrap();
+    let workspace = Workspace::open(tmp.path()).unwrap();
+    let request = || Request {
+        db: tmp.path().join("state"),
+        cwd: workspace.root.clone(),
+        key: workspace.key("stream"),
+        program: fixture(),
+        write: false,
+        input: "stream".into(),
+        id: "same-request".into(),
+    };
+    let (job, mut events) = Job::start(request()).unwrap();
+    // Let all six deltas accumulate without servicing the single wakeup slot.
+    wait_for(|| job.done());
+    assert_eq!(events.try_recv(), Ok(()));
+    assert_eq!(job.progress().text, "abcdef");
+    assert!(job.progress().text.is_empty());
+    assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
+    assert_eq!(job.finish().unwrap(), "abcdef");
+    let (job, mut events) = Job::start(request()).unwrap();
+    wait_for(|| job.done());
+    assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
+    assert_eq!(job.finish().unwrap(), "abcdef");
+    let (job, mut events) = Job::start(Request {
+        id: "setup-failure".into(),
+        program: tmp.path().join("missing"),
+        ..request()
+    })
+    .unwrap();
+    wait_for(|| job.done());
+    assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
+    assert!(job.finish().is_err());
 }

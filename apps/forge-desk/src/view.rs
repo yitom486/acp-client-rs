@@ -177,7 +177,7 @@ impl Render for Desk {
                                     if self.data.turns.is_empty() && self.question.is_empty() {
                                         el.child(self.welcome(cx))
                                     } else {
-                                        el.child(self.transcript())
+                                        el.child(self.transcript(cx))
                                     }
                                 })
                                 .child(self.composer(cx)),

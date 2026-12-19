@@ -8,7 +8,7 @@ mod tests;
 mod view;
 use agent::{Job, Request};
 use gpui_kit::{
-    component::{Theme, ThemeMode, input::TextareaState},
+    component::{Theme, ThemeMode, input::TextareaState, text::TextViewState},
     *,
 };
 use std::{
@@ -25,7 +25,8 @@ struct Desk {
     selected: String,
     data: Snapshot,
     input: Entity<TextareaState>,
-    scroll: ScrollHandle,
+    transcript_list: ListState,
+    reply: Entity<TextViewState>,
     write: bool,
     job: Option<Job>,
     cancelling: bool,
@@ -58,7 +59,8 @@ impl Desk {
             selected: fresh_id(),
             data: Snapshot::default(),
             input,
-            scroll: ScrollHandle::new(),
+            transcript_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            reply: cx.new(|cx| TextViewState::markdown("", cx)),
             write: false,
             job: None,
             cancelling: false,
@@ -136,13 +138,14 @@ impl Desk {
         self.partial.clear();
         self.notice = None;
         self.data = Snapshot::default();
-        self.reload(cx);
+        self.transcript_list.reset(0);
+        self.reply = cx.new(|cx| TextViewState::markdown("", cx));
+        self.reload(false, cx);
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
-    fn reload(&mut self, cx: &mut Context<Self>) {
+    fn reload(&mut self, completed: bool, cx: &mut Context<Self>) {
         let Some(ws) = self.workspace.clone() else {
             return;
         };
@@ -155,13 +158,28 @@ impl Desk {
             let _ = this.update(cx, |s, cx| {
                 s.loading = false;
                 match result {
-                    Ok(data) => s.data = data,
+                    Ok(data) => {
+                        if completed {
+                            s.question.clear();
+                            s.partial.clear();
+                            s.reply = cx.new(|cx| TextViewState::markdown("", cx));
+                        }
+                        s.data = data;
+                        let rows = s.data.turns.len() + usize::from(!s.question.is_empty());
+                        // A committed turn replaces the streaming row in place.
+                        // Preserve the reader's scroll anchor across that handoff.
+                        if s.transcript_list.item_count() != rows {
+                            s.transcript_list.reset(rows);
+                            s.transcript_list.set_follow_mode(FollowMode::Tail);
+                        } else if rows > 0 {
+                            s.transcript_list.remeasure_items(rows - 1..rows);
+                        }
+                    }
                     Err(e) => {
                         s.notice = Some(format!("无法读取记录 · {e}"));
                         s.data.pending = true;
                     }
                 }
-                s.scroll.scroll_to_bottom();
                 cx.notify();
             });
         })
@@ -205,30 +223,39 @@ impl Desk {
             input: input.clone(),
             id: Uuid::new_v4().to_string(),
         };
-        match Job::start(request) {
+        let (job, mut events) = match Job::start(request) {
             Err(e) => {
                 self.notice = Some(e.to_string());
                 cx.notify();
                 return;
             }
-            Ok(job) => self.job = Some(job),
-        }
+            Ok(pair) => pair,
+        };
+        self.job = Some(job);
+        self.reply = cx.new(|cx| TextViewState::markdown("", cx));
         self.notice = None;
         self.question = input;
         self.partial.clear();
         self.cancelling = false;
         self.status = "正在连接 Codex".into();
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        self.scroll.scroll_to_bottom();
+        let index = self.data.turns.len();
+        self.transcript_list
+            .splice(index..self.transcript_list.item_count(), 1);
+        self.transcript_list.set_follow_mode(FollowMode::Tail);
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(45))
-                    .await;
-                if !this.update(cx, |desk, cx| desk.poll(cx)).unwrap_or(false) {
-                    break;
+            while events.recv().await.is_some() {
+                if this.update(cx, |desk, cx| desk.apply_progress(cx)).is_err() {
+                    return;
                 }
+                // Paint the first chunk immediately, then batch bursts into frames.
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
             }
+            // The worker owns every sender. Closure also covers replay, setup
+            // failures and tasks which produced no text at all.
+            let _ = this.update(cx, |desk, cx| desk.finish_turn(cx));
         })
         .detach();
         cx.notify();
@@ -258,39 +285,37 @@ impl Desk {
         cx.notify();
     }
 
-    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(job) = self.job.as_ref() else {
-            return false;
-        };
+    fn apply_progress(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = &self.job else { return };
         let update = job.progress();
-        let changed = !update.status.is_empty() || !update.text.is_empty();
+        if update.status.is_empty() && update.text.is_empty() {
+            return;
+        }
         if !update.status.is_empty() {
             self.status = update.status;
         }
         if !update.text.is_empty() {
             self.partial.push_str(&update.text);
-            self.scroll.scroll_to_bottom();
+            self.reply
+                .update(cx, |state, cx| state.push_str(&update.text, cx));
+            let ix = self.data.turns.len();
+            self.transcript_list.remeasure_items(ix..ix + 1);
         }
-        if !job.done() {
-            if changed {
-                cx.notify();
-            }
-            return true;
-        }
-        let result = self.job.take().unwrap().finish();
+        cx.notify();
+    }
+
+    fn finish_turn(&mut self, cx: &mut Context<Self>) {
+        self.apply_progress(cx);
+        let Some(job) = self.job.take() else {
+            return;
+        };
         self.cancelling = false;
         self.status.clear();
-        match result {
-            Ok(_) => {
-                self.question.clear();
-                self.partial.clear();
-            }
-            Err(e) => self.notice = Some(e),
-        }
-        self.reload(cx);
-        self.scroll.scroll_to_bottom();
+        let result = job.finish();
+        let completed = result.is_ok();
+        self.notice = result.err();
+        self.reload(completed, cx);
         cx.notify();
-        false
     }
 }
 

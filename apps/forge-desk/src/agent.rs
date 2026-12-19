@@ -10,7 +10,10 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::{runtime::Runtime, sync::watch};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, watch},
+};
 use turnforge::{Harness, Key, ports};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,7 +36,19 @@ pub struct Progress {
     pub status: String,
     pub text: String,
 }
-type Feed = Arc<Mutex<Progress>>;
+// Coalesce wakeups, never text. A synchronous Codex callback must not
+// block waiting for the UI, including when the window is closing.
+#[derive(Clone)]
+struct Feed {
+    pending: Arc<Mutex<Progress>>,
+    wake: mpsc::Sender<()>,
+}
+impl Feed {
+    fn update(&self, write: impl FnOnce(&mut Progress)) {
+        write(&mut self.pending.lock().unwrap());
+        let _ = self.wake.try_send(());
+    }
+}
 
 #[derive(Clone)]
 struct Engine {
@@ -75,7 +90,7 @@ impl ports::Runtime for Engine {
                 ToolActivity::Completed(_) => "继续处理",
                 _ => return,
             };
-            feed.lock().unwrap().status = label.into();
+            feed.update(|p| p.status = label.into());
         });
         config.program = self.program.clone();
         config.limits.setup = Duration::from_secs(20);
@@ -91,7 +106,8 @@ impl ports::Runtime for Engine {
         let chat = self
             .io
             .block_on(codex::Conversation::open(config, &self.cwd, mode))?;
-        self.feed.lock().unwrap().status = format!("{} 正在处理", chat.model());
+        self.feed
+            .update(|p| p.status = format!("{} 正在处理", chat.model()));
         Ok(Session {
             engine: self.clone(),
             chat,
@@ -114,7 +130,7 @@ impl ports::Session for Session {
             },
             |chunk| {
                 out.push_str(chunk);
-                engine.feed.lock().unwrap().text.push_str(chunk);
+                engine.feed.update(|p| p.text.push_str(chunk));
             },
         ))?;
         Ok(out)
@@ -153,29 +169,37 @@ impl Request {
 
 pub struct Job {
     stop: watch::Sender<bool>,
-    feed: Feed,
+    pending: Arc<Mutex<Progress>>,
     join: Option<thread::JoinHandle<Result<String, Error>>>,
 }
 impl Job {
-    pub fn start(request: Request) -> std::io::Result<Self> {
+    pub fn start(request: Request) -> std::io::Result<(Self, mpsc::Receiver<()>)> {
         let (stop, cancel) = watch::channel(false);
-        let feed = Feed::default();
-        let updates = feed.clone();
+        let (wake, events) = mpsc::channel(1);
+        let pending = Arc::new(Mutex::new(Progress::default()));
+        let updates = Feed {
+            pending: pending.clone(),
+            wake,
+        };
         let join = thread::Builder::new()
             .name("forge-turn".into())
             .spawn(move || request.dispatch(cancel, updates))?;
-        Ok(Self {
-            stop,
-            feed,
-            join: Some(join),
-        })
+        Ok((
+            Self {
+                stop,
+                pending,
+                join: Some(join),
+            },
+            events,
+        ))
     }
     pub fn cancel(&self) {
         self.stop.send_replace(true);
     }
     pub fn progress(&self) -> Progress {
-        std::mem::take(&mut *self.feed.lock().unwrap())
+        std::mem::take(&mut *self.pending.lock().unwrap())
     }
+    #[cfg(test)]
     pub fn done(&self) -> bool {
         self.join.as_ref().is_none_or(|j| j.is_finished())
     }
