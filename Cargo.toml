@@ -7,8 +7,8 @@ publish = false
 
 [features]
 default = []
-stdio = ["dep:which", "agent-client-protocol/unstable_session_fork", "agent-client-protocol/unstable_session_archive", "agent-client-protocol/unstable_end_turn_token_usage", "tokio/sync", "dep:base64", "dep:mime", "agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
-codex = ["dep:which", "tokio/sync", "dep:base64", "dep:mime", "dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
+stdio = ["dep:regex", "dep:url", "dep:which", "agent-client-protocol/unstable_session_fork", "agent-client-protocol/unstable_session_archive", "agent-client-protocol/unstable_end_turn_token_usage", "tokio/sync", "dep:base64", "dep:mime", "agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
+codex = ["dep:regex", "dep:url", "dep:which", "tokio/sync", "dep:base64", "dep:mime", "dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
 test-agent = ["stdio"]
 
 [[bin]]
@@ -28,6 +28,8 @@ name = "codex"
 required-features = ["codex"]
 
 [dependencies]
+regex = { version = "1", optional = true }
+url = { version = "2.5", optional = true }
 which = { version = "8.0.6", optional = true }
 base64 = { version = "0.23", optional = true }
 mime = { version = "0.3", optional = true }

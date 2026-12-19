@@ -89,6 +89,12 @@ fn main() {
                 assert!(params["clientCapabilities"]["elicitation"]["url"].is_null());
                 respond(id, json!({"protocolVersion":1,"agentCapabilities":{}}));
             }
+            "initialize" if matches!(mode.as_str(), "url" | "no-url") => {
+                let caps = &params["clientCapabilities"]["elicitation"];
+                assert_eq!(caps["url"].is_object(), mode == "url");
+                assert!(caps["form"].is_null());
+                respond(id, json!({"protocolVersion":1,"agentCapabilities":{}}));
+            }
             "initialize" if mode == "catalog" => respond(
                 id,
                 json!({"protocolVersion":1,"agentInfo":{"name":"fixture","version":"1.2.3"},"authMethods":[{"id":"cli","name":"Login"}],"agentCapabilities":{}}),
@@ -184,6 +190,20 @@ fn main() {
                     continue;
                 }
                 let text = params["prompt"][0]["text"].as_str().unwrap();
+                if mode == "url" || mode == "no-url" {
+                    pending = Some(id.clone());
+                    let mut p = json!({
+                        "sessionId":session,"mode":"url","message":text,"elicitationId":"url-1",
+                        "url": if text=="unsafe" {"file:///tmp/path"}else{"https://example.test/approve"}
+                    });
+                    if text == "mixed" {
+                        p["requestedSchema"] = json!({"type":"object","properties":{}});
+                    }
+                    send(
+                        json!({"jsonrpc":"2.0","id":"url","method":"elicitation/create","params":p}),
+                    );
+                    continue;
+                }
                 if mode == "forms" || mode == "no-forms" {
                     pending = Some(id.clone());
                     send(
@@ -259,6 +279,16 @@ fn main() {
                 }
             }
             "answer" => {
+                if id == "url" {
+                    assert!(msg["result"]["content"].is_null());
+                    chunk(
+                        session,
+                        "agent_message_chunk",
+                        msg["result"]["action"].as_str().unwrap(),
+                    );
+                    respond(&pending.take().unwrap(), json!({"stopReason":"end_turn"}));
+                    continue;
+                }
                 if id == "form" {
                     let action = msg["result"]["action"].as_str().unwrap();
                     if action == "accept" {

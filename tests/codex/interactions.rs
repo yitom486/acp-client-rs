@@ -324,3 +324,88 @@ async fn native_mcp_approval_checks_scope_and_never_persists() {
     .unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn native_policy_switch_changes_the_next_turn_and_host_reviewer_together() {
+    let tmp = tempdir().unwrap();
+    let config = fixture(tmp.path(), "policy-switch").with_reviewer(|_| async { true });
+    with_session(config, tmp.path(), OpenMode::New, async |chat| {
+        for (policy, expected) in [
+            (ApprovalPolicy::Never, "decline"),
+            (ApprovalPolicy::OnRequest, "accept"),
+        ] {
+            chat.set_approval_policy(policy)?;
+            let mut out = String::new();
+            chat.prompt("approval", |s| out.push_str(s)).await?;
+            assert_eq!(out, expected);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn url_and_openai_form_require_their_own_handlers_and_valid_scope() {
+    use acp_client::adapters::{
+        elicitation::UrlDecision,
+        mcp::{McpServer, McpServerStdio},
+    };
+    for enabled in [false, true] {
+        let tmp = tempdir().unwrap();
+        let mut config = plan(tmp.path()).with_mcp_form(|_| async { panic!("wrong handler") });
+        config
+            .mcp_servers
+            .push(McpServer::Stdio(McpServerStdio::new("math", "fake")));
+        if enabled {
+            config = config
+                .with_mcp_url(|req| async move {
+                    assert_eq!(req.message, "link");
+                    assert_eq!(req.server_name.as_deref(), Some("math"));
+                    assert_eq!(req.url.host_str(), Some("example.test"));
+                    UrlDecision::Accept
+                })
+                .with_openai_form(|req| async move {
+                    assert!(matches!(
+                        req.message.as_str(),
+                        "extended" | "extended-invalid"
+                    ));
+                    let n = if req.message == "extended" { 1 } else { 2 };
+                    FormAnswer::Submit([("n".into(), Field::Integer(n))].into())
+                });
+        }
+        with_session(config, tmp.path(), OpenMode::New, async |chat| {
+            let cancel = json!({"action":"cancel"});
+            for s in [
+                "link-other",
+                "link-server",
+                "link-mixed",
+                "link-approval",
+                "extended-invalid",
+                "extended-extra",
+                "extended-object",
+            ] {
+                assert_eq!(reply(chat, s).await, cancel);
+            }
+            assert_eq!(
+                reply(chat, "link").await,
+                if enabled {
+                    json!({"action":"accept"})
+                } else {
+                    cancel.clone()
+                }
+            );
+            assert_eq!(
+                reply(chat, "extended").await,
+                if enabled {
+                    json!({"action":"accept","content":{"n":1}})
+                } else {
+                    cancel
+                }
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

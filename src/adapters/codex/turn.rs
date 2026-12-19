@@ -84,7 +84,7 @@ impl Conversation {
             }) => result.map_err(|_| Error::TimedOut)??,
         };
         let thread = &self.opened.id;
-        let mut params = json!({"threadId":thread});
+        let mut params = json!({"threadId":thread,"approvalPolicy":self.config.approval.as_str()});
         params["input"] = input;
         if let Some(mode) = self.config.collaboration_mode {
             let mode = match mode {

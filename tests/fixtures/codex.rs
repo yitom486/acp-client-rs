@@ -266,6 +266,12 @@ fn main() {
                 }
                 n += 1;
                 turn = format!("t{n}");
+                if mode == "policy-switch" {
+                    assert_eq!(
+                        p["approvalPolicy"],
+                        if n == 1 { "never" } else { "on-request" }
+                    );
+                }
                 if matches!(
                     mode.as_str(),
                     "media" | "vision" | "unlisted" | "missing-caps" | "no-catalog"

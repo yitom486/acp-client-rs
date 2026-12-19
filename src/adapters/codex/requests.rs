@@ -1,5 +1,11 @@
 use super::{Approval, ApprovalPolicy, Config, FormAnswer, string, wire};
-use crate::{Error, adapters::forms};
+use crate::{
+    Error,
+    adapters::{
+        elicitation::{UrlDecision, UrlRequest},
+        forms,
+    },
+};
 use agent_client_protocol::v1::schema::ElicitationSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -70,7 +76,7 @@ pub struct McpForm {
     pub server_name: String,
     /// Message for the user.
     pub message: String,
-    /// Schema to render. The host enforces individual field constraints.
+    /// Schema to render. The host enforces format hints and business rules.
     pub requested_schema: ElicitationSchema,
 }
 
@@ -86,7 +92,26 @@ impl Config {
         self.questions = Some(Box::new(move |request| Box::pin(handler(request))));
         self
     }
-    /// Handle standard MCP forms independently from tool approvals. URL requests are cancelled.
+    /// Handle the supported object-schema subset of Codex openaiForm requests.
+    pub fn with_openai_form<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(McpForm) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = FormAnswer> + Send + 'static,
+    {
+        self.openai_forms = Some(Box::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Opt in to HTTPS requests from explicitly configured MCP servers.
+    /// The host must obtain user consent. No link is opened by this library.
+    pub fn with_mcp_url<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(UrlRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = UrlDecision> + Send + 'static,
+    {
+        self.urls = Some(Box::new(move |req| Box::pin(handler(req))));
+        self
+    }
+    /// Handle standard MCP forms independently from tool approvals.
     pub fn with_mcp_form<F, Fut>(mut self, handler: F) -> Self
     where
         F: Fn(McpForm) -> Fut + Send + Sync + 'static,
@@ -201,21 +226,59 @@ async fn approve_tool(config: &Config, p: &Value) -> Option<Value> {
 }
 
 async fn form(config: &Config, p: &Value) -> Option<Value> {
+    if crate::adapters::elicitation::mixed(p) {
+        return None;
+    }
     if p["_meta"].get("codex_approval_kind").is_some() {
         if p["mode"] != "form" {
             return None;
         }
         return approve_tool(config, p).await;
     }
-    let handler = config.forms.as_ref()?;
-    if p["mode"] != "form"
-        || p["requestedSchema"]["type"] != "object"
-        || !p["requestedSchema"]["properties"].is_object()
-    {
+    let handler = match p["mode"].as_str()? {
+        "form" => config.forms.as_ref()?,
+        "openaiForm" => config.openai_forms.as_ref()?,
+        "url" => {
+            let name = string(&p["serverName"]).ok()?;
+            if !config
+                .mcp_servers
+                .iter()
+                .any(|s| crate::adapters::mcp::name(s).ok() == Some(name))
+            {
+                return None;
+            }
+            let request = UrlRequest::parse(
+                p["threadId"].as_str()?,
+                Some(name),
+                p["elicitationId"].as_str()?,
+                p["message"].as_str()?,
+                p["url"].as_str()?,
+            )?;
+            return match config.urls.as_ref()?(request).await {
+                UrlDecision::Accept => Some(json!({"action":"accept"})),
+                UrlDecision::Decline => Some(json!({"action":"decline"})),
+                UrlDecision::Cancel => None,
+            };
+        }
+        _ => return None,
+    };
+    if p["requestedSchema"]["type"] != "object" || !p["requestedSchema"]["properties"].is_object() {
         return None;
     }
     let request: McpForm = serde_json::from_value(p.clone()).ok()?;
     if request.server_name.trim().is_empty() {
+        return None;
+    }
+    // openaiForm permits richer schemas. Never present a lossy conversion as a supported form.
+    if p["mode"] == "openaiForm"
+        && (serde_json::to_value(&request.requested_schema).ok()? != p["requestedSchema"]
+            || request.requested_schema.properties.values().any(|prop| {
+                matches!(
+                    prop,
+                    agent_client_protocol::v1::schema::ElicitationPropertySchema::Other(_)
+                )
+            }))
+    {
         return None;
     }
     let schema = request.requested_schema.clone();

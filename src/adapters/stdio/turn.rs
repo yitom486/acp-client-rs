@@ -298,6 +298,15 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
         ),
         None => (None, None, None),
     };
+    let forms = match &dispatch {
+        agent_client_protocol::Dispatch::Request(req, _)
+            if req.method() == "elicitation/create"
+                && crate::adapters::elicitation::mixed(req.params()) =>
+        {
+            None
+        }
+        _ => forms,
+    };
     let params = match &dispatch {
         agent_client_protocol::Dispatch::Request(req, _)
             if req.method() == "session/request_permission" =>

@@ -218,3 +218,14 @@ pub(super) async fn respond(
     }
     Ok(())
 }
+
+impl super::Conversation {
+    /// Replace the host policy between turns. Successful replacement forgets all
+    /// prior session grants. Invalid rules leave the current policy untouched.
+    pub fn set_permissions(&mut self, permissions: Permissions) -> Result<(), Error> {
+        self.route.as_ref().ok_or(Error::SessionClosed)?;
+        let approvals = Approvals::new(permissions, &self.backend.servers)?;
+        self.host.approvals = approvals;
+        Ok(())
+    }
+}

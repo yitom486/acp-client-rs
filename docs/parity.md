@@ -14,7 +14,7 @@ Rust 宿主可用独立连接并发运行会话，并试用附件、审批与恢
 | images、blocks、audioFallbackText | [输入测试](../tests/prompts.rs)覆盖五类 ACP 内容及 Codex 图文音频 | 只接受一份有序输入。转写文本由宿主明确另行提交。能力未知或无法无损映射时拒绝该轮 |
 | capabilities、setConfigOption、setMode | [标准 ACP 配置和回读](../src/adapters/stdio/state.rs)、[Codex 模型和推理强度选择](../src/adapters/codex/models.rs) | 标准配置按实际 ID，Codex 由下一轮应用并可单独回读。独立旧式 setMode 和各厂商扩展待补 |
 | subscribe、availableCommands、usage、quota | 两个适配器支持实时工具活动、上下文占用和用量快照。[Codex 单轮差额](../src/adapters/codex/usage.rs)仅在基线已知时提供 | [统一订阅](../src/adapters/events.rs)只传活动元数据。标准 ACP 接收命令快照，Codex 可显式读账户配额与接收变更提示。尚无跨厂商统一账户接口 |
-| 权限、信任规则、交互 | [ACP 策略](../src/adapters/stdio/permissions.rs)、[Codex 审批与表单](../src/adapters/codex/requests.rs) | 支持一次性工具审批、显式工具信任、标准表单和 Codex 提问。动态改授权策略、URL 与扩展表单待补 |
+| 权限、信任规则、交互 | [ACP 策略](../src/adapters/stdio/permissions.rs)、[Codex 审批与表单](../src/adapters/codex/requests.rs) | 支持逐次审批、精确工具授权、轮间切换策略、标准表单、HTTPS 确认、Codex 提问与基础 openaiForm。尚未跟踪 URL 完成通知或支持任意嵌套表单 |
 | MCP 注册、连接健康、会话恢复 | [服务配置](../src/adapters/mcp.rs)支持 ACP stdio、HTTP、SSE，Codex stdio、HTTP | [标准宿主发现信号](../src/adapters/stdio/recovery.rs)与 [Codex 线程工具检查](../src/adapters/codex/recovery.rs)可触发严格恢复。[回环测试](../tests/mcp_transport.rs)覆盖 HTTP 和 SSE 断线与 HTTP 授权撤销。宿主仍负责实际 MCP 传输和作用域绑定 |
 | steer、fork、rewind、compact | 标准 ACP 可从末尾分支。Codex 可指定包含的最后一轮，支持[当前轮追加文本](../src/adapters/codex/steer.rs)、确认压缩完成和分页持久线程撤销 | 标准 ACP 适配器尚未接入厂商的追加、撤销、压缩扩展。Codex 尚未支持追加媒体、指定轮之前分支和旧式历史。撤销不会撤销外部操作 |
 | authenticate、logout、运行时查找、插件、厂商扩展 | [按名查找路径](../src/adapters/runtime.rs)、标准 ACP v1 握手和认证方式发现、[Codex 身份与账户查询](../src/adapters/codex/account.rs) | 登录、退出仍由 CLI 负责。握手未覆盖所有厂商扩展，尚无统一版本兼容表。其他运行时见[迁移清单](migration.md) |
@@ -31,5 +31,5 @@ Rust 宿主可用独立连接并发运行会话，并试用附件、审批与恢
 ## 下一批验收
 
 1. 在 LexDistill 的实际工具桥上绑定经确认的会话、凭据与工具发现。用真实业务调用验证断线、撤权、跨会话隔离和中途取消。
-2. 在 AgentPools 验证并发配额、租约释放和进程复用。在下游检查主聊、专题与临时导入的持久化范围。
+2. [下游联测](../scripts/downstream.rs)已覆盖双租约、独立取消、主聊与专题隔离、严格恢复及幂等重放。继续验证配额饱和、进程复用和真实应用的临时导入范围。
 3. 验证已登录账户的真实配额窗口、各种运行时的登录流程及所需扩展。按下游需求接入，再用正式版本做干净安装测试。

@@ -125,7 +125,10 @@ printf '延续上次讨论\n' | CODEX_THREAD_ID="<上次的线程 ID>" cargo run
 | 回答 Codex 提问 | `with_user_input` 接收一组问题，按题目 ID 返回 `Answers`。空映射表示不回答。选项用标签原文，标记为 `is_secret` 的答案应由宿主遮挡并避免记录 |
 | 打开计划模式 | 显式设置 `config.collaboration_mode = Some(CollaborationMode::Plan)`。仅设置模式时开启实验 API，指定 `Default` 可切回普通模式。未设置时服从服务端配置 |
 | 逐次审批 MCP 工具 | `with_mcp_approval` 仅在 `OnRequest` 下处理显式配置的服务。回调收到活动线程、轮次、服务名、工具名和可选参数，返回 true 只同意本次请求。需要逐次审批的工具不要同时设为固定信任 |
-| 处理标准 MCP 表单 | `with_mcp_form` 接收服务名、问题和字段定义，返回 `FormAnswer`。宿主负责选项、范围和格式校验。URL 交互和扩展表单默认取消 |
+| 处理标准 MCP 表单 | `with_mcp_form` 接收服务名、问题和字段定义，返回 `FormAnswer` |
+| 处理 Codex 扩展表单 | `with_openai_form` 单独接收能完整映射到 ACP 字段的 `openaiForm`。嵌套对象或转换会丢失约束的请求取消 |
+| 确认外部链接 | `with_mcp_url` 仅对已配置服务启用，宿主向用户确认后返回 `UrlDecision` |
+| 在两轮之间调整审批 | `chat.set_approval_policy(ApprovalPolicy::OnRequest)?` 从下一次 `turn/start` 生效。沙箱和固定 MCP 授权保持不变，修改这些配置需重新打开连接 |
 | 显示工具活动 | `with_tool_events` 接收开始、进度、命令或文件操作输出、补丁变更数量和结束事件。按线程、轮次与条目 ID 关联，勿阻塞回调或直接记录原始输出 |
 | 读持久化历史 | `chat.turns(20)?` 按新到旧分页。`chat.items(None, 50)?` 按旧到新分页，也可传 `Some(turn_id)` 限定一轮。调用 `next_page().await?` 直到返回 `None` |
 
@@ -170,7 +173,15 @@ let options = SessionOptions {
 | `Permissions::new(PermissionMode::Session)` | 重复请求的工具、输入、选项等完全相同，可复用本次连接上已明确批准的一次性选择。重连清空 |
 | `Permissions::new(PermissionMode::Auto)` | 对普通授权请求选择唯一的 `allow_once`。范围包含非 MCP 工具，例如 Agent 的命令执行。只应对可信 Agent 和工作区启用 |
 
-`trust_tool` 接受已配置的服务名与精确工具名，适合仅放行指定工具。自动决策遇到风险提示、未知扩展、交互提问或缺少唯一一次性选项时会交给宿主。全自动模式不会代答用户表单。通过 `SessionOptions.forms` 显式注册 `FormHandler` 才声明支持会话表单。更多细节见[宿主交互设计](docs/architecture.md)。
+`trust_tool` 接受已配置的服务名与精确工具名，适合仅放行指定工具。自动决策遇到风险提示、未知扩展、交互提问或缺少唯一一次性选项时会交给宿主。全自动模式不会代答用户表单。两轮之间可用 `chat.set_permissions(Permissions::default())?` 替换当前宿主策略。成功后清除旧会话授权，规则无效时保留原策略。
+
+### 表单与外部链接
+
+标准 ACP 通过 `SessionOptions.forms` 注册 `FormHandler::new(handle_form)`。只处理链接时用 `FormHandler::default().with_url(handle_url)`，两者都需要时用 `FormHandler::new(handle_form).with_url(handle_url)`。只声明已注册的能力。
+
+两种适配器共用[字段校验](src/adapters/forms.rs)。提交时检查字段名、必填项、类型、Unicode 字符数、选项、数值范围、多选项数和 Rust 正则。格式提示和业务规则仍由宿主检查。
+
+[URL 交互](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)默认取消。启用后仅接收无内嵌用户名或密码的 HTTPS 链接。宿主应展示来源与实际目标，取得用户明确同意后再打开，避免记录敏感链接。客户端不会访问链接。`adapters::elicitation::UrlDecision::Accept` 只表示用户同意，不能据此判定登录成功。详见[宿主交互设计](docs/architecture.md)。
 
 命令行示例可在 Agent 路径之前重复传入 `--mcp-stdio 名称 可执行路径`。另加 `--auto` 才启用全自动。示例只处理文本批次，不提供交互审批界面。
 

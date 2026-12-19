@@ -100,6 +100,33 @@ pub fn start(text: &str, turn: &str) {
             ask(turn, 91, "pending");
             ask(turn, 92, "valid");
         }
+        "extended" | "extended-invalid" | "extended-extra" | "extended-object" => {
+            let mut schema = json!({"type":"object","properties":{"n":{"type":"integer","maximum":1}},"required":["n"]});
+            match text {
+                "extended-extra" => schema["properties"]["n"]["multipleOf"] = json!(2),
+                "extended-object" => {
+                    schema["properties"]["nested"] = json!({"type":"object","properties":{}})
+                }
+                _ => {}
+            }
+            send(
+                json!({"method":"mcpServer/elicitation/request","id":text,"params":{
+                    "threadId":"saved","turnId":turn,"serverName":"math","mode":"openaiForm","message":text,
+                    "requestedSchema":schema
+                }}),
+            );
+        }
+        s if s.starts_with("link") => {
+            let mut p = json!({"threadId":"saved","turnId":turn,"mode":"url","url":"https://example.test/auth","elicitationId":"id","serverName":"math","message":text});
+            match text {
+                "link-other" => p["turnId"] = json!("wrong"),
+                "link-server" => p["serverName"] = json!("unknown"),
+                "link-mixed" => p["requestedSchema"] = json!({}),
+                "link-approval" => p["_meta"] = json!({"codex_approval_kind":"mcp_tool_call"}),
+                _ => {}
+            }
+            send(json!({"method":"mcpServer/elicitation/request","id":text,"params":p}));
+        }
         "form" | "extra" | "url" | "decline" => {
             send(
                 json!({"method":"mcpServer/elicitation/request","id":text,"params":{

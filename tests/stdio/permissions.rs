@@ -297,3 +297,84 @@ async fn forms_are_independent_of_auto_permissions_and_validate_reply_shape() {
         assert_released(dir).await;
     }
 }
+
+#[tokio::test]
+async fn replacing_the_policy_is_atomic_and_clears_remembered_grants() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let policy =
+        Permissions::new(PermissionMode::Session).with_reviewer(|_| async { Some("yes".into()) });
+    let opts = SessionOptions {
+        permissions: policy,
+        mcp_servers: vec![local("math")],
+        limits: limits(),
+        ..Default::default()
+    };
+    with_session(
+        fixture(dir, "policy"),
+        dir,
+        OpenMode::New,
+        opts,
+        async |chat| {
+            let req = ask("mcp__math__add", "a", 1).to_string();
+            let mut out = String::new();
+            chat.prompt(&req, |s| out.push_str(s)).await?;
+            chat.set_permissions(Permissions::new(PermissionMode::Session))?;
+            chat.prompt(&req, |s| out.push_str(s)).await?;
+            chat.set_permissions(Permissions::default().trust_tool("math", "add"))?;
+            assert_eq!(
+                chat.set_permissions(Permissions::default().trust_tool("missing", "add")),
+                Err(Error::InvalidMcp)
+            );
+            chat.prompt(&req, |s| out.push_str(s)).await?;
+            chat.set_permissions(Permissions::default())?;
+            chat.prompt(&req, |s| out.push_str(s)).await?;
+            assert_eq!(out, "yescancelledyescancelled");
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn url_consent_is_separate_from_automatic_permissions_and_form_submission() {
+    use acp_client::adapters::elicitation::UrlDecision;
+    for enabled in [false, true] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let opts = SessionOptions {
+            permissions: Permissions::new(PermissionMode::Auto),
+            forms: enabled.then(|| {
+                FormHandler::default().with_url(|req| async move {
+                    assert_eq!(req.url.host_str(), Some("example.test"));
+                    assert_eq!(req.session_id, "fixture-1");
+                    assert_eq!(req.elicitation_id, "url-1");
+                    match req.message.as_str() {
+                        "allow" => UrlDecision::Accept,
+                        "decline" => UrlDecision::Decline,
+                        _ => panic!("unexpected URL"),
+                    }
+                })
+            }),
+            limits: limits(),
+            ..Default::default()
+        };
+        let mode = if enabled { "url" } else { "no-url" };
+        with_session(fixture(dir, mode), dir, OpenMode::New, opts, async |chat| {
+            for (text, outcome) in [
+                ("allow", "accept"),
+                ("decline", "decline"),
+                ("unsafe", "cancel"),
+                ("mixed", "cancel"),
+            ] {
+                let mut out = String::new();
+                chat.prompt(text, |s| out.push_str(s)).await?;
+                assert_eq!(out, if enabled { outcome } else { "cancel" });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

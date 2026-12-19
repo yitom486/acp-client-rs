@@ -71,6 +71,8 @@ pub struct Config {
     pub(super) questions: Option<Callback<UserInput, Answers>>,
     pub(super) tool_approval: Option<Callback<super::McpToolApproval, bool>>,
     pub(super) forms: Option<Callback<McpForm, FormAnswer>>,
+    pub(super) openai_forms: Option<Callback<McpForm, FormAnswer>>,
+    pub(super) urls: Option<crate::adapters::elicitation::Handler>,
     pub(super) events: Option<Box<dyn Fn(ToolEvent) + Send + Sync>>,
     trusted: HashSet<(String, String)>,
 }
@@ -90,6 +92,8 @@ impl Default for Config {
             questions: None,
             tool_approval: None,
             forms: None,
+            openai_forms: None,
+            urls: None,
             events: None,
             trusted: HashSet::new(),
         }
@@ -133,10 +137,7 @@ impl Config {
             Sandbox::ReadOnly => "read-only",
             Sandbox::WorkspaceWrite => "workspace-write",
         };
-        let policy = match self.approval {
-            ApprovalPolicy::Never => "never",
-            ApprovalPolicy::OnRequest => "on-request",
-        };
+        let policy = self.approval.as_str();
         let mut params = json!({"cwd":cwd,"sandbox":sandbox,"approvalPolicy":policy});
         if let Some(model) = &self.model {
             params["model"] = json!(model);
@@ -174,5 +175,23 @@ impl Config {
             params["config"] = json!({"mcp_servers":servers});
         }
         Ok(params)
+    }
+}
+
+impl ApprovalPolicy {
+    pub(super) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Never => "never",
+            Self::OnRequest => "on-request",
+        }
+    }
+}
+impl super::Conversation {
+    /// Select the policy sent on the next and subsequent turns, including after
+    /// restoration. Does not change sandbox settings or fixed MCP trust rules.
+    pub fn set_approval_policy(&mut self, policy: ApprovalPolicy) -> Result<(), Error> {
+        self.wire.as_ref().ok_or(Error::SessionClosed)?;
+        self.config.approval = policy;
+        Ok(())
     }
 }

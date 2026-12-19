@@ -1,19 +1,24 @@
 use super::permissions::Approvals;
+use crate::adapters::elicitation::{Handler, UrlDecision, UrlRequest};
 pub use crate::adapters::forms::{Field, FormAnswer};
 pub use agent_client_protocol::v1::schema::{CreateElicitationRequest, ElicitationAcceptAction};
 use agent_client_protocol::{
     JsonRpcResponse, Responder,
     v1::schema::{
         ClientCapabilities, CreateElicitationResponse, ElicitationAction, ElicitationCapabilities,
-        ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
+        ElicitationFormCapabilities, ElicitationMode, ElicitationScope, ElicitationUrlCapabilities,
     },
 };
 use std::{future::Future, pin::Pin};
 
 type FormFuture = Pin<Box<dyn Future<Output = FormAnswer> + Send>>;
 
-/// Opt in to session-scoped ACP forms. URLs and non-session questions are unsupported.
-pub struct FormHandler(Box<dyn Fn(CreateElicitationRequest) -> FormFuture + Send + Sync>);
+/// Separate opt-ins for session-scoped forms and URL requests.
+#[derive(Default)]
+pub struct FormHandler {
+    form: Option<Box<dyn Fn(CreateElicitationRequest) -> FormFuture + Send + Sync>>,
+    url: Option<Handler>,
+}
 impl FormHandler {
     /// The callback must yield while waiting for user input and tolerate cancellation.
     pub fn new<F, Fut>(handler: F) -> Self
@@ -21,7 +26,20 @@ impl FormHandler {
         F: Fn(CreateElicitationRequest) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = FormAnswer> + Send + 'static,
     {
-        Self(Box::new(move |req| Box::pin(handler(req))))
+        Self {
+            form: Some(Box::new(move |req| Box::pin(handler(req)))),
+            url: None,
+        }
+    }
+
+    /// Ask the user before proceeding to an external HTTPS destination.
+    pub fn with_url<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(UrlRequest) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = UrlDecision> + Send + 'static,
+    {
+        self.url = Some(Box::new(move |req| Box::pin(handler(req))));
+        self
     }
 }
 
@@ -34,13 +52,20 @@ pub(super) struct Host {
 impl Host {
     pub fn capabilities(&self) -> ClientCapabilities {
         let caps = ClientCapabilities::new();
-        if self.forms.is_some() {
-            caps.elicitation(
-                ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()),
-            )
-        } else {
-            caps
+        let Some(h) = &self.forms else {
+            return caps;
+        };
+        let mut elicitation = ElicitationCapabilities::new();
+        if h.form.is_some() {
+            elicitation = elicitation.form(ElicitationFormCapabilities::new());
         }
+        if h.url.is_some() {
+            elicitation = elicitation.url(ElicitationUrlCapabilities::new());
+        }
+        if h.form.is_none() && h.url.is_none() {
+            return caps;
+        }
+        caps.elicitation(elicitation)
     }
 }
 
@@ -99,6 +124,23 @@ async fn resolve_form(
     handler: &FormHandler,
     req: CreateElicitationRequest,
 ) -> Option<ElicitationAction> {
+    if let ElicitationMode::Url(mode) = &req.mode {
+        let ElicitationScope::Session(scope) = &mode.scope else {
+            return None;
+        };
+        let link = UrlRequest::parse(
+            &scope.session_id.to_string(),
+            None,
+            &mode.elicitation_id.to_string(),
+            &req.message,
+            &mode.url,
+        )?;
+        return Some(match handler.url.as_ref()?(link).await {
+            UrlDecision::Accept => ElicitationAction::Accept(ElicitationAcceptAction::new()),
+            UrlDecision::Decline => ElicitationAction::Decline,
+            UrlDecision::Cancel => ElicitationAction::Cancel,
+        });
+    }
     let ElicitationMode::Form(mode) = &req.mode else {
         return None;
     };
@@ -106,7 +148,7 @@ async fn resolve_form(
         return None;
     }
     let schema = &mode.requested_schema;
-    let fields = match (handler.0)(req.clone()).await {
+    let fields = match handler.form.as_ref()?(req.clone()).await {
         FormAnswer::Cancel => return None,
         FormAnswer::Decline => return Some(ElicitationAction::Decline),
         FormAnswer::Submit(fields) => fields,
