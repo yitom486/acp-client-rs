@@ -83,6 +83,12 @@ impl Conversation {
                 self.native_input(blocks).await
             }) => result.map_err(|_| Error::TimedOut)??,
         };
+        // No catalog RPCs may be interleaved with a live turn's replies.
+        let caps = if receiver.is_some() {
+            self.cached_input_modalities()?
+        } else {
+            Default::default()
+        };
         let thread = &self.opened.id;
         let mut params = json!({"threadId":thread,"approvalPolicy":self.config.approval.as_str()});
         params["input"] = input;
@@ -159,7 +165,7 @@ impl Conversation {
             items: HashMap::new(),
         };
         let mut requests = Requests::default();
-        let mut inbox = super::steer::Inbox::new(receiver);
+        let mut inbox = super::steer::Inbox::new(receiver, caps);
         while stop.is_none() {
             let reviewing = requests.waiting();
             let msg = tokio::select! {

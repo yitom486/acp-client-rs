@@ -1,13 +1,13 @@
-use super::{Wire, wire};
-use crate::Error;
+use super::{InputModalities, Wire, input::Input, wire};
+use crate::{Error, prompt::ContentBlock};
 use serde_json::{Value, json};
 use std::future::pending;
 use tokio::sync::{mpsc, oneshot};
 
 type Reply = oneshot::Sender<Result<(), Error>>;
-pub(super) struct Instruction(String, Reply);
+pub(super) struct Instruction(Vec<ContentBlock>, Reply);
 
-/// A single turn's text input handle. Dropped receivers never forward data to later turns.
+/// A single turn's input handle. Dropped receivers never forward data to later turns.
 #[derive(Clone)]
 pub struct Steering(mpsc::Sender<Instruction>);
 /// Move this into exactly one prompt_steerable call.
@@ -23,15 +23,20 @@ impl Steering {
     /// Append text to the running turn. Returns only after server acceptance or failure.
     /// Dropping this future cannot withdraw an instruction already sent.
     pub async fn steer(&self, text: &str) -> Result<(), Error> {
-        if text.trim().is_empty() {
-            return Err(Error::EmptyPrompt);
-        }
         if text.len() > wire::MAX_FRAME {
             return Err(Error::InputLimit);
         }
+        self.steer_blocks(vec![text.to_owned().into()]).await
+    }
+
+    /// Append ordered ACP content to this turn. For Codex, call input_modalities
+    /// before starting the turn to confirm image or audio support. Pi accepts
+    /// nonempty text followed by images. Invalid input leaves the turn running.
+    pub async fn steer_blocks(&self, blocks: Vec<ContentBlock>) -> Result<(), Error> {
+        crate::prompt::validate(&blocks)?;
         let (tx, rx) = oneshot::channel();
         self.0
-            .send(Instruction(text.into(), tx))
+            .send(Instruction(blocks, tx))
             .await
             .map_err(|_| Error::SessionClosed)?;
         rx.await.map_err(|_| Error::SessionClosed)?
@@ -41,12 +46,14 @@ impl Steering {
 /// At most one outstanding RPC. Keep polling normal events while awaiting its reply.
 pub(super) struct Inbox {
     receiver: Option<SteeringReceiver>,
+    caps: InputModalities,
     outstanding: Option<(u64, Reply)>,
 }
 impl Inbox {
-    pub fn new(receiver: Option<SteeringReceiver>) -> Self {
+    pub fn new(receiver: Option<SteeringReceiver>, caps: InputModalities) -> Self {
         Self {
             receiver,
+            caps,
             outstanding: None,
         }
     }
@@ -69,12 +76,19 @@ impl Inbox {
         turn: &str,
         instruction: Instruction,
     ) -> Result<(), Error> {
-        let Instruction(text, reply) = instruction;
+        let Instruction(blocks, reply) = instruction;
         if reply.is_closed() {
             return Ok(());
         }
-        let params =
-            json!({"threadId":thread,"expectedTurnId":turn,"input":[{"type":"text","text":text}]});
+        let input = match Input::encode(blocks).and_then(|input| input.checked(self.caps)) {
+            Ok(input) => input,
+            Err(err) => {
+                let _ = reply.send(Err(err));
+                return Ok(());
+            }
+        };
+        let mut params = json!({"threadId":thread,"expectedTurnId":turn});
+        params["input"] = input;
         match wire.request("turn/steer", params).await {
             Ok(id) => self.outstanding = Some((id, reply)),
             Err(Error::InputLimit) => {
@@ -115,10 +129,10 @@ impl Inbox {
 }
 #[cfg(feature = "runtimes")]
 impl SteeringReceiver {
-    pub(crate) async fn instruction(&mut self) -> (String, Reply) {
+    pub(crate) async fn instruction(&mut self) -> (Vec<ContentBlock>, Reply) {
         loop {
             match self.0.recv().await {
-                Some(Instruction(text, reply)) if !reply.is_closed() => return (text, reply),
+                Some(Instruction(blocks, reply)) if !reply.is_closed() => return (blocks, reply),
                 Some(_) => continue,
                 None => return pending().await,
             }

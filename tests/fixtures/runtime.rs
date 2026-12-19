@@ -306,7 +306,14 @@ fn pi(msg: &Value) {
             }
             "compact" => json!({}),
             "steer" => {
-                assert_eq!(msg["message"], "append");
+                if msg["message"] == "image" {
+                    assert_eq!(
+                        msg["images"],
+                        json!([{"type":"image","mimeType":"image/png","data":"eA=="}])
+                    );
+                } else {
+                    assert_eq!(msg["message"], "append");
+                }
                 send(json!({"type":"agent_settled","aborted":false}));
                 json!({})
             }

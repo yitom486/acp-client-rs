@@ -78,15 +78,20 @@ impl Conversation {
     }
     /// Get the advertised media capabilities of the current selection.
     pub async fn input_modalities(&mut self) -> Result<InputModalities, Error> {
-        let target = self.model.clone();
-        let list = match self.models().await {
-            Err(Error::MethodNotFound) => {
-                self.catalog = Some(vec![]);
-                return Ok(InputModalities::default());
+        match self.models().await {
+            Err(Error::MethodNotFound) => self.catalog = Some(vec![]),
+            result => {
+                result?;
             }
-            result => result?,
-        };
-        let mut matches = list.iter().filter(|m| m.model == target || m.id == target);
+        }
+        self.cached_input_modalities()
+    }
+
+    pub(super) fn cached_input_modalities(&self) -> Result<InputModalities, Error> {
+        let list = self.catalog.as_deref().unwrap_or_default();
+        let mut matches = list
+            .iter()
+            .filter(|m| m.model == self.model || m.id == self.model);
         let caps = matches.next().map(|m| m.modalities).unwrap_or_default();
         if matches.next().is_some() {
             return Err(Error::InvalidResponse);

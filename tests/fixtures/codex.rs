@@ -155,7 +155,18 @@ fn main() {
             "turn/steer" => {
                 assert_eq!(p["expectedTurnId"], turn);
                 assert_eq!(p["threadId"], "saved");
-                assert_eq!(p["input"], json!([{"type":"text","text":"clarify"}]));
+                if mode == "steer-media" {
+                    assert_eq!(
+                        p["input"],
+                        json!([
+                            {"type":"text","text":"clarify"},
+                            {"type":"image","url":"data:image/png;base64,eA=="},
+                            {"type":"audio","url":"data:audio/wav;base64,UklGRg=="}
+                        ])
+                    );
+                } else {
+                    assert_eq!(p["input"], json!([{"type":"text","text":"clarify"}]));
+                }
                 delta("saved", &turn, "continued");
                 if mode == "late-steer" {
                     end(&turn, "completed");
@@ -235,7 +246,7 @@ fn main() {
             "model/list" if mode == "no-catalog" => {
                 send(json!({"id":id,"error":{"code":-32601,"message":"no catalog"}}))
             }
-            "model/list" if mode == "media" || mode == "vision" => {
+            "model/list" if matches!(mode.as_str(), "media" | "vision" | "steer-media") => {
                 assert_eq!(p["includeHidden"], true);
                 if p["cursor"].is_null() {
                     ok(
@@ -245,7 +256,7 @@ fn main() {
                 } else {
                     assert_eq!(p["cursor"], "next");
                     let mut caps = vec!["text", "image"];
-                    if mode == "media" {
+                    if mode == "media" || mode == "steer-media" {
                         caps.push("audio");
                     }
                     ok(

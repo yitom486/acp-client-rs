@@ -72,10 +72,17 @@ pub(super) async fn turn(
         let msg = tokio::select! {
             biased;
             msg=out.next(process)=>msg?,
-            (text,reply)=async {steering.as_mut().unwrap().instruction().await},if steering.is_some() && accepted && !settled && outstanding.is_none()=>{
+            (blocks,reply)=async {steering.as_mut().unwrap().instruction().await},if steering.is_some() && accepted && !settled && outstanding.is_none()=>{
                 serial+=1;
                 let id=format!("steer-{request}-{serial}");
-                match process.send(json!({"type":"steer","id":id,"message":text})).await{
+                let frame = match super::native::InputFrame::PiSteer(&id).encode(blocks) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        continue;
+                    }
+                };
+                match process.send(frame).await{
                     Ok(())=>outstanding=Some((id,reply)),
                     Err(Error::InputLimit)=>{let _=reply.send(Err(Error::InputLimit));}
                     Err(e)=>return Err(e),

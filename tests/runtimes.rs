@@ -483,6 +483,27 @@ async fn native_cancel_requires_both_ack_and_interrupted_terminal() {
     }
 }
 #[tokio::test]
+async fn pi_steer_blocks_rejects_reordered_text_then_accepts_images() {
+    let dir = tempdir().unwrap();
+    let mut chat = launch("pi").open(dir.path(), OpenMode::New).await.unwrap();
+    let (tx, rx) = acp_client::adapters::codex::steering();
+    let image = ContentBlock::Image(ImageContent::new("eA==", "image/png"));
+    let (turn, steer) = tokio::join!(
+        chat.prompt_steerable("hold", rx, pending(), |_| {}),
+        async {
+            assert_eq!(
+                tx.steer_blocks(vec![image.clone(), "text".into()]).await,
+                Err(Error::UnsupportedBlock("text after Pi image"))
+            );
+            tx.steer_blocks(vec!["image".into(), image]).await
+        }
+    );
+    turn.unwrap();
+    steer.unwrap();
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn pi_steer_is_bound_to_one_turn_even_when_settlement_precedes_ack() {
     let dir = tempdir().unwrap();
     let mut chat = launch("pi").open(dir.path(), OpenMode::New).await.unwrap();

@@ -66,7 +66,7 @@ cargo run --locked --example in_process
 
 标准 ACP 和 Codex 分别复用一个 ACP 连接和一个 App Server。Claude Code 和 Pi 各会话使用独立原生进程。组内固定工作区和登录身份。使用跨会话操作前需要确认对应 CLI 版本允许并发提问。已有的 `stdio::SessionGroup` 和 `codex::ThreadGroup` 入口仍然可用。
 
-### Codex 运行中追加文本与压缩
+### Codex 运行中追加内容与压缩
 
 在 `with_session` 内同时驱动对话和追加请求。每轮新建一对句柄，追加不会自动转为下一轮提问。
 
@@ -79,6 +79,8 @@ let (turn, accepted) = tokio::join!(
 let turn_id = turn?;
 accepted?;
 ```
+
+需要在轮中追加图片或音频时，先在启动该轮前调用 `chat.input_modalities().await?` 查询模型能力，再用 `handle.steer_blocks(blocks)` 传入有序的 ACP 内容块。能力未知时返回 `UnconfirmedBlock`，不发送部分内容。Pi 可用同一追加接口发送文本和图片，文本必须位于图片前。
 
 `accepted` 只确认服务器接受追加指令。已经发出的指令无法通过丢弃 future 撤回。两轮之间可调用 `chat.compact().await?`，等到请求获确认、同一线程和轮次的压缩项完成、该轮成功结束后返回轮次 ID。超时会使连接失效，服务端可能仍在执行。标准 ACP 适配器未提供追加或压缩接口。
 

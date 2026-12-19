@@ -13,6 +13,23 @@ pub struct InputModalities {
 
 impl Conversation {
     pub(super) async fn native_input(&mut self, blocks: Vec<ContentBlock>) -> Result<Value, Error> {
+        let input = Input::encode(blocks)?;
+        let caps = if input.image || input.audio {
+            self.input_modalities().await?
+        } else {
+            InputModalities::default()
+        };
+        input.checked(caps)
+    }
+}
+
+pub(super) struct Input {
+    blocks: Vec<Value>,
+    image: bool,
+    audio: bool,
+}
+impl Input {
+    pub(super) fn encode(blocks: Vec<ContentBlock>) -> Result<Self, Error> {
         let mut image = false;
         let mut audio = false;
         let mut input = Vec::with_capacity(blocks.len());
@@ -38,21 +55,27 @@ impl Conversation {
                 _ => return Err(Error::UnsupportedBlock("extended")),
             });
         }
-        if image || audio {
-            let caps = self.input_modalities().await?;
-            // Codex can replace an unsupported attachment with a text notice
-            // and still report a successful turn. Require positive evidence.
-            for (requested, supported, kind) in
-                [(image, caps.image, "image"), (audio, caps.audio, "audio")]
-            {
-                match (requested, supported) {
-                    (true, None) => return Err(Error::UnconfirmedBlock(kind)),
-                    (true, Some(false)) => return Err(Error::UnsupportedBlock(kind)),
-                    _ => {}
-                }
+        Ok(Self {
+            blocks: input,
+            image,
+            audio,
+        })
+    }
+
+    pub(super) fn checked(self, caps: InputModalities) -> Result<Value, Error> {
+        // Codex can replace an unsupported attachment with a text notice
+        // and still report a successful turn. Require positive evidence.
+        for (requested, supported, kind) in [
+            (self.image, caps.image, "image"),
+            (self.audio, caps.audio, "audio"),
+        ] {
+            match (requested, supported) {
+                (true, None) => return Err(Error::UnconfirmedBlock(kind)),
+                (true, Some(false)) => return Err(Error::UnsupportedBlock(kind)),
+                _ => {}
             }
         }
-        Ok(Value::Array(input))
+        Ok(Value::Array(self.blocks))
     }
 }
 

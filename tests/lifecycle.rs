@@ -224,6 +224,47 @@ async fn compaction_requires_item_and_matching_terminal_even_when_ack_is_late() 
     }
 }
 #[tokio::test]
+async fn steer_blocks_require_confirmed_modalities_and_preserve_order() {
+    use acp_client::prompt::{AudioContent, ContentBlock, ImageContent};
+    for mode in ["life", "steer-media"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        codex::with_session(native(dir, mode), dir, OpenMode::New, async |chat| {
+            if mode == "steer-media" {
+                assert_eq!(chat.input_modalities().await?.audio, Some(true));
+            }
+            let (handle, receiver) = codex::steering();
+            let (turn, ack) = tokio::join!(
+                chat.prompt_steerable("hold", receiver, pending(), |_| {}),
+                async {
+                    assert_eq!(handle.steer_blocks(vec![]).await, Err(Error::EmptyPrompt));
+                    let blocks = vec![
+                        "clarify".into(),
+                        ContentBlock::Image(ImageContent::new("eA==", "image/png")),
+                        ContentBlock::Audio(AudioContent::new("UklGRg==", "audio/wav")),
+                    ];
+                    let outcome = handle.steer_blocks(blocks).await;
+                    if mode == "life" {
+                        assert_eq!(outcome, Err(Error::UnconfirmedBlock("image")));
+                        handle.steer("clarify").await
+                    } else {
+                        outcome
+                    }
+                }
+            );
+            assert_eq!(turn?, "t1");
+            ack?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let log = fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(log.matches("turn/steer").count(), 1);
+        assert_eq!(log.matches("turn/start").count(), 1);
+    }
+}
+
+#[tokio::test]
 async fn steering_is_acknowledged_on_the_active_turn_and_never_becomes_a_new_prompt() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();

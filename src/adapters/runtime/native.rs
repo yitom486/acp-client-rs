@@ -128,7 +128,12 @@ impl Chat {
         crate::prompt::validate(&blocks)?;
         self.serial += 1;
         let request = self.serial.to_string();
-        let frame = prompt_frame(self.pi, &self.opened.id, &request, blocks)?;
+        let target = if self.pi {
+            InputFrame::PiPrompt(&request)
+        } else {
+            InputFrame::Claude(&self.opened.id)
+        };
+        let frame = target.encode(blocks)?;
         let line = Process::encode(frame)?;
         tokio::pin!(cancel);
         if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
@@ -245,52 +250,61 @@ impl<F: FnMut(&str)> Output<F> {
     }
 }
 
-fn prompt_frame(
-    pi: bool,
-    id: &str,
-    request: &str,
-    blocks: Vec<ContentBlock>,
-) -> Result<Value, Error> {
-    let mut content = Vec::new();
-    let mut message = String::new();
-    for block in blocks {
-        match block {
-            ContentBlock::Text(t) if t.annotations.is_none() && t.meta.is_none() => {
-                if pi {
-                    if !content.is_empty() {
-                        return Err(Error::UnsupportedBlock("text after Pi image"));
+pub(super) enum InputFrame<'a> {
+    Claude(&'a str),
+    PiPrompt(&'a str),
+    PiSteer(&'a str),
+}
+
+impl InputFrame<'_> {
+    pub(super) fn encode(self, blocks: Vec<ContentBlock>) -> Result<Value, Error> {
+        let pi = !matches!(self, Self::Claude(_));
+        let mut content = Vec::new();
+        let mut message = String::new();
+        for block in blocks {
+            match block {
+                ContentBlock::Text(t) if t.annotations.is_none() && t.meta.is_none() => {
+                    if pi {
+                        if !content.is_empty() {
+                            return Err(Error::UnsupportedBlock("text after Pi image"));
+                        }
+                        message.push_str(&t.text);
+                    } else {
+                        content.push(json!({"type":"text","text":t.text}));
                     }
-                    message.push_str(&t.text);
-                } else {
-                    content.push(json!({"type":"text","text":t.text}));
                 }
-            }
-            ContentBlock::Image(i)
-                if i.annotations.is_none() && i.meta.is_none() && i.uri.is_none() =>
-            {
-                content.push(if pi {json!({"type":"image","mimeType":i.mime_type,"data":i.data})}
+                ContentBlock::Image(i)
+                    if i.annotations.is_none() && i.meta.is_none() && i.uri.is_none() =>
+                {
+                    content.push(if pi {json!({"type":"image","mimeType":i.mime_type,"data":i.data})}
                     else {json!({"type":"image","source":{"type":"base64","media_type":i.mime_type,"data":i.data}})});
+                }
+                ContentBlock::Audio(_) => return Err(Error::UnsupportedBlock("audio")),
+                ContentBlock::ResourceLink(_) => {
+                    return Err(Error::UnsupportedBlock("resource_link"));
+                }
+                ContentBlock::Resource(_) => return Err(Error::UnsupportedBlock("resource")),
+                _ => return Err(Error::UnsupportedBlock("extended")),
             }
-            ContentBlock::Audio(_) => return Err(Error::UnsupportedBlock("audio")),
-            ContentBlock::ResourceLink(_) => return Err(Error::UnsupportedBlock("resource_link")),
-            ContentBlock::Resource(_) => return Err(Error::UnsupportedBlock("resource")),
-            _ => return Err(Error::UnsupportedBlock("extended")),
         }
-    }
-    if pi {
+        let (id, kind) = match self {
+            Self::Claude(id) => {
+                return Ok(
+                    json!({"type":"user","session_id":id,"parent_tool_use_id":null,
+            "message":{"role":"user","content":content}}),
+                );
+            }
+            Self::PiPrompt(id) => (id, "prompt"),
+            Self::PiSteer(id) => (id, "steer"),
+        };
         if message.trim().is_empty() {
             return Err(Error::UnsupportedBlock("Pi requires text"));
         }
-        let mut frame = json!({"id":request,"type":"prompt","message":message});
+        let mut frame = json!({"id":id,"type":kind,"message":message});
         if !content.is_empty() {
             frame["images"] = Value::Array(content);
         }
         Ok(frame)
-    } else {
-        Ok(
-            json!({"type":"user","session_id":id,"parent_tool_use_id":null,
-            "message":{"role":"user","content":content}}),
-        )
     }
 }
 
