@@ -411,7 +411,17 @@ fn review(
         return None;
     }
     let name = request["tool_name"].as_str().filter(|s| !s.is_empty())?;
-    if !tools.names.split(',').any(|n| n == name) {
+    let configured_mcp = name
+        .strip_prefix("mcp__")
+        .and_then(|n| n.split_once("__"))
+        .is_some_and(|(server, tool)| {
+            crate::adapters::mcp::valid_tool_name(tool)
+                && tools
+                    .claude_servers
+                    .iter()
+                    .any(|s| crate::adapters::mcp::name(s) == Ok(server))
+        });
+    if !configured_mcp && !tools.names.split(',').any(|n| n == name) {
         return None;
     }
     Some(tools.reviewer.as_ref()?(super::ClaudeApproval {

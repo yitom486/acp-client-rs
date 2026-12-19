@@ -45,7 +45,7 @@ impl Target<'_> {
         match self {
             Self::Acp(c) => c.require_mcp_tool(server, tool),
             Self::Codex(c) => c.require_mcp_tool(server, tool),
-            Self::Native(_) => Err(Error::UnsupportedMcp),
+            Self::Native(c) => c.require_mcp_tool(server, tool),
         }
     }
     pub(in crate::adapters::runtime) fn monitor_mcp(
@@ -55,6 +55,7 @@ impl Target<'_> {
         match self {
             Self::Acp(c) => c.monitor_mcp(server),
             Self::Codex(_) => Err(Error::MethodNotFound),
+            Self::Native(c) if !c.pi => Err(Error::MethodNotFound),
             Self::Native(_) => Err(Error::UnsupportedMcp),
         }
     }
@@ -62,7 +63,7 @@ impl Target<'_> {
         match self {
             Self::Acp(c) => c.ensure_mcp().await,
             Self::Codex(c) => c.ensure_mcp().await,
-            Self::Native(_) => Err(Error::UnsupportedMcp),
+            Self::Native(c) => c.ensure_mcp().await,
         }
     }
     pub(in crate::adapters::runtime) async fn set_thinking(self, value: &str) -> Result<(), Error> {

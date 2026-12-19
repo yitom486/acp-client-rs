@@ -448,6 +448,37 @@ fn pi(msg: &Value) {
 fn claude(msg: &Value, id: &str) {
     match msg["type"].as_str().unwrap() {
         "control_request" => {
+            let subtype = &msg["request"]["subtype"];
+            if subtype == "mcp_set_servers" || subtype == "mcp_status" {
+                let mode = std::fs::read_to_string("mcp-mode").unwrap_or_default();
+                let reply = if subtype == "mcp_set_servers" {
+                    assert!(!std::env::args().any(|arg| arg.contains("fixture-secret")));
+                    assert_eq!(
+                        msg["request"]["servers"]["math"],
+                        json!({
+                            "type":"http","url":"https://example.test/mcp",
+                            "headers":{"Authorization":"fixture-secret"}
+                        })
+                    );
+                    let errors = if mode == "failed" {
+                        json!({"math":"fixture-secret"})
+                    } else {
+                        json!({})
+                    };
+                    json!({"added":["math"],"removed":[],"errors":errors})
+                } else {
+                    let status = if mode == "login" {
+                        "needs-auth"
+                    } else {
+                        "connected"
+                    };
+                    let tool = if mode == "missing" { "subtract" } else { "add" };
+                    json!({"mcpServers":[{"name":"math","status":status,"tools":[{"name":tool}]}]})
+                };
+                return send(json!({"type":"control_response","response":{
+                    "request_id":msg["request_id"],"subtype":"success","response":reply
+                }}));
+            }
             if msg["request"]["subtype"] == "rewind_files" {
                 assert_eq!(
                     msg["request"]["user_message_id"],

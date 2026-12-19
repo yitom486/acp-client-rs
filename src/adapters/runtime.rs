@@ -3,6 +3,8 @@ mod catalog;
 #[cfg(feature = "runtimes")]
 mod claude;
 #[cfg(feature = "runtimes")]
+mod claude_mcp;
+#[cfg(feature = "runtimes")]
 pub use session::{FileCheckpoint, FileRewindResult};
 #[cfg(feature = "runtimes")]
 mod pi;

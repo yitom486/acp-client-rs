@@ -72,7 +72,7 @@ pub enum Feature {
     Questions,
     /// Structured elicitation callback.
     Forms,
-    /// Configure an MCP server.
+    /// Configure MCP in this binding. Pi uses a trusted profile, not ACP descriptors.
     Mcp,
     /// Verify required tools.
     McpDiscovery,
@@ -202,8 +202,11 @@ impl CapabilitySnapshot {
             Load | Mode | Config | Audio | ResourceLink | EmbeddedResource | Context => {
                 self.protocol == Acp || (f == Audio && self.protocol == Codex)
             }
-            List | Close | Rewind | Archive | Delete | Forms | Mcp | McpDiscovery | Auth
-            | Quota => matches!(self.protocol, Acp | Codex),
+            Mcp => true,
+            McpDiscovery => self.protocol != Pi,
+            List | Close | Rewind | Archive | Delete | Forms | Auth | Quota => {
+                matches!(self.protocol, Acp | Codex)
+            }
             Questions => self.protocol == Codex || self.dialect == Some(Dialect::Cursor),
             Approval | Fork => self.protocol != Pi,
             Steer => matches!(self.protocol, Codex | Pi),
@@ -404,6 +407,14 @@ impl CapabilitySnapshot {
         }
         s.local(Approval, c.tools.reviewer.is_some());
         s.local(FileCheckpoint, c.tools.checkpoints);
+        if !c.pi {
+            s.local(Mcp, !c.tools.claude_servers.is_empty());
+            if let Some(ready) = c.mcp.ready {
+                s.local(McpDiscovery, ready);
+            }
+        } else if c.tools.pi_agent_dir.is_none() {
+            s.local(Mcp, false);
+        }
         if !c.pi && c.events.has_tasks() {
             s.local(TaskActivity, true);
         }

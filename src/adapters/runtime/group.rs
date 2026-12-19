@@ -264,10 +264,16 @@ impl SessionGroup<'_> {
                 Ok(NewSessionResponse::new(opened.id))
             }
             Sessions::Native(chats) => {
-                if !req.mcp_servers.is_empty() {
-                    return Err(Error::UnsupportedMcp);
+                let mut tools = self.tools.as_mut().map(|f| f()).unwrap_or_default();
+                if !tools.claude_servers.is_empty() {
+                    return Err(Error::Configuration);
                 }
-                let tools = self.tools.as_mut().map(|f| f()).unwrap_or_default();
+                if !req.mcp_servers.is_empty() {
+                    if launch.runtime.protocol != Protocol::Claude {
+                        return Err(Error::UnsupportedMcp);
+                    }
+                    tools = tools.with_claude_mcp_servers(req.mcp_servers)?;
+                }
                 let chat = native::Chat::open(launch, &self.cwd, mode, tools, None).await?;
                 if chats.iter().any(|c| c.opened.id == chat.opened.id)
                     || self

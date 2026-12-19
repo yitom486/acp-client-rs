@@ -16,11 +16,17 @@ pub(super) async fn open(
     } else {
         args.extend(["--tools", settings.tools.names.as_str()]);
     }
-    args.extend(["--no-extensions", "--no-mcp", "--no-approve"]);
+    let mut env = Vec::new();
+    if let Some(dir) = settings.tools.pi_agent_dir.as_deref() {
+        args.extend(["--no-extensions", "-e", "builtin:mcp", "--no-approve"]);
+        env.push(("PI_CODING_AGENT_DIR", dir));
+    } else {
+        args.extend(["--no-extensions", "--no-mcp", "--no-approve"]);
+    }
     if let Some(id) = resume {
         args.extend(["--session", id]);
     }
-    let mut process = Process::spawn(program, cwd, &args)?;
+    let mut process = Process::spawn_with_env(program, cwd, &args, &env)?;
     process
         .send(json!({"id":"open","type":"get_state"}))
         .await?;

@@ -644,10 +644,12 @@ async fn runtime_mcp_requirements_are_isolated_and_do_not_grant_tools() {
     chat.disconnect().await.unwrap();
     for name in ["pi", "claude"] {
         let mut group = launch(name).sessions(dir.path()).unwrap();
-        assert_eq!(
-            group.new_session(request()).await.unwrap_err(),
-            Error::UnsupportedMcp
-        );
+        if name == "pi" {
+            assert_eq!(
+                group.new_session(request()).await.unwrap_err(),
+                Error::UnsupportedMcp
+            );
+        }
         let mut chat = launch(name).open(dir.path(), OpenMode::New).await.unwrap();
         assert_eq!(
             chat.require_mcp_tool("math", "add").await,
@@ -655,6 +657,100 @@ async fn runtime_mcp_requirements_are_isolated_and_do_not_grant_tools() {
         );
         assert_eq!(chat.ensure_mcp().await, Err(Error::UnsupportedMcp));
         chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn claude_mcp_checks_actual_status_and_refreshes_before_sending() {
+    use acp_client::adapters::{
+        mcp::{HttpHeader, McpServer, McpServerHttp},
+        runtime::{Feature, NativeTools, Outcome, Support},
+    };
+    let dir = tempdir().unwrap();
+    let mode = dir.path().join("mcp-mode");
+    let tools = || {
+        NativeTools::default()
+            .with_claude_mcp_servers(vec![McpServer::Http(
+                McpServerHttp::new("math", "https://example.test/mcp")
+                    .headers(vec![HttpHeader::new("Authorization", "fixture-secret")]),
+            )])
+            .unwrap()
+    };
+    for (value, error) in [
+        ("failed", Error::McpUnavailable),
+        ("login", Error::AuthenticationRequired),
+    ] {
+        std::fs::write(&mode, value).unwrap();
+        let result = launch("claude")
+            .open_native(dir.path(), OpenMode::New, tools())
+            .await;
+        assert_eq!(result.err(), Some(error));
+    }
+    std::fs::write(&mode, "ok").unwrap();
+    let mut chat = launch("claude")
+        .open_native(dir.path(), OpenMode::New, tools())
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.require_mcp_tool("math", "*").await,
+        Err(Error::InvalidMcp)
+    );
+    chat.require_mcp_tool("math", "add").await.unwrap();
+    chat.ensure_mcp().await.unwrap();
+    assert_eq!(
+        chat.capabilities().get(Feature::McpDiscovery).available,
+        Support::Yes
+    );
+    std::fs::write(&mode, "missing").unwrap();
+    let (handle, run) = chat
+        .start_turn(PromptRequest::new(
+            chat.opened().id.clone(),
+            vec!["test".into()],
+        ))
+        .unwrap();
+    assert_eq!(run.await.unwrap_err(), Error::McpUnavailable);
+    assert_eq!(handle.snapshot().outcome, Outcome::NotSent);
+    assert_eq!(
+        chat.capabilities().get(Feature::McpDiscovery).available,
+        Support::No
+    );
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_mcp_config_is_explicit_and_protocol_specific() {
+    use acp_client::adapters::{
+        mcp::{McpServer, McpServerStdio},
+        runtime::NativeTools,
+    };
+    let dir = tempdir().unwrap();
+    let server = |id: &str| McpServer::Stdio(McpServerStdio::new(id.to_owned(), "fixture"));
+    for servers in [vec![server("a"), server("a")], vec![server("a__b")]] {
+        assert!(matches!(
+            NativeTools::default().with_claude_mcp_servers(servers),
+            Err(Error::InvalidMcp)
+        ));
+    }
+    for name in ["read", "mcp__x__*", "mcp__x__a,b", "mcp__x__"] {
+        assert!(matches!(
+            NativeTools::default().with_pi_mcp(dir.path(), &[name]),
+            Err(Error::InvalidMcp)
+        ));
+    }
+    let pi = NativeTools::default()
+        .with_pi_mcp(dir.path(), &["mcp__x__a"])
+        .unwrap();
+    let claude = NativeTools::default()
+        .with_claude_mcp_servers(vec![server("x")])
+        .unwrap();
+    for (id, tools) in [("pi", claude), ("claude", pi)] {
+        assert_eq!(
+            launch(id)
+                .open_native(dir.path(), OpenMode::New, tools)
+                .await
+                .err(),
+            Some(Error::Configuration)
+        );
     }
 }
 

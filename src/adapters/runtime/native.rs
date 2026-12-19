@@ -76,6 +76,7 @@ impl SessionBackend for Opening<'_> {
 }
 
 pub(super) struct Chat {
+    pub(super) mcp: super::claude_mcp::Binding,
     pub opened: OpenedSession,
     pub commands: Option<Vec<String>>,
     pub thinking: Option<String>,
@@ -106,7 +107,10 @@ impl Chat {
         fork_parent: Option<String>,
     ) -> Result<Self, Error> {
         let pi = launch.runtime.protocol == Protocol::Pi;
-        if pi && (tools.reviewer.is_some() || tools.checkpoints) {
+        if (pi
+            && (tools.reviewer.is_some() || tools.checkpoints || !tools.claude_servers.is_empty()))
+            || (!pi && tools.pi_agent_dir.is_some())
+        {
             return Err(Error::Configuration);
         }
         let limits = launch.limits;
@@ -119,10 +123,12 @@ impl Chat {
             },
             process: None,
         };
-        let opened = timeout(limits.setup, open_session(&mut backend, cwd, mode))
+        let deadline = tokio::time::Instant::now() + limits.setup;
+        let opened = tokio::time::timeout_at(deadline, open_session(&mut backend, cwd, mode))
             .await
             .map_err(|_| Error::TimedOut)??;
-        Ok(Self {
+        let mut chat = Self {
+            mcp: Default::default(),
             opened,
             checkpoint: None,
             process: backend.process,
@@ -139,7 +145,13 @@ impl Chat {
             image: backend.settings.image,
             model: backend.settings.model,
             models: backend.settings.models,
-        })
+        };
+        if !chat.tools.claude_servers.is_empty() {
+            tokio::time::timeout_at(deadline, chat.attach_mcp())
+                .await
+                .map_err(|_| Error::TimedOut)??;
+        }
+        Ok(chat)
     }
 
     pub async fn disconnect(self) -> Result<(), Error> {
@@ -183,6 +195,13 @@ impl Chat {
         tokio::pin!(cancel);
         if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
             return Err(Error::Cancelled);
+        }
+        if !self.mcp.required.is_empty() {
+            tokio::select! {
+                biased;
+                _ = &mut cancel => return Err(Error::Cancelled),
+                result = self.ensure_mcp() => result?,
+            }
         }
         // Taking ownership invalidates the connection on cancellation, timeout, protocol
         // failure or an abandoned future. Never replay an uncertain prompt.
