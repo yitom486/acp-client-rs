@@ -98,7 +98,7 @@ impl Conversation {
                     }
                     wire.events = self.events.clone();
                     self.wire = Some(wire);
-                    self.catalog = None;
+                    self.replace_catalog(super::models::Catalog::Unknown);
                     self.usage = super::usage::Meter::default();
                     self.check_tools().await?;
                 }

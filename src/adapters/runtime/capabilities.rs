@@ -328,6 +328,11 @@ impl CapabilitySnapshot {
         if c.token_usage().is_some() {
             s.local(Tokens, true);
         }
+        if c.catalog_unsupported() {
+            s.local(Models, false);
+            s.local(SelectModel, false);
+            s.local(SetThinking, false);
+        }
         if let Some(models) = c.cached_models() {
             s.model_choices = Some(models.iter().map(|m| m.model.clone()).collect());
             s.local(Models, true);

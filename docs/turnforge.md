@@ -88,6 +88,8 @@ jobs.disconnect().await?;
 
 在配置、命令、Skills、账户、用量变化、切换模型、重连及轮次结束后重新取快照。组内运行中的路由返回开跑时的能力快照，实时进展从句柄和回调读取。没有覆盖每个字段的变更推送。
 
+Codex 和 Pi 的空闲会话可显式调用 `session.refresh_model_ids().await` 或 `group.refresh_model_ids(&id).await`。Codex 也可用 `Conversation::refresh_models` 读取完整条目。目录首次取得、变化或失效时发布 `SessionEvent::ModelsChanged`，收到事件后读取快照即可。没有后台轮询。刷新失败时丢弃旧目录，不发布半页结果，也不切换当前模型。Codex 明确拒绝 model/list 时记为不可查询，普通读取复用该结论，显式刷新可重新探测。标准 ACP 使用配置推送，Claude 使用初始化目录，两者主动刷新返回 `MethodNotFound`。
+
 ## 会话、配置与高级操作
 
 以下无前缀的方法默认属于 `Session`。组的同名模型、命令、账户和用量方法首参为 `&id`。协议专用操作可用 `acp_mut()` 后调用连接的 `run`，或 `codex_mut()`。组内通过 `run_acp(&id, async |chat| { … })`、`run_codex` 借用空闲路由。只在独立 Session 上提供的便捷方法无需在 TurnForge 重写。

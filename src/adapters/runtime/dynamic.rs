@@ -157,6 +157,11 @@ impl SessionGroup<'_> {
         self.with_target(id, async |target| target.model_ids().await)
             .await
     }
+    /// Force a Codex or Pi catalog query on this idle route only.
+    pub async fn refresh_model_ids(&mut self, id: &SessionId) -> Result<Vec<String>, Error> {
+        self.with_target(id, async |target| target.refresh_model_ids().await)
+            .await
+    }
     /// Select a model on an idle session.
     pub async fn select_model(&mut self, id: &SessionId, model: &str) -> Result<(), Error> {
         self.with_target(id, async |target| target.select_model(model).await)

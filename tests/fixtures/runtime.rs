@@ -340,6 +340,9 @@ fn pi(msg: &Value) {
     }
     if msg["type"] != "prompt" {
         let data = match msg["type"].as_str().unwrap() {
+            "get_available_models" if std::path::Path::new("new-model").exists() => {
+                json!({"models":[{"id":"c","provider":"org"}]})
+            }
             "get_available_models" => json!({"models":[{"id":"b","provider":"org"}]}),
             "set_model" => json!({"provider":msg["provider"],"id":msg["modelId"]}),
             "get_commands" => json!({"commands":[{"name":"fixture"}]}),

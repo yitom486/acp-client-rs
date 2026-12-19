@@ -360,6 +360,24 @@ fn main() {
                     json!({"thread":{"id":"saved","model":model,"reasoningEffort":"high"}}),
                 );
             }
+            "model/list"
+                if mode == "controls" && std::path::Path::new("catalog-error").exists() =>
+            {
+                if p["cursor"].is_null() {
+                    ok(
+                        id,
+                        json!({"data":[{"model":"partial"}],"nextCursor":"more"}),
+                    );
+                } else {
+                    ok(id, json!({"data":[{}]}));
+                }
+            }
+            "model/list" if mode == "controls" && std::path::Path::new("new-model").exists() => {
+                ok(
+                    id,
+                    json!({"data":[{"model":"fixture-model","inputModalities":["text","image"]}]}),
+                );
+            }
             "model/list" if mode == "controls" => ok(
                 id,
                 json!({"data":[

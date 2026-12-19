@@ -1539,6 +1539,60 @@ async fn capability_evidence_keeps_unknown_separate_from_unsupported() {
 }
 
 #[tokio::test]
+async fn native_catalog_refresh_is_atomic_and_reports_only_changes() {
+    use acp_client::adapters::runtime::{Feature, Support};
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("mode"), "controls").unwrap();
+    let mut l = launch("codex");
+    l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+    let mut chat = l.open(tmp.path(), OpenMode::New).await.unwrap();
+    let mut events = chat.subscribe();
+    assert_eq!(chat.model_ids().await.unwrap(), ["fixture-model", "big"]);
+    assert_eq!(events.try_recv().unwrap(), SessionEvent::ModelsChanged);
+    assert_eq!(
+        chat.capabilities().get(Feature::Image).available,
+        Support::No
+    );
+    chat.refresh_model_ids().await.unwrap();
+    assert!(events.try_recv().is_err());
+    std::fs::write(tmp.path().join("new-model"), "").unwrap();
+    assert_eq!(chat.model_ids().await.unwrap().len(), 2);
+    assert_eq!(chat.refresh_model_ids().await.unwrap(), ["fixture-model"]);
+    assert_eq!(events.try_recv().unwrap(), SessionEvent::ModelsChanged);
+    assert_eq!(
+        chat.capabilities().get(Feature::Image).available,
+        Support::Yes
+    );
+    std::fs::write(tmp.path().join("catalog-error"), "").unwrap();
+    assert_eq!(chat.refresh_model_ids().await, Err(Error::InvalidResponse));
+    assert_eq!(events.try_recv().unwrap(), SessionEvent::ModelsChanged);
+    let snapshot = chat.capabilities();
+    assert_eq!(snapshot.model_choices, None);
+    assert_eq!(snapshot.get(Feature::Image).available, Support::Unknown);
+    assert_eq!(snapshot.model.as_deref(), Some("fixture-model"));
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_catalog_method_is_not_an_empty_model_list() {
+    use acp_client::adapters::runtime::{Feature, Support};
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("mode"), "no-catalog").unwrap();
+    let mut l = launch("codex");
+    l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+    let mut chat = l.open(tmp.path(), OpenMode::New).await.unwrap();
+    chat.codex_mut().unwrap().input_modalities().await.unwrap();
+    assert_eq!(chat.model_ids().await, Err(Error::MethodNotFound));
+    let snapshot = chat.capabilities();
+    assert_eq!(snapshot.model_choices, None);
+    assert_eq!(snapshot.get(Feature::Models).available, Support::No);
+    assert_eq!(snapshot.get(Feature::Image).available, Support::Unknown);
+    chat.disconnect().await.unwrap();
+    let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
+    assert_eq!(log.matches("model/list").count(), 1);
+}
+
+#[tokio::test]
 async fn claude_withdrawal_invalidates_the_pending_host_answer() {
     use acp_client::adapters::runtime::NativeTools;
     let tmp = tempdir().unwrap();

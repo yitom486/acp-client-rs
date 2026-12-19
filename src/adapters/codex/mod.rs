@@ -103,7 +103,7 @@ pub struct Conversation {
     opened: OpenedSession,
     model: String,
     provider: Option<String>,
-    catalog: Option<Vec<Model>>,
+    catalog: models::Catalog,
     usage: usage::Meter,
     pub(super) events: super::events::Events,
     cwd: std::path::PathBuf,
@@ -130,7 +130,14 @@ impl Conversation {
     }
     /// Cached catalog, without a model/list request.
     pub fn cached_models(&self) -> Option<&[Model]> {
-        self.catalog.as_deref()
+        match &self.catalog {
+            models::Catalog::Ready(items) => Some(items),
+            _ => None,
+        }
+    }
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn catalog_unsupported(&self) -> bool {
+        matches!(self.catalog, models::Catalog::Unsupported)
     }
     /// Whether a local wire remains attached. Does not probe the peer.
     pub fn is_attached(&self) -> bool {
@@ -240,7 +247,7 @@ impl Conversation {
             opened,
             model,
             provider,
-            catalog: None,
+            catalog: models::Catalog::Unknown,
             cwd: cwd.to_owned(),
             required: Default::default(),
             discovered: false,

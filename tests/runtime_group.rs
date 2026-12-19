@@ -707,6 +707,43 @@ async fn config_is_scoped_to_the_idle_route_while_a_sibling_runs() {
 }
 
 #[tokio::test]
+async fn pi_model_refresh_only_updates_the_requested_route() {
+    use acp_client::adapters::events::SessionEvent;
+    let tmp = tempdir().unwrap();
+    let mut g = group("pi", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    for id in [&a, &b] {
+        assert_eq!(g.model_ids(id).await.unwrap(), ["org/b"]);
+    }
+    let mut first = g.subscribe(&a).unwrap();
+    let mut second = g.subscribe(&b).unwrap();
+    fs::write(tmp.path().join("new-model"), "").unwrap();
+    assert_eq!(g.refresh_model_ids(&a).await.unwrap(), ["org/c"]);
+    assert_eq!(first.try_recv().unwrap(), SessionEvent::ModelsChanged);
+    assert_eq!(g.refresh_model_ids(&a).await.unwrap(), ["org/c"]);
+    assert_eq!(g.select_model(&a, "org/b").await, Err(Error::Configuration));
+    assert_eq!(g.model_ids(&b).await.unwrap(), ["org/b"]);
+    assert_eq!(g.command_names(&a).await.unwrap().unwrap(), ["fixture"]);
+    assert_eq!(
+        first.try_recv().unwrap(),
+        SessionEvent::CommandsChanged { count: 1 }
+    );
+    assert_eq!(g.command_names(&a).await.unwrap().unwrap(), ["fixture"]);
+    assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn group_controls_share_model_and_thinking_validation() {
     for (name, target) in [("opencode", "b"), ("claude", "b"), ("pi", "org/b")] {
         let tmp = tempdir().unwrap();
@@ -717,6 +754,9 @@ async fn group_controls_share_model_and_thinking_validation() {
             .unwrap()
             .session_id;
         assert!(g.model_ids(&a).await.unwrap().iter().any(|x| x == target));
+        if matches!(name, "opencode" | "claude") {
+            assert_eq!(g.refresh_model_ids(&a).await, Err(Error::MethodNotFound));
+        }
         g.select_model(&a, target).await.unwrap();
         assert_eq!(g.capabilities(&a).unwrap().model.as_deref(), Some(target));
         if name != "opencode" {

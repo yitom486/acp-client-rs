@@ -80,6 +80,20 @@ impl Target<'_> {
             Self::Native(c) => c.model_ids().await,
         }
     }
+    pub(in crate::adapters::runtime) async fn refresh_model_ids(
+        self,
+    ) -> Result<Vec<String>, Error> {
+        match self {
+            Self::Codex(c) => Ok(c
+                .refresh_models()
+                .await?
+                .iter()
+                .map(|m| m.model.clone())
+                .collect()),
+            Self::Native(c) => c.refresh_model_ids().await,
+            Self::Acp(_) => Err(Error::MethodNotFound),
+        }
+    }
     pub(in crate::adapters::runtime) async fn select_model(self, id: &str) -> Result<(), Error> {
         if id.trim().is_empty() {
             return Err(Error::Configuration);
@@ -195,6 +209,12 @@ impl Session {
     /// Advertised model identifiers. Pi IDs use provider/model.
     pub async fn model_ids(&mut self) -> Result<Vec<String>, Error> {
         self.with_target(async |target| target.model_ids().await)
+            .await
+    }
+    /// Force a Codex or Pi catalog query. ACP uses pushed settings and Claude
+    /// supplies an initialization snapshot, so neither exposes this RPC.
+    pub async fn refresh_model_ids(&mut self) -> Result<Vec<String>, Error> {
+        self.with_target(async |target| target.refresh_model_ids().await)
             .await
     }
     /// Select an advertised model. Codex uses its advertised default effort.

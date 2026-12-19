@@ -465,34 +465,56 @@ impl Chat {
     pub async fn command_names(&mut self) -> Result<Vec<String>, Error> {
         if self.pi {
             let data = self.control("get_commands", json!({})).await?;
-            self.commands = data["commands"]
+            let commands: Vec<_> = data["commands"]
                 .as_array()
                 .ok_or(Error::InvalidResponse)?
                 .iter()
-                .filter_map(|v| v["name"].as_str())
-                .map(str::to_owned)
-                .collect();
-            self.commands_known = true;
-            self.events
-                .publish(crate::adapters::events::SessionEvent::CommandsChanged {
-                    count: self.commands.len(),
-                });
+                .map(|v| {
+                    v["name"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                        .ok_or(Error::InvalidResponse)
+                })
+                .collect::<Result<_, _>>()?;
+            if !self.commands_known || self.commands != commands {
+                self.commands = commands;
+                self.commands_known = true;
+                self.events
+                    .publish(crate::adapters::events::SessionEvent::CommandsChanged {
+                        count: self.commands.len(),
+                    });
+            }
         }
         Ok(self.commands.clone())
     }
     pub async fn model_ids(&mut self) -> Result<Vec<String>, Error> {
         if self.pi && self.models.as_ref().is_none_or(Vec::is_empty) {
-            let data = self.control("get_available_models", json!({})).await?;
-            self.models = Some(
+            return self.refresh_model_ids().await;
+        }
+        self.models.clone().ok_or(Error::MethodNotFound)
+    }
+    pub async fn refresh_model_ids(&mut self) -> Result<Vec<String>, Error> {
+        if !self.pi {
+            return Err(Error::MethodNotFound);
+        }
+        let result = self
+            .control("get_available_models", json!({}))
+            .await
+            .and_then(|data| {
                 data["models"]
                     .as_array()
                     .ok_or(Error::InvalidResponse)?
                     .iter()
                     .map(|m| pi::model_id(m).ok_or(Error::InvalidResponse))
-                    .collect::<Result<_, _>>()?,
-            );
+                    .collect::<Result<Vec<_>, _>>()
+            });
+        if self.models.as_ref() != result.as_ref().ok() {
+            self.models = result.as_ref().ok().cloned();
+            self.events
+                .publish(crate::adapters::events::SessionEvent::ModelsChanged);
         }
-        self.models.clone().ok_or(Error::MethodNotFound)
+        result
     }
     pub async fn select(&mut self, id: &str) -> Result<(), Error> {
         if self.model_ids().await?.iter().filter(|m| *m == id).count() != 1 {

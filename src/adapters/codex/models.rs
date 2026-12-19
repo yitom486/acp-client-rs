@@ -4,8 +4,15 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use tokio::time::timeout;
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Catalog {
+    Unknown,
+    Unsupported,
+    Ready(Vec<Model>),
+}
+
 /// One entry from the opened provider's paginated catalog.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Model {
     /// Model identifier to pass to select_model.
     pub model: String,
@@ -61,25 +68,50 @@ impl Model {
     }
 }
 impl Conversation {
-    /// Fetch all models, including hidden options, once per connection.
-    pub async fn models(&mut self) -> Result<&[Model], Error> {
-        if self.catalog.is_none() {
-            let list = timeout(
-                self.config.limits.setup,
-                fetch_models(self.provider.clone(), async |params| {
-                    self.read_rpc("model/list", params).await
-                }),
-            )
-            .await
-            .map_err(|_| Error::TimedOut)??;
-            self.catalog = Some(list);
+    pub(super) fn replace_catalog(&mut self, next: Catalog) {
+        if self.catalog != next {
+            self.catalog = next;
+            self.events
+                .publish(crate::adapters::events::SessionEvent::ModelsChanged);
         }
-        Ok(self.catalog.as_deref().unwrap_or_default())
+    }
+
+    /// Fetch all models, including hidden options. Reuse the last complete catalog.
+    pub async fn models(&mut self) -> Result<&[Model], Error> {
+        if matches!(self.catalog, Catalog::Unknown) {
+            return self.refresh_models().await;
+        }
+        self.cached_models().ok_or(Error::MethodNotFound)
+    }
+
+    /// Re-read all pages without changing the selection. Failed refreshes invalidate
+    /// old media and reasoning claims. A missing method is cached until a refresh.
+    pub async fn refresh_models(&mut self) -> Result<&[Model], Error> {
+        let result = timeout(
+            self.config.limits.setup,
+            fetch_models(self.provider.clone(), async |params| {
+                self.read_rpc("model/list", params).await
+            }),
+        )
+        .await
+        .unwrap_or(Err(Error::TimedOut));
+        match result {
+            Ok(list) => self.replace_catalog(Catalog::Ready(list)),
+            Err(error) => {
+                self.replace_catalog(if error == Error::MethodNotFound {
+                    Catalog::Unsupported
+                } else {
+                    Catalog::Unknown
+                });
+                return Err(error);
+            }
+        }
+        self.cached_models().ok_or(Error::InvalidResponse)
     }
     /// Get the advertised media capabilities of the current selection.
     pub async fn input_modalities(&mut self) -> Result<InputModalities, Error> {
         match self.models().await {
-            Err(Error::MethodNotFound) => self.catalog = Some(vec![]),
+            Err(Error::MethodNotFound) => return Ok(InputModalities::default()),
             result => {
                 result?;
             }
@@ -88,7 +120,7 @@ impl Conversation {
     }
 
     pub(super) fn cached_input_modalities(&self) -> Result<InputModalities, Error> {
-        let list = self.catalog.as_deref().unwrap_or_default();
+        let list = self.cached_models().unwrap_or_default();
         let mut matches = list
             .iter()
             .filter(|m| m.model == self.model || m.id == self.model);

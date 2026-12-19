@@ -66,7 +66,9 @@ pub enum SessionEvent {
     TokenUsageChanged,
     /// Native skill metadata is stale. Query the authorized workspace again.
     SkillsChanged,
-    /// Standard ACP replaced its slash-command catalog.
+    /// The Codex or Pi model catalog changed or was invalidated. Re-read capabilities.
+    ModelsChanged,
+    /// The agent replaced its slash-command catalog.
     CommandsChanged {
         /// Number of commands in the new snapshot.
         count: usize,
