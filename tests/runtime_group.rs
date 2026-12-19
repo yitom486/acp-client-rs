@@ -565,6 +565,55 @@ async fn submit_during_an_existing_turn_then_release_just_one_route() {
 }
 
 #[tokio::test]
+async fn repeated_group_shutdown_signals_are_turn_local_and_never_replayed() {
+    let tmp = tempdir().unwrap();
+    let mut g = group("codex", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    for _ in 0..32 {
+        let (mut ha, first) = g.start_turn(prompt(&a, "hold")).unwrap();
+        let (mut hb, second) = g.start_turn(prompt(&b, "hold")).unwrap();
+        let reserved = g.active_turns();
+        assert_eq!(reserved.len(), 2);
+        assert!(reserved.iter().all(|t| t.delivery == Delivery::NotSent));
+        let (ra, rb, ()) = tokio::join!(first, second, async {
+            tokio::join!(wait_for_activity(&mut ha), wait_for_activity(&mut hb));
+            let busy = g.active_turns();
+            assert!(
+                busy.iter()
+                    .all(|s| s.running && s.outcome == Outcome::Pending)
+            );
+            assert_eq!(g.cancel_active(), 2);
+            assert_eq!(g.cancel_active(), 0);
+        });
+        assert_eq!(ra.err(), Some(Error::Cancelled));
+        assert_eq!(rb.err(), Some(Error::Cancelled));
+        assert_eq!(ha.snapshot().outcome, Outcome::Cancelled);
+        assert_eq!(hb.snapshot().outcome, Outcome::Cancelled);
+        assert!(g.active_turns().is_empty());
+        assert_eq!(g.session_state(&a), SessionState::Ready);
+        assert_eq!(g.session_state(&b), SessionState::Ready);
+    }
+    let (_, next) = g.start_turn(prompt(&b, "next")).unwrap();
+    assert_eq!(next.await.unwrap().execution.outcome, Outcome::Completed);
+    g.release(&a).await.unwrap();
+    g.release(&b).await.unwrap();
+    g.disconnect().await.unwrap();
+    let log = fs::read_to_string(tmp.path().join("log")).unwrap();
+    assert_eq!(log.matches("thread/start").count(), 2);
+    assert_eq!(log.matches("turn/start").count(), 65);
+    assert_eq!(log.matches("turn/interrupt").count(), 64);
+}
+
+#[tokio::test]
 async fn dropped_or_disconnected_dynamic_turn_is_not_replayed() {
     for name in ["codex", "opencode", "pi"] {
         let tmp = tempdir().unwrap();
@@ -616,6 +665,14 @@ async fn dropped_or_disconnected_dynamic_turn_is_not_replayed() {
     assert!(run.await.is_err());
     assert_eq!(lost.snapshot().outcome, Outcome::Unknown);
     assert_eq!(g.session_state(&b), SessionState::Invalid);
+    // Local release is still possible. It cannot confirm a remote close.
+    assert!(matches!(
+        g.close_session(CloseSessionRequest::new(b.clone())).await,
+        Err(Error::SessionClosed)
+    ));
+    g.release(&b).await.unwrap();
+    g.release(&a).await.unwrap();
+    assert!(g.session_ids().is_empty());
     let _ = g.disconnect().await;
 }
 #[tokio::test]

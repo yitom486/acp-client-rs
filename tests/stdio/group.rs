@@ -138,6 +138,10 @@ async fn cancellation_is_local_and_exit_is_shared() {
             .await
             .is_err()
     );
+    assert_eq!(g.sessions().count(), 2);
+    g.release("s1").unwrap();
+    g.release("s2").unwrap();
+    assert_eq!(g.sessions().count(), 0);
     let _ = g.disconnect().await;
     assert_released(tmp.path()).await;
     assert_eq!(

@@ -273,6 +273,15 @@ impl Conversation {
 }
 
 impl ThreadGroup {
+    fn live(&self) -> bool {
+        self.usable
+            && self
+                .server
+                .driver
+                .as_ref()
+                .is_some_and(|d| d.peek().is_none())
+    }
+
     #[cfg(feature = "runtimes")]
     pub(crate) async fn list_page(
         &mut self,
@@ -280,7 +289,7 @@ impl ThreadGroup {
         cursor: Option<&str>,
         limits: super::Limits,
     ) -> Result<crate::adapters::sessions::SessionPage, Error> {
-        if !self.usable {
+        if !self.live() {
             return Err(Error::SessionClosed);
         }
         let mut wire = self.server.endpoint();
@@ -306,13 +315,7 @@ impl ThreadGroup {
 
     /// Inspect one loaded thread, for example to subscribe to child events.
     pub fn conversation(&self, id: &str) -> Result<&Conversation, Error> {
-        if !self.usable
-            || self
-                .server
-                .driver
-                .as_ref()
-                .is_none_or(|d| d.peek().is_some())
-        {
+        if !self.live() {
             return Err(Error::SessionClosed);
         }
         let chat = &self.chats[self.index(id).ok_or(Error::ResourceNotFound)?];
@@ -359,13 +362,7 @@ impl ThreadGroup {
         config: Config,
         mode: OpenMode<'_>,
     ) -> Result<OpenedSession, Error> {
-        if !self.usable
-            || self
-                .server
-                .driver
-                .as_ref()
-                .is_none_or(|d| d.peek().is_some())
-        {
+        if !self.live() {
             return Err(Error::SessionClosed);
         }
         if config.program != self.program || (!self.experimental && config.experimental()) {
@@ -440,13 +437,7 @@ impl ThreadGroup {
         ids: [&str; N],
         run: impl AsyncFnOnce([&mut Conversation; N]) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if !self.usable
-            || self
-                .server
-                .driver
-                .as_ref()
-                .is_none_or(|d| d.peek().is_some())
-        {
+        if !self.live() {
             return Err(Error::SessionClosed);
         }
         if N == 0 {
@@ -474,16 +465,19 @@ impl ThreadGroup {
 
     /// Unsubscribe from the remote thread and release the local route. Does not
     /// archive, delete or close another thread. A failed turn cannot be rebound.
+    /// After transport loss this only releases local state, without a remote ACK.
     pub async fn release(&mut self, id: &str) -> Result<(), Error> {
         let index = self.index(id).ok_or(Error::ResourceNotFound)?;
-        if self.chats[index].wire.is_some() {
+        if self.live() && self.chats[index].wire.is_some() {
             self.run(id, async |chat| chat.close().await).await?;
         }
         let chat = self.chats.swap_remove(index);
         if !chat.ended {
             self.abandoned.insert(chat.opened.id);
         }
-        self.server.routes.lock().unwrap().listeners.remove(id);
+        let mut routes = self.server.routes.lock().unwrap();
+        routes.active.remove(id);
+        routes.listeners.remove(id);
         Ok(())
     }
 

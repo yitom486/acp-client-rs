@@ -512,7 +512,9 @@ impl SessionGroup<'_> {
             _ => Err(Error::ResourceNotFound),
         }
     }
-    /// Always attempt to stop all processes, including after a failed operation.
+    /// Stop the group's transports, including after a failed operation. For
+    /// graceful shutdown call cancel_active and drain the caller-owned futures
+    /// first. This method cannot poll them or confirm their cancellation.
     pub async fn disconnect(mut self) -> Result<(), Error> {
         self.collect_turns();
         self.busy.clear();

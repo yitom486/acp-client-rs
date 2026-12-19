@@ -250,7 +250,11 @@ impl SessionGroup {
         let result = self.transport.drive(run(chats)).await;
         if self.transport.ended() || self.backend.disconnected() {
             self.usable = false;
-            self.chats.clear();
+            // Discard the unusable subscriptions, but keep the local IDs until
+            // explicit release. Transport failure is not a remote session close.
+            for chat in &mut self.chats {
+                chat.route = None;
+            }
         }
         result
     }

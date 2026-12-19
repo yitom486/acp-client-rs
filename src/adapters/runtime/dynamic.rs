@@ -4,7 +4,7 @@ use super::*;
 use crate::adapters::{
     events::Events,
     runtime::{
-        TurnFuture, TurnHandle,
+        Execution, TurnFuture, TurnHandle,
         execution::{Control, Target},
     },
 };
@@ -109,6 +109,27 @@ impl SessionGroup<'_> {
         } else {
             SessionState::Invalid
         }
+    }
+
+    /// Read-only evidence for all currently reserved dynamic turns, in no
+    /// particular order. Includes turns whose futures have not been polled.
+    pub fn active_turns(&mut self) -> Vec<Execution> {
+        self.collect_turns();
+        self.busy
+            .values()
+            .map(|slot| slot.handle.snapshot())
+            .collect()
+    }
+
+    /// Signal only the current dynamic turns. Returns the number of new local
+    /// cancellation signals, not confirmations. Keep driving every future to its
+    /// terminal result before disconnecting. Later submissions are unaffected.
+    pub fn cancel_active(&mut self) -> usize {
+        self.collect_turns();
+        self.busy
+            .values()
+            .filter(|slot| slot.handle.cancel())
+            .count()
     }
 
     async fn with_target<T>(
