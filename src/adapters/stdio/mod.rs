@@ -3,7 +3,7 @@
 
 mod host;
 mod lifecycle;
-pub use lifecycle::list_sessions;
+pub use lifecycle::{list_sessions, probe};
 mod state;
 pub use state::*;
 mod recovery;

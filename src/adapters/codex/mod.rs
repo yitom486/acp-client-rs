@@ -1,4 +1,6 @@
 //! Native Codex App Server over stdio. A scope owns the process and preserves saved threads.
+mod account;
+pub use account::{Account, RateBucket, RateLimits, RateWindow, RuntimeInfo, probe};
 mod config;
 mod events;
 mod history;
@@ -88,12 +90,17 @@ pub struct Conversation {
     provider: Option<String>,
     catalog: Option<Vec<Model>>,
     usage: usage::Meter,
+    events: super::events::Events,
     cwd: std::path::PathBuf,
     required: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     discovered: bool,
     config: Config,
 }
 impl Conversation {
+    /// Observe subsequent activity while the conversation is being driven.
+    pub fn subscribe(&self) -> super::events::Subscription {
+        self.events.subscribe()
+    }
     /// Confirmed thread ID and actual open method.
     pub fn opened(&self) -> &OpenedSession {
         &self.opened
@@ -158,6 +165,7 @@ pub async fn with_session<T>(
     }
     let (wire, opened, model, provider) = connect(&config, cwd, mode).await?;
     let mut chat = Conversation {
+        events: wire.events.clone(),
         wire: Some(wire),
         usage: usage::Meter::new(opened.method == crate::Method::New),
         opened,
@@ -207,7 +215,7 @@ async fn connect(
     Ok((wire, opened, model, provider))
 }
 
-async fn initialize(wire: &mut Wire, config: &Config) -> Result<(), Error> {
+async fn initialize(wire: &mut Wire, config: &Config) -> Result<String, Error> {
     let client = json!({
         "name":"acp_client",
         "title":"ACP Client",
@@ -218,10 +226,10 @@ async fn initialize(wire: &mut Wire, config: &Config) -> Result<(), Error> {
         params_init["capabilities"] = json!({"experimentalApi":true});
     }
     let init = wire.rpc("initialize", params_init).await?;
-    string(&init["userAgent"])?;
+    let identity = string(&init["userAgent"])?;
     wire.send(json!({"method":"initialized","params":{}}))
         .await?;
-    Ok(())
+    Ok(identity.to_owned())
 }
 fn verify_settings(params: &Value, result: &Value) -> Result<(), Error> {
     let sandbox = if params["sandbox"] == "read-only" {

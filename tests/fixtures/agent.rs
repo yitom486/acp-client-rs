@@ -89,6 +89,16 @@ fn main() {
                 assert!(params["clientCapabilities"]["elicitation"]["url"].is_null());
                 respond(id, json!({"protocolVersion":1,"agentCapabilities":{}}));
             }
+            "initialize" if mode == "catalog" => respond(
+                id,
+                json!({"protocolVersion":1,"agentInfo":{"name":"fixture","version":"1.2.3"},"authMethods":[{"id":"cli","name":"Login"}],"agentCapabilities":{}}),
+            ),
+            "session/new" if mode == "catalog" => {
+                respond(id, json!({"sessionId":session}));
+                send(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"review","description":"Review changes","input":{"hint":"branch"}}]}}}),
+                );
+            }
             "initialize" if mode == "media" => respond(
                 id,
                 json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true}}}),
@@ -109,12 +119,17 @@ fn main() {
                     json!({"configOptions":options(!dir.join("mismatch").exists())}),
                 );
             }
-            "session/prompt" if mode == "controls" => {
+            "session/prompt" if mode == "controls" || mode == "catalog" => {
                 let update = |u: Value| {
                     send(
                         json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":u}}),
                     )
                 };
+                if mode == "catalog" {
+                    update(
+                        json!({"sessionUpdate":"available_commands_update","availableCommands":[]}),
+                    );
+                }
                 update(json!({"sessionUpdate":"usage_update","used":20,"size":128}));
                 update(
                     json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"math","status":"in_progress","rawInput":{"private":true}}),
@@ -193,6 +208,13 @@ fn main() {
                         chunk(session, "agent_message_chunk", "partial");
                         eprintln!("private child diagnostic");
                         std::process::exit(17);
+                    }
+                    "stream" => {
+                        for s in ["a", "b", "c", "d", "e", "f"] {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            chunk(session, "agent_message_chunk", s);
+                        }
+                        respond(id, json!({"stopReason":"end_turn"}));
                     }
                     "hold" | "too big" => {
                         pending = Some(id.clone());

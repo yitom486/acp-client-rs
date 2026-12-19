@@ -1,9 +1,12 @@
 use super::{
-    Conversation, StopReason, Stream,
+    AvailableCommand, Conversation, StopReason, Stream,
     host::{self, CreateElicitationRequest, Host},
     permissions::{self, Review},
 };
-use crate::{Error, adapters::acp_v1::classify};
+use crate::{
+    Error,
+    adapters::{acp_v1::classify, limits::Idle},
+};
 use agent_client_protocol::{
     Agent,
     util::MatchDispatch,
@@ -19,6 +22,34 @@ use futures_util::FutureExt;
 use std::future::{Future, pending};
 
 impl Conversation {
+    /// Await the first command announcement without sending a prompt. A timeout
+    /// leaves the session open. Agents need not advertise any commands.
+    pub async fn wait_for_commands(
+        &mut self,
+        limit: std::time::Duration,
+    ) -> Result<&[AvailableCommand], Error> {
+        if self.route.is_none() {
+            return Err(Error::SessionClosed);
+        }
+        tokio::time::timeout(limit, async {
+            while self.host.state.commands.is_none() {
+                let stream = &mut self.route.as_mut().ok_or(Error::SessionClosed)?.stream;
+                match next(stream, None, &Idle::new(None)).await? {
+                    Event::Commands(list) => self.host.state.commands(list),
+                    Event::Done(_) => {
+                        self.route = None;
+                        return Err(Error::SessionClosed);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| Error::TimedOut)??;
+        self.available_commands().ok_or(Error::InvalidResponse)
+    }
+
     /// Stream assistant text in wire order. The synchronous sink must not block.
     /// Other content, including private reasoning and prior turns, stays out of the sink.
     pub async fn prompt(
@@ -101,12 +132,13 @@ impl Conversation {
             let Some(message) = stream.read_update().now_or_never() else {
                 break;
             };
-            if matches!(
-                decode(message.map_err(classify)?, None).await?,
-                Event::Done(_)
-            ) {
-                self.route = None;
-                return Err(Error::SessionClosed);
+            match decode(message.map_err(classify)?, None).await? {
+                Event::Commands(list) => self.host.state.commands(list),
+                Event::Done(_) => {
+                    self.route = None;
+                    return Err(Error::SessionClosed);
+                }
+                _ => {}
             }
         }
         if !route.ready() {
@@ -123,39 +155,51 @@ impl Conversation {
             session: Some(stream.session_id().clone()),
         };
         let mut remaining = limits.text_bytes;
-        let interrupt = loop {
-            let event = tokio::select! {
-                biased;
-                _ = &mut cancel => break Error::Cancelled,
-                _ = &mut deadline => break Error::TimedOut,
-                event = next(stream, Some(&mut self.host)) => match event {
-                    Ok(event) => event,
-                    Err(error) => {
-                        pending.session = None;
-                        return Err(error);
+        let mut idle = Idle::new(limits.idle);
+        let interrupt =
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    _ = &mut cancel => break Error::Cancelled,
+                    _ = &mut deadline => break Error::TimedOut,
+                    event = next(stream, Some(&mut self.host), &idle) => match event {
+                        Err(Error::IdleTimedOut) => break Error::IdleTimedOut,
+                        Ok(event) => event,
+                        Err(error) => {
+                            pending.session = None;
+                            return Err(error);
+                        }
+                    },
+                };
+                match event {
+                    Event::Text(chunk) => {
+                        idle.reset();
+                        let Some(left) = remaining.checked_sub(chunk.len()) else {
+                            break Error::OutputLimit;
+                        };
+                        remaining = left;
+                        emit(&chunk);
+                        self.host.state.events.publish(
+                            crate::adapters::events::SessionEvent::Output { bytes: chunk.len() },
+                        );
                     }
-                },
+                    Event::Commands(list) => {
+                        idle.reset();
+                        self.host.state.commands(list);
+                    }
+                    Event::Activity => idle.reset(),
+                    Event::Other => {}
+                    Event::Done(reason) => {
+                        pending.session = None;
+                        self.route = Some(route);
+                        return if reason == StopReason::Cancelled {
+                            Err(Error::Cancelled)
+                        } else {
+                            Ok(reason)
+                        };
+                    }
+                }
             };
-            match event {
-                Event::Text(chunk) => {
-                    let Some(left) = remaining.checked_sub(chunk.len()) else {
-                        break Error::OutputLimit;
-                    };
-                    remaining = left;
-                    emit(&chunk);
-                }
-                Event::Other => {}
-                Event::Done(reason) => {
-                    pending.session = None;
-                    self.route = Some(route);
-                    return if reason == StopReason::Cancelled {
-                        Err(Error::Cancelled)
-                    } else {
-                        Ok(reason)
-                    };
-                }
-            }
-        };
         pending.cancel()?;
         await_cancel(stream, limits.cancel_grace).await?;
         self.route = Some(route);
@@ -190,12 +234,13 @@ impl Drop for CancelOnDrop {
 async fn await_cancel(stream: &mut Stream, grace: std::time::Duration) -> Result<(), Error> {
     let deadline = tokio::time::sleep(grace);
     tokio::pin!(deadline);
+    let idle = Idle::new(None);
     // Check the deadline even if the peer continuously supplies late chunks.
     loop {
         let event = tokio::select! {
             biased;
             _ = &mut deadline => return Err(Error::CancelUnconfirmed),
-            event = next(stream, None) => event,
+            event = next(stream, None, &idle) => event,
         };
         match event {
             Ok(Event::Done(StopReason::Cancelled)) => return Ok(()),
@@ -208,13 +253,16 @@ async fn await_cancel(stream: &mut Stream, grace: std::time::Duration) -> Result
 enum Event {
     Text(String),
     Done(StopReason),
+    Commands(Vec<AvailableCommand>),
+    Activity,
     Other,
 }
 
-async fn next(stream: &mut Stream, host: Option<&mut Host>) -> Result<Event, Error> {
+async fn next(stream: &mut Stream, host: Option<&mut Host>, idle: &Idle) -> Result<Event, Error> {
     let connection = stream.connection().clone();
     let message = tokio::select! {
         biased;
+        _ = idle.expired() => return Err(Error::IdleTimedOut),
         message = stream.read_update() => message.map_err(classify)?,
         _ = connection.incoming_closed() => return Err(Error::Disconnected),
     };
@@ -261,12 +309,15 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
     let mut event = Event::Other;
     MatchDispatch::new(dispatch.into_raw())
         .if_notification(async |note: SessionNotification| {
+            event = Event::Activity;
             if let SessionUpdate::AgentMessageChunk(ContentChunk {
                 content: ContentBlock::Text(text),
                 ..
             }) = note.update
             {
                 event = Event::Text(text.text);
+            } else if let SessionUpdate::AvailableCommandsUpdate(snapshot) = note.update {
+                event = Event::Commands(snapshot.available_commands);
             } else if let Some(state) = state {
                 state.update(note.update);
             }
@@ -274,10 +325,12 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
         })
         .await
         .if_request(async |request: RequestPermissionRequest, reply| {
+            event = Event::Activity;
             permissions::respond(approvals, Review { request, params }, reply).await
         })
         .await
         .if_request(async |request: CreateElicitationRequest, reply| {
+            event = Event::Activity;
             host::form(forms, request, reply).await
         })
         .await

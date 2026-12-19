@@ -85,7 +85,7 @@ impl Conversation {
                     if let Some(mut old) = self.wire.take() {
                         old.close().await?;
                     }
-                    let (wire, _, model, provider) = connect(
+                    let (mut wire, _, model, provider) = connect(
                         &self.config,
                         &self.cwd,
                         OpenMode::RestoreOnly(&self.opened.id),
@@ -94,6 +94,7 @@ impl Conversation {
                     if model != self.model || provider != self.provider {
                         return Err(Error::Configuration);
                     }
+                    wire.events = self.events.clone();
                     self.wire = Some(wire);
                     self.catalog = None;
                     self.usage = super::usage::Meter::default();

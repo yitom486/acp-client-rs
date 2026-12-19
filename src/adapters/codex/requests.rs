@@ -265,6 +265,7 @@ async fn decide(config: &Config, msg: &Value, thread: &str, turn: &str) -> Optio
 
 struct Pending<'a> {
     id: Value,
+    waiting: bool,
     reply: Pin<Box<dyn Future<Output = Value> + Send + 'a>>,
 }
 
@@ -286,6 +287,7 @@ impl<'a> Requests<'a> {
         let id = msg["id"].clone();
         self.0.push(Pending {
             id,
+            waiting: false,
             reply: Box::pin(async move {
                 match decide(config, &msg, thread, turn).await {
                     Some(result) => json!({"id":msg["id"],"result":result}),
@@ -296,17 +298,24 @@ impl<'a> Requests<'a> {
         Ok(())
     }
 
-    pub fn resolve(&mut self, id: &Value) {
-        self.0.retain(|r| r.id != *id);
+    pub fn waiting(&self) -> bool {
+        !self.0.is_empty()
     }
 
-    pub async fn ready(&mut self) -> Value {
+    pub fn resolve(&mut self, id: &Value) -> bool {
+        self.0
+            .iter()
+            .position(|r| r.id == *id)
+            .is_some_and(|i| self.0.swap_remove(i).waiting)
+    }
+
+    pub async fn ready(&mut self) -> (Value, bool) {
         poll_fn(|cx| {
             for (i, request) in self.0.iter_mut().enumerate() {
                 if let Poll::Ready(reply) = request.reply.as_mut().poll(cx) {
-                    self.0.swap_remove(i);
-                    return Poll::Ready(reply);
+                    return Poll::Ready((reply, self.0.swap_remove(i).waiting));
                 }
+                request.waiting = true;
             }
             Poll::Pending
         })

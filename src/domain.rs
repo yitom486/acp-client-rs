@@ -98,6 +98,9 @@ pub enum Error {
     /// A deadline expired during initialization or a turn.
     #[error("agent operation timed out")]
     TimedOut,
+    /// A quiet turn exceeded the configured idle limit and was cancelled.
+    #[error("agent turn idle timeout")]
+    IdleTimedOut,
     /// The peer did not confirm cancellation or the notification could not be sent.
     #[error("agent cancellation unconfirmed")]
     CancelUnconfirmed,

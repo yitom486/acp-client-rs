@@ -1,5 +1,6 @@
 use super::{Conversation, ToolEvent, Wire, requests::Requests, string, wire};
-use crate::{Error, prompt::ContentBlock};
+use crate::adapters::events::SessionEvent;
+use crate::{Error, adapters::limits::Idle, prompt::ContentBlock};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
@@ -114,6 +115,7 @@ impl Conversation {
             return Err(Error::TimedOut);
         }
         let mut wire = self.wire.take().ok_or(Error::SessionClosed)?;
+        let mut idle = Idle::new(limits.idle);
         let signal = async {
             tokio::select! {
                 biased;
@@ -131,10 +133,17 @@ impl Conversation {
         let turn = {
             let start = begin(&mut wire, request, thread, &mut early);
             tokio::pin!(start);
+            let stop_before_id = async {
+                tokio::select! {
+                    biased;
+                    reason = &mut signal => reason,
+                    _ = idle.expired() => Error::IdleTimedOut,
+                }
+            };
             tokio::select! {
                 biased;
                 result = &mut start => result?,
-                reason = &mut signal => {
+                reason = stop_before_id => {
                     let (reason,end)=stopping(reason);
                     stop=Some((reason,end));
                     timeout_at(end, start).await
@@ -143,6 +152,7 @@ impl Conversation {
                 }
             }
         };
+        idle.reset();
         self.usage.begin();
         let mut output = Output {
             remaining: limits.text_bytes,
@@ -151,10 +161,15 @@ impl Conversation {
         let mut requests = Requests::default();
         let mut inbox = super::steer::Inbox::new(receiver);
         while stop.is_none() {
+            let reviewing = requests.waiting();
             let msg = tokio::select! {
                 biased;
                 reason = &mut signal => {
                     stop = Some(stopping(reason));
+                    break;
+                }
+                _ = idle.expired(), if !reviewing => {
+                    stop = Some(stopping(Error::IdleTimedOut));
                     break;
                 }
                 event = async {
@@ -163,12 +178,13 @@ impl Conversation {
                         None => wire.read().await,
                     }
                 } => event?,
-                instruction=inbox.next()=>{
-                    timeout_at(deadline,inbox.send(&mut wire,thread,&turn,instruction)).await.map_err(|_|Error::TimedOut)??;
+                (reply, waited) = requests.ready() => {
+                    timeout_at(deadline, wire.send(reply)).await.map_err(|_|Error::TimedOut)??;
+                    if waited { idle.reset(); }
                     continue;
                 }
-                reply = requests.ready() => {
-                    timeout_at(deadline,wire.send(reply)).await.map_err(|_|Error::TimedOut)??;
+                instruction=inbox.next()=>{
+                    timeout_at(deadline,inbox.send(&mut wire,thread,&turn,instruction)).await.map_err(|_|Error::TimedOut)??;
                     continue;
                 }
             };
@@ -182,7 +198,9 @@ impl Conversation {
             if msg.get("id").is_some() {
                 requests.add(&self.config, msg, thread, &turn)?;
             } else if method == "serverRequest/resolved" && params["threadId"] == *thread {
-                requests.resolve(&params["requestId"]);
+                if requests.resolve(&params["requestId"]) {
+                    idle.reset();
+                }
             } else if let Some(status) = terminal(&msg, thread, &turn) {
                 drop(requests);
                 let until = deadline.min(Instant::now() + limits.cancel_grace);
@@ -203,15 +221,35 @@ impl Conversation {
                     }
                 };
             } else if matches {
+                if method.starts_with("item/")
+                    || matches!(
+                        method,
+                        "thread/tokenUsage/updated" | "turn/plan/updated" | "turn/diff/updated"
+                    )
+                {
+                    idle.reset();
+                }
                 if method == "thread/tokenUsage/updated" {
                     self.usage.update(&params["tokenUsage"]);
+                    if let Some((used, capacity)) = self.context_usage() {
+                        self.events
+                            .publish(SessionEvent::Context { used, capacity });
+                    }
                 }
-                if let Some(sink) = &self.config.events
-                    && let Some(event) = ToolEvent::parse(method, params)?
-                {
-                    sink(event);
+                if let Some(event) = ToolEvent::parse(method, params)? {
+                    self.events.publish(SessionEvent::Tool {
+                        id: event.item_id.clone(),
+                        status: event.status(),
+                    });
+                    if let Some(sink) = &self.config.events {
+                        sink(event);
+                    }
                 }
-                match output.push(method, params, &mut emit) {
+                match output.push(method, params, &mut |text: &str| {
+                    emit(text);
+                    self.events
+                        .publish(SessionEvent::Output { bytes: text.len() });
+                }) {
                     Ok(()) => (),
                     Err(Error::OutputLimit) => stop = Some(stopping(Error::OutputLimit)),
                     Err(e) => return Err(e),

@@ -69,6 +69,21 @@ pub struct ToolEvent {
 }
 
 impl ToolEvent {
+    pub(super) fn status(&self) -> Option<crate::adapters::events::ToolCallStatus> {
+        use crate::adapters::events::ToolCallStatus;
+        let info = match &self.activity {
+            ToolActivity::Started(info) | ToolActivity::Completed(info) => info,
+            _ => return None,
+        };
+        match info.status.as_deref()? {
+            "inProgress" => Some(ToolCallStatus::InProgress),
+            "completed" => Some(ToolCallStatus::Completed),
+            "failed" => Some(ToolCallStatus::Failed),
+            "pending" => Some(ToolCallStatus::Pending),
+            _ => None,
+        }
+    }
+
     pub(super) fn parse(method: &str, p: &Value) -> Result<Option<Self>, Error> {
         let text = |key: &str| {
             p[key]

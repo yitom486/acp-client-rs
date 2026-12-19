@@ -56,6 +56,32 @@ fn main() {
                 ok(id, json!({"userAgent":"codex-test"}));
             }
             "initialized" => assert!(id.is_null()),
+            "account/read" => {
+                assert_eq!(p, &json!({"refreshToken":false}));
+                let account = if mode == "signed-out" {
+                    Value::Null
+                } else {
+                    json!({"type":"chatgpt","email":"sensitive","planType":"pro"})
+                };
+                if mode == "catalog" {
+                    send(json!({"method":"account/updated","params":{"email":"sensitive"}}));
+                }
+                ok(
+                    id,
+                    json!({"account":account,"requiresOpenaiAuth":true,"userId":"sensitive"}),
+                );
+            }
+            "account/rateLimits/read" => {
+                assert_eq!(p, &json!({"threadId":"saved"}));
+                if mode == "bad-quota" {
+                    ok(id, json!({"rateLimits":{"primary":{}}}));
+                } else {
+                    ok(
+                        id,
+                        json!({"rateLimits":{"primary":{"usedPercent":39,"windowDurationMins":300}},"rateLimitsByLimitId":{"extra":{"limitId":"extra","primary":null}}}),
+                    );
+                }
+            }
             "thread/list" => {
                 assert_eq!(p["cwd"], json!(std::env::current_dir().unwrap()));
                 let first = p["cursor"].is_null();
@@ -284,6 +310,11 @@ fn main() {
                         );
                     }
                 }
+                if mode == "catalog" {
+                    send(
+                        json!({"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":41}}}}),
+                    );
+                }
                 if text == "early" {
                     delta("saved", &turn, "a");
                 }
@@ -326,6 +357,20 @@ fn main() {
                         continue;
                     }
                     "crash" => std::process::exit(1),
+                    "noise" => {
+                        // Keep emitting unrelated deltas past the absolute deadline.
+                        for _ in 0..21 {
+                            std::thread::sleep(Duration::from_millis(50));
+                            delta("saved", "foreign", "noise");
+                        }
+                        continue;
+                    }
+                    "stream" => {
+                        for s in ["a", "b", "c", "d", "e", "f"] {
+                            std::thread::sleep(Duration::from_millis(50));
+                            delta("saved", &turn, s);
+                        }
+                    }
                     "hold" | "delayed" => {
                         delta("saved", &turn, "ready");
                         continue;

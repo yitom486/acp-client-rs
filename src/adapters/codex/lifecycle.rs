@@ -1,4 +1,4 @@
-use super::{Config, Conversation, Wire, initialize, string, verify_settings, wire};
+use super::{Config, Conversation, Wire, account::inspect, string, verify_settings, wire};
 use crate::{
     Error,
     adapters::sessions::{self, SessionPage, SessionSummary},
@@ -16,21 +16,14 @@ pub async fn list_sessions(
 ) -> Result<SessionPage, Error> {
     sessions::validate(cwd, cursor)?;
     let path = cwd.to_str().ok_or(Error::Configuration)?;
-    let mut wire = Wire::spawn(&config.program, cwd)?;
-    let query = async {
-        initialize(&mut wire, config).await?;
+    let page = inspect(config, cwd, async |wire, _| {
         wire.rpc(
             "thread/list",
             json!({"cwd":path,"archived":archived,"cursor":cursor,"limit":50}),
         )
         .await
-    };
-    let result = timeout(config.limits.setup, query)
-        .await
-        .map_err(|_| Error::TimedOut)?;
-    let closed = wire.close().await;
-    let page = result?;
-    closed?;
+    })
+    .await?;
     let mut sessions = vec![];
     for row in page["data"].as_array().ok_or(Error::InvalidResponse)? {
         if Path::new(string(&row["cwd"])?) != cwd {

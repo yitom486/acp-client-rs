@@ -38,6 +38,30 @@ accepted?;
 
 `accepted` 只确认服务器接受追加指令。已经发出的指令无法通过丢弃 future 撤回。两轮之间可调用 `chat.compact().await?`，等到请求获确认、同一线程和轮次的压缩项完成、该轮成功结束后返回轮次 ID。超时会使连接失效，服务端可能仍在执行。标准 ACP 适配器未提供追加或压缩接口。
 
+## 运行时发现、认证与用量限制
+
+`adapters::runtime::find_program("codex")` 仅查找 PATH 中绝对目录下的指定程序，不执行命令。宿主确认路径和启动参数后再调用探测接口。探测会启动本地进程，不会创建会话。
+
+- 标准 ACP 使用 `stdio::probe(agent, limits).await?` 校验 v1 握手。读取返回的 `agent_info`、`agent_capabilities` 和 `auth_methods`。版本和认证方法由 Agent 自报，后者无法证明当前已经登录。
+- Codex 使用 `codex::probe(&config, cwd).await?` 取得服务器身份字符串与默认账户状态。打开会话后也能用 `chat.account().await?` 查询默认账户。客户端不请求刷新凭据，也不保留邮箱、用户 ID 或工作区名称。没有账户时结合 `requires_openai_auth` 判断当前提供商是否要求 OpenAI 凭据。探测成功只说明已用的方法可用。
+- Codex 的 `chat.rate_limits().await?` 按当前线程的提供商显式查询账户用量窗口，可能访问提供商。优先按 `rate_limits_by_limit_id` 分组展示，避免把兼容视图 `rate_limits` 重复累加。缺失窗口表示未知。不要用会话 Token 用量推算账户余额。
+
+## 命令与事件订阅
+
+标准 ACP 通过会话通知发布完整的斜杠命令列表。首次提问前可用 `chat.wait_for_commands(Duration::from_secs(2)).await` 等待第一份列表。等待超时不会提交问题或关闭会话。用 `chat.available_commands()` 查看最近处理的快照，`None` 表示尚未公布，空切片表示已公布且没有命令。恢复后重新等待。
+
+两种适配器都支持 `let mut events = chat.subscribe();`，每次调用返回一个独立接收器。通过 `events.recv().await` 观察文本字节数、工具 ID 与状态、上下文占用及协议特有的变更通知。完整文本与工具详情使用已有回调。Codex 的账户或配额变更是重新查询的提示，收到稀疏通知时不要清空原有额度。
+
+订阅只在客户端处理协议消息时推进，没有独立后台读取任务。用 `tokio::join!` 或宿主任务并发消费。缓冲区保留最近 64 个事件，落后的接收器会收到 `RecvError::Lagged`。释放接收器即可退订。
+
+## 空闲超时和取消
+
+两种适配器的 `Limits.idle` 默认关闭，`Some(Duration::ZERO)` 也表示关闭。设置正时长后，已提交的提问在收到当前轮进展后重新计时。等待宿主审批或填表时暂停空闲计时，整轮 `turn` 时限继续生效。该设置不控制初始化和压缩操作。
+
+- `IdleTimedOut` 表示因静默超时而取消，已收到停止确认。可以继续提问。
+- `TimedOut` 表示触及操作或整轮时限。已发送的提问须按协议完成取消确认。
+- `CancelUnconfirmed` 表示无法确认停止。退出当前连接并核对原会话状态，不要盲目重发可能已执行的输入。
+
 ## 模型选择、用量与工具状态
 
 **标准 ACP** 在打开会话后调用 `chat.config_options()` 取得当前选项。按类别和实际 ID 找到模型，再调用 `chat.set_config_option(id, value).await?`。支持普通或分组选择器和布尔值。每次成功都会替换整个选项集，切换模型后需要重新读取推理强度列表。未公布的值在本地拒绝。修改请求发出后如果响应与请求不符或超时，连接失效，宿主应重新连接并核对设置。

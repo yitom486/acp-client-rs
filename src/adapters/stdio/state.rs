@@ -1,8 +1,9 @@
 use super::Conversation;
+use crate::adapters::events::{Events, SessionEvent, Subscription};
 use crate::{Error, adapters::acp_v1::classify};
 pub use agent_client_protocol::v1::schema::{
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOptions, ToolCallStatus, ToolKind, Usage,
+    AvailableCommand, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOptions, ToolCallStatus, ToolKind, Usage,
 };
 use agent_client_protocol::v1::schema::{SessionUpdate, SetSessionConfigOptionRequest};
 use tokio::time::timeout;
@@ -25,6 +26,8 @@ pub struct ToolEvent {
 pub(super) struct State {
     pub options: Vec<SessionConfigOption>,
     pub usage: Option<Usage>,
+    pub events: Events,
+    pub commands: Option<Vec<AvailableCommand>>,
     pub context: Option<(u64, u64)>,
     selected: std::collections::BTreeSet<String>,
     sink: Option<Box<dyn FnMut(ToolEvent) + Send + Sync>>,
@@ -45,18 +48,29 @@ impl State {
         }
         self.options = options.to_vec();
         self.context = None;
+        self.commands = None;
         self.usage = None;
         Ok(())
     }
 
+    pub fn commands(&mut self, commands: Vec<AvailableCommand>) {
+        let count = commands.len();
+        self.commands = Some(commands);
+        self.events.publish(SessionEvent::CommandsChanged { count });
+    }
     pub fn update(&mut self, update: SessionUpdate) {
         let event = match update {
             SessionUpdate::ConfigOptionUpdate(c) => {
                 self.options = c.config_options;
+                self.events.publish(SessionEvent::ConfigChanged);
                 return;
             }
             SessionUpdate::UsageUpdate(u) => {
                 self.context = Some((u.used, u.size));
+                self.events.publish(SessionEvent::Context {
+                    used: u.used,
+                    capacity: u.size,
+                });
                 return;
             }
             SessionUpdate::ToolCall(t) => ToolEvent {
@@ -75,6 +89,10 @@ impl State {
             },
             _ => return,
         };
+        self.events.publish(SessionEvent::Tool {
+            id: event.id.clone(),
+            status: event.status,
+        });
         if let Some(sink) = &mut self.sink {
             sink(event);
         }
@@ -116,6 +134,14 @@ fn accepts(kind: &SessionConfigKind, value: &SessionConfigOptionValue, confirmed
     }
 }
 impl Conversation {
+    /// Observe subsequent live activity. Each call creates an independent receiver.
+    pub fn subscribe(&self) -> Subscription {
+        self.host.state.events.subscribe()
+    }
+    /// Last complete command list. None means that the agent has not announced one.
+    pub fn available_commands(&self) -> Option<&[AvailableCommand]> {
+        self.host.state.commands.as_deref()
+    }
     /// Latest full option set, including model and reasoning choices reported by this agent.
     pub fn config_options(&self) -> &[SessionConfigOption] {
         &self.host.state.options
@@ -149,6 +175,7 @@ impl Conversation {
             return Err(Error::Configuration);
         }
         self.host.state.selected.insert(id.to_owned());
+        self.host.state.events.publish(SessionEvent::ConfigChanged);
         self.route = Some(route);
         Ok(())
     }

@@ -75,16 +75,7 @@ impl AcpV1 {
         connection: ConnectionTo<Agent>,
         capabilities: ClientCapabilities,
     ) -> Result<Self, Error> {
-        let reply = connection
-            .send_request(
-                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
-            )
-            .block_task()
-            .await
-            .map_err(classify)?;
-        if reply.protocol_version != ProtocolVersion::V1 {
-            return Err(Error::ProtocolVersion);
-        }
+        let reply = Self::handshake(&connection, capabilities).await?;
         let caps = reply.agent_capabilities;
         Ok(Self {
             connection,
@@ -99,6 +90,22 @@ impl AcpV1 {
             },
             session_caps: caps.session_capabilities,
         })
+    }
+    pub(super) async fn handshake(
+        connection: &ConnectionTo<Agent>,
+        capabilities: ClientCapabilities,
+    ) -> Result<agent_client_protocol::v1::schema::InitializeResponse, Error> {
+        let reply = connection
+            .send_request(
+                InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities),
+            )
+            .block_task()
+            .await
+            .map_err(classify)?;
+        if reply.protocol_version != ProtocolVersion::V1 {
+            return Err(Error::ProtocolVersion);
+        }
+        Ok(reply)
     }
 }
 

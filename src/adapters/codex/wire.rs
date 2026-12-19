@@ -1,4 +1,7 @@
-use crate::Error;
+use crate::{
+    Error,
+    adapters::events::{Events, SessionEvent},
+};
 use futures_util::StreamExt;
 use process_wrap::tokio::*;
 use serde_json::{Value, json};
@@ -18,6 +21,7 @@ pub(super) struct Wire {
     input: Option<ChildStdin>,
     output: FramedRead<ChildStdout, LinesCodec>,
     serial: u64,
+    pub(super) events: Events,
 }
 
 pub(super) struct Request {
@@ -47,6 +51,7 @@ impl Wire {
             input: Some(input),
             output: FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_FRAME)),
             serial: 0,
+            events: Default::default(),
         })
     }
 
@@ -109,6 +114,16 @@ impl Wire {
                     && msg.get("error").is_none() => {}
             None if msg["id"].is_u64() => {}
             _ => return Err(Error::InvalidResponse),
+        }
+        // Account notifications can precede any response, including turn/start.
+        if msg.get("id").is_none() {
+            match msg["method"].as_str() {
+                Some("account/updated") => self.events.publish(SessionEvent::AccountChanged),
+                Some("account/rateLimits/updated") => {
+                    self.events.publish(SessionEvent::RateLimitsChanged)
+                }
+                _ => {}
+            }
         }
         Ok(msg)
     }

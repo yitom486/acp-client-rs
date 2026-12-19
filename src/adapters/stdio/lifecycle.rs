@@ -16,6 +16,29 @@ use agent_client_protocol::{
 use std::path::Path;
 use tokio::time::timeout;
 
+/// Negotiate ACP v1 with a trusted program, returning its declared implementation,
+/// authentication methods and capabilities without opening a session or logging in.
+pub async fn probe(
+    agent: AcpAgentConfig,
+    limits: Limits,
+) -> Result<agent_client_protocol::v1::schema::InitializeResponse, Error> {
+    Client
+        .v1()
+        .connect_with(AcpAgent::new(agent), async move |cx| {
+            Ok(timeout(
+                limits.setup,
+                AcpV1::handshake(
+                    &cx,
+                    agent_client_protocol::v1::schema::ClientCapabilities::new(),
+                ),
+            )
+            .await
+            .unwrap_or(Err(Error::TimedOut)))
+        })
+        .await
+        .map_err(|_| Error::Disconnected)?
+}
+
 /// Open a short-lived connection for one page of this workspace. Never creates a session.
 pub async fn list_sessions(
     agent: AcpAgentConfig,
