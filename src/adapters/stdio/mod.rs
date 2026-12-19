@@ -2,6 +2,10 @@
 //! The SDK owns the child and its pipes. Nothing is started at import time.
 
 mod host;
+mod state;
+pub use state::*;
+mod recovery;
+pub use recovery::{McpConnection, McpMonitor};
 mod permissions;
 mod turn;
 
@@ -47,7 +51,9 @@ type Stream = ActiveSession<'static, Agent>;
 pub struct Conversation {
     opened: OpenedSession,
     stream: Option<Stream>,
-    prompt_caps: crate::prompt::PromptCapabilities,
+    backend: AcpV1,
+    cwd: std::path::PathBuf,
+    monitors: std::collections::HashMap<String, McpMonitor>,
     host: Host,
     limits: Limits,
 }
@@ -55,7 +61,7 @@ pub struct Conversation {
 impl Conversation {
     /// Text and links are baseline. Other inputs require explicit agent support.
     pub fn prompt_capabilities(&self) -> &crate::prompt::PromptCapabilities {
-        &self.prompt_caps
+        self.backend.prompt_capabilities()
     }
 
     /// Includes the actual opening method, so fallback to creation stays visible.
@@ -87,7 +93,8 @@ pub async fn with_session<T>(
         permissions,
         forms,
     } = options.into();
-    let host = Host {
+    let mut host = Host {
+        state: state::State::default(),
         approvals: Approvals::new(permissions, &mcp_servers)?,
         forms,
     };
@@ -100,11 +107,14 @@ pub async fn with_session<T>(
                     .with_mcp_servers(mcp_servers)?;
                 let opened = open_session(&mut backend, cwd, mode).await?;
                 let stream = backend.take_session().ok_or(Error::SessionClosed)?;
+                host.state.options = backend.config_options().to_vec();
                 Ok::<_, Error>(Conversation {
                     opened,
                     host,
                     stream: Some(stream),
-                    prompt_caps: backend.prompt_capabilities().clone(),
+                    backend,
+                    cwd: cwd.to_owned(),
+                    monitors: Default::default(),
                     limits,
                 })
             };

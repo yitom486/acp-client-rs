@@ -62,6 +62,9 @@ pub enum Error {
     /// Malformed, ambiguous or duplicate MCP configuration.
     #[error("invalid MCP configuration")]
     InvalidMcp,
+    /// Required tools could not be verified on a live connection.
+    #[error("required MCP tools unavailable")]
+    McpUnavailable,
     /// The peer did not advertise the requested MCP transport.
     #[error("unsupported MCP transport")]
     UnsupportedMcp,

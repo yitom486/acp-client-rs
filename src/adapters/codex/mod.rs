@@ -3,10 +3,15 @@ mod config;
 mod events;
 mod history;
 mod input;
+mod models;
+mod recovery;
+mod usage;
 pub use super::forms::{Field, FormAnswer};
 pub use events::{ToolActivity, ToolEvent, ToolInfo};
 pub use history::{HistoryContent, HistoryItem, Pages, TurnSummary};
 pub use input::InputModalities;
+pub use models::Model;
+pub use usage::{TokenUsage, Tokens};
 mod requests;
 pub use requests::{Answers, Choice, McpForm, McpToolApproval, Question, UserInput};
 mod turn;
@@ -90,7 +95,11 @@ pub struct Conversation {
     opened: OpenedSession,
     model: String,
     provider: Option<String>,
-    modalities: Option<InputModalities>,
+    catalog: Option<Vec<Model>>,
+    usage: usage::Meter,
+    cwd: std::path::PathBuf,
+    required: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    discovered: bool,
     config: Config,
 }
 impl Conversation {
@@ -98,7 +107,7 @@ impl Conversation {
     pub fn opened(&self) -> &OpenedSession {
         &self.opened
     }
-    /// Model reported by the server when opening the thread.
+    /// Model selected for the next turn. Initially reported by the server.
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -140,6 +149,7 @@ impl Conversation {
             return Err(Error::SessionMismatch);
         }
         self.wire = Some(wire);
+        self.usage = usage::Meter::default();
         Ok(())
     }
 }
@@ -155,6 +165,34 @@ pub async fn with_session<T>(
     if !cwd.is_absolute() {
         return Err(Error::RelativeDirectory);
     }
+    let (wire, opened, model, provider) = connect(&config, cwd, mode).await?;
+    let mut chat = Conversation {
+        wire: Some(wire),
+        usage: usage::Meter::new(opened.method == crate::Method::New),
+        opened,
+        model,
+        provider,
+        catalog: None,
+        cwd: cwd.to_owned(),
+        required: Default::default(),
+        discovered: false,
+        config,
+    };
+    let outcome = run(&mut chat).await;
+    if let Some(mut wire) = chat.wire {
+        let closed = wire.close().await;
+        if outcome.is_ok() {
+            closed?;
+        }
+    }
+    outcome
+}
+
+async fn connect(
+    config: &Config,
+    cwd: &Path,
+    mode: OpenMode<'_>,
+) -> Result<(Wire, OpenedSession, String, Option<String>), Error> {
     let params = config.thread_params(cwd)?;
     let mut wire = Wire::spawn(&config.program, cwd)?;
     let setup = async {
@@ -187,20 +225,5 @@ pub async fn with_session<T>(
     let (opened, model, provider) = timeout(config.limits.setup, setup)
         .await
         .map_err(|_| Error::TimedOut)??;
-    let mut chat = Conversation {
-        wire: Some(wire),
-        opened,
-        model,
-        provider,
-        modalities: None,
-        config,
-    };
-    let outcome = run(&mut chat).await;
-    if let Some(mut wire) = chat.wire {
-        let closed = wire.close().await;
-        if outcome.is_ok() {
-            closed?;
-        }
-    }
-    outcome
+    Ok((wire, opened, model, provider))
 }

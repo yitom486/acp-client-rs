@@ -1,8 +1,6 @@
-use super::{Conversation, string};
+use super::Conversation;
 use crate::{Error, prompt::ContentBlock};
 use serde_json::{Value, json};
-use std::collections::HashSet;
-use tokio::time::timeout;
 
 /// Advertised input types of the opened model. None means no catalog evidence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -14,59 +12,6 @@ pub struct InputModalities {
 }
 
 impl Conversation {
-    /// Look up the active model on demand. Cache only on this connection.
-    /// A custom model absent from the catalog has unknown capabilities.
-    pub async fn input_modalities(&mut self) -> Result<InputModalities, Error> {
-        if let Some(caps) = self.modalities {
-            return Ok(caps);
-        }
-        let caps = timeout(self.config.limits.setup, self.lookup_model())
-            .await
-            .map_err(|_| Error::TimedOut)??;
-        self.modalities = Some(caps);
-        Ok(caps)
-    }
-
-    async fn lookup_model(&mut self) -> Result<InputModalities, Error> {
-        let mut params = json!({"includeHidden":true,"limit":100});
-        if let Some(provider) = &self.provider {
-            params["modelProvider"] = json!(provider);
-        }
-        let mut seen = HashSet::new();
-        loop {
-            let page = match self.read_rpc("model/list", params.clone()).await {
-                Err(Error::MethodNotFound) => return Ok(InputModalities::default()),
-                other => other?,
-            };
-            for model in page["data"].as_array().ok_or(Error::InvalidResponse)? {
-                if model["model"] != self.model && model["id"] != self.model {
-                    continue;
-                }
-                if model["inputModalities"].is_null() {
-                    return Ok(InputModalities::default());
-                }
-                let list = model["inputModalities"]
-                    .as_array()
-                    .ok_or(Error::InvalidResponse)?;
-                if list.iter().any(|v| !v.is_string()) {
-                    return Err(Error::InvalidResponse);
-                }
-                return Ok(InputModalities {
-                    image: Some(list.iter().any(|v| v == "image")),
-                    audio: Some(list.iter().any(|v| v == "audio")),
-                });
-            }
-            if page["nextCursor"].is_null() {
-                return Ok(InputModalities::default());
-            }
-            let cursor = string(&page["nextCursor"])?;
-            if !seen.insert(cursor.to_owned()) {
-                return Err(Error::InvalidResponse);
-            }
-            params["cursor"] = json!(cursor);
-        }
-    }
-
     pub(super) async fn native_input(&mut self, blocks: Vec<ContentBlock>) -> Result<Value, Error> {
         let mut image = false;
         let mut audio = false;

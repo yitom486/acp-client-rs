@@ -1,0 +1,149 @@
+use super::{Conversation, InputModalities, string};
+use crate::Error;
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use tokio::time::timeout;
+
+/// One entry from the opened provider's paginated catalog.
+#[derive(Debug, Clone)]
+pub struct Model {
+    /// Model identifier to pass to select_model.
+    pub model: String,
+    /// Catalog ID (which can differ from the wire model).
+    pub id: String,
+    /// Picker label.
+    pub display_name: String,
+    /// Whether the entry is hidden in the normal picker.
+    pub hidden: bool,
+    /// Reasoning levels advertised for this model only.
+    pub efforts: Vec<String>,
+    /// Default effort when supplied.
+    pub default_effort: Option<String>,
+    /// Supported attachment types.
+    pub modalities: InputModalities,
+}
+impl Model {
+    fn parse(entry: &Value) -> Result<Self, Error> {
+        let model = string(&entry["model"])?.to_owned();
+        let text = |key: &str| {
+            entry
+                .get(key)
+                .map(string)
+                .transpose()
+                .map(|s| s.map(str::to_owned))
+        };
+        let mut efforts = Vec::new();
+        if let Some(options) = entry.get("supportedReasoningEfforts") {
+            for opt in options.as_array().ok_or(Error::InvalidResponse)? {
+                efforts.push(string(&opt["reasoningEffort"])?.into());
+            }
+        }
+        let mut modalities = InputModalities::default();
+        if !entry["inputModalities"].is_null() {
+            let list = entry["inputModalities"]
+                .as_array()
+                .ok_or(Error::InvalidResponse)?;
+            if list.iter().any(|v| !v.is_string()) {
+                return Err(Error::InvalidResponse);
+            }
+            modalities.image = Some(list.iter().any(|v| v == "image"));
+            modalities.audio = Some(list.iter().any(|v| v == "audio"));
+        }
+        Ok(Self {
+            id: text("id")?.unwrap_or_else(|| model.clone()),
+            display_name: text("displayName")?.unwrap_or_else(|| model.clone()),
+            hidden: entry["hidden"].as_bool().unwrap_or(false),
+            default_effort: text("defaultReasoningEffort")?,
+            model,
+            efforts,
+            modalities,
+        })
+    }
+}
+impl Conversation {
+    /// Fetch all models, including hidden options, once per connection.
+    pub async fn models(&mut self) -> Result<&[Model], Error> {
+        if self.catalog.is_none() {
+            let list = timeout(self.config.limits.setup, self.fetch_models())
+                .await
+                .map_err(|_| Error::TimedOut)??;
+            self.catalog = Some(list);
+        }
+        Ok(self.catalog.as_deref().unwrap_or_default())
+    }
+    async fn fetch_models(&mut self) -> Result<Vec<Model>, Error> {
+        let mut params = json!({"includeHidden":true,"limit":100});
+        if let Some(provider) = &self.provider {
+            params["modelProvider"] = json!(provider);
+        }
+        let mut seen = HashSet::new();
+        let mut models = Vec::new();
+        loop {
+            let page = self.read_rpc("model/list", params.clone()).await?;
+            for model in page["data"].as_array().ok_or(Error::InvalidResponse)? {
+                models.push(Model::parse(model)?);
+            }
+            if page["nextCursor"].is_null() {
+                return Ok(models);
+            }
+            let cursor = string(&page["nextCursor"])?;
+            if !seen.insert(cursor.to_owned()) || seen.len() > 100 {
+                return Err(Error::InvalidResponse);
+            }
+            params["cursor"] = json!(cursor);
+        }
+    }
+    /// Get the advertised media capabilities of the current selection.
+    pub async fn input_modalities(&mut self) -> Result<InputModalities, Error> {
+        let target = self.model.clone();
+        let list = match self.models().await {
+            Err(Error::MethodNotFound) => {
+                self.catalog = Some(vec![]);
+                return Ok(InputModalities::default());
+            }
+            result => result?,
+        };
+        let mut matches = list.iter().filter(|m| m.model == target || m.id == target);
+        let caps = matches.next().map(|m| m.modalities).unwrap_or_default();
+        if matches.next().is_some() {
+            return Err(Error::InvalidResponse);
+        }
+        Ok(caps)
+    }
+    /// Set a validated pair for subsequent turns, without changing global CLI settings.
+    /// Call verify_selection after the next successful prompt to check server state.
+    pub async fn select_model(&mut self, model: &str, effort: &str) -> Result<(), Error> {
+        let mut candidates = self.models().await?.iter().filter(|m| m.model == model);
+        let selected = candidates.next().ok_or(Error::Configuration)?;
+        if candidates.next().is_some() || !selected.efforts.iter().any(|e| e == effort) {
+            return Err(Error::Configuration);
+        }
+        self.model = model.into();
+        self.config.model = Some(model.into());
+        self.config.effort = Some(effort.into());
+        Ok(())
+    }
+    /// Verify the loaded thread's model and explicitly requested effort. No retry.
+    pub async fn verify_selection(&mut self) -> Result<(), Error> {
+        let result = self
+            .read_rpc(
+                "thread/read",
+                json!({"threadId":self.opened.id,"includeTurns":false}),
+            )
+            .await?;
+        let thread = &result["thread"];
+        if thread["id"] != self.opened.id {
+            return Err(Error::SessionMismatch);
+        }
+        if thread["model"] != self.model
+            || self
+                .config
+                .effort
+                .as_ref()
+                .is_some_and(|e| thread["reasoningEffort"] != *e)
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(())
+    }
+}

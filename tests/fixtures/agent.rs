@@ -19,6 +19,15 @@ fn chunk(session: &str, kind: &str, text: &str) {
         "sessionId":session,"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}
     }}));
 }
+fn options(big: bool) -> Vec<Value> {
+    let mut out = vec![
+        json!({"id":"llm","name":"Model","type":"select","category":"model","currentValue":if big{"big"}else{"small"},"options":[{"value":"small","name":"Small"},{"value":"big","name":"Big"}]}),
+    ];
+    if big {
+        out.push(json!({"id":"depth","name":"Effort","type":"select","category":"thought_level","currentValue":"high","options":[{"group":"group","name":"Main","options":[{"value":"high","name":"High"}]}]}));
+    }
+    out
+}
 fn main() {
     let dir = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let mode = std::env::args().nth(2).unwrap();
@@ -56,14 +65,56 @@ fn main() {
                 id,
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
             ),
+            "session/new" if mode == "controls" => respond(
+                id,
+                json!({"sessionId":session,"configOptions":options(false)}),
+            ),
+            "session/set_config_option" if mode == "controls" => {
+                assert_eq!(params["sessionId"], session);
+                assert!(params["value"] == "big" || params["value"] == "high");
+                respond(
+                    id,
+                    json!({"configOptions":options(!dir.join("mismatch").exists())}),
+                );
+            }
+            "session/prompt" if mode == "controls" => {
+                let update = |u: Value| {
+                    send(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":u}}),
+                    )
+                };
+                update(json!({"sessionUpdate":"usage_update","used":20,"size":128}));
+                update(
+                    json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"math","status":"in_progress","rawInput":{"private":true}}),
+                );
+                update(
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed"}),
+                );
+                update(
+                    json!({"sessionUpdate":"config_option_update","configOptions":options(false)}),
+                );
+                fs::write(dir.join("mismatch"), "").unwrap();
+                respond(
+                    id,
+                    json!({"stopReason":"end_turn","usage":{"inputTokens":20,"outputTokens":5,"totalTokens":25}}),
+                );
+            }
             "session/new" => {
-                if mode != "policy" {
+                if mode == "recover" {
+                    assert_eq!(params["mcpServers"][0]["name"], "math");
+                } else if mode != "policy" {
                     assert!(params["mcpServers"].as_array().is_none_or(Vec::is_empty));
                 }
                 fs::write(dir.join("session"), session).unwrap();
                 respond(id, json!({"sessionId":session}));
             }
+            "session/load" if mode == "controls" => {
+                respond(id, json!({"configOptions":options(false)}))
+            }
             "session/load" => {
+                if mode == "recover" {
+                    assert_eq!(params["mcpServers"][0]["name"], "math");
+                }
                 if params["sessionId"] != session || !dir.join("session").exists() {
                     send(
                         json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":"unknown session"}}),

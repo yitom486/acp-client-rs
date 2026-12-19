@@ -79,6 +79,14 @@ impl Conversation {
         let limits = self.limits;
         let deadline = tokio::time::sleep(limits.turn);
         tokio::pin!(deadline);
+        if !self.monitors.is_empty() {
+            tokio::select! {
+              biased;
+              _=&mut cancel=>return Err(Error::Cancelled),
+              _=&mut deadline=>return Err(Error::TimedOut),
+              result=self.ensure_mcp()=>result?,
+            }
+        }
         // session/load can queue history before the open response. It must not
         // become the answer to the first prompt on the restored session.
         let stream = self.stream.as_mut().ok_or(Error::SessionClosed)?;
@@ -100,10 +108,14 @@ impl Conversation {
                 return Err(Error::SessionClosed);
             }
         }
+        if self.monitors.values().any(|m| !m.is_ready()) {
+            return Err(Error::McpUnavailable);
+        }
         // Only return the stream on a confirmed boundary. A dropped future,
         // timeout without acknowledgement or transport error cannot leak into another turn.
         let mut stream = self.stream.take().ok_or(Error::SessionClosed)?;
         stream.send_prompt_blocks(blocks).map_err(classify)?;
+        self.host.state.usage = None;
         let mut pending = CancelOnDrop {
             connection: stream.connection().clone(),
             session: Some(stream.session_id().clone()),
@@ -215,7 +227,12 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
     let dispatch = match message {
         SessionMessage::PromptResponse(reply) => {
             return match reply.map_err(classify) {
-                Ok(reply) => Ok(Event::Done(reply.stop_reason)),
+                Ok(reply) => {
+                    if let Some(host) = host {
+                        host.state.usage = reply.usage;
+                    }
+                    Ok(Event::Done(reply.stop_reason))
+                }
                 Err(Error::Cancelled) => Ok(Event::Done(StopReason::Cancelled)),
                 Err(error) => Err(error),
             };
@@ -223,9 +240,13 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
         SessionMessage::Message(dispatch) => dispatch,
         _ => return Err(Error::SessionClosed),
     };
-    let (approvals, forms) = match host {
-        Some(host) => (Some(&mut host.approvals), host.forms.as_ref()),
-        None => (None, None),
+    let (approvals, forms, state) = match host {
+        Some(host) => (
+            Some(&mut host.approvals),
+            host.forms.as_ref(),
+            Some(&mut host.state),
+        ),
+        None => (None, None, None),
     };
     let params = match &dispatch {
         agent_client_protocol::Dispatch::Request(req, _)
@@ -244,6 +265,8 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
             }) = note.update
             {
                 event = Event::Text(text.text);
+            } else if let Some(state) = state {
+                state.update(note.update);
             }
             Ok(())
         })

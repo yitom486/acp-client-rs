@@ -14,6 +14,27 @@ cargo run --locked --example in_process
 
 预期输出为 `New -> Load (demo)`。示例 Agent 只声明了 load 能力。完整调用见 [examples/in_process.rs](examples/in_process.rs)。
 
+## 模型选择、用量与工具状态
+
+**标准 ACP** 在打开会话后调用 `chat.config_options()` 取得当前选项。按类别和实际 ID 找到模型，再调用 `chat.set_config_option(id, value).await?`。支持普通或分组选择器和布尔值。每次成功都会替换整个选项集，切换模型后需要重新读取推理强度列表。未公布的值在本地拒绝。修改请求发出后如果响应与请求不符或超时，连接失效，宿主应重新连接并核对设置。
+
+**Codex** 可通过 `chat.models().await?` 读取当前提供商的完整目录，包含隐藏模型。使用返回的 `model` 和该模型的 `efforts` 调用 `chat.select_model(model, effort).await?`。新选项从下一轮起生效。该调用只改变本连接的选择。成功完成下一轮后，调用 `chat.verify_selection().await?` 核对线程记录。验证失败时不能据此重发已经执行的提问。目录和线程查询遵循 [App Server 协议](https://developers.openai.com/codex/app-server/)。
+
+| 读取方法 | 标准 ACP | Codex |
+| --- | --- | --- |
+| `context_usage()` | 最近一次实时 usage_update 的已用量和容量 | 最近一次模型调用的总 Token 与容量，仅用于估计当前占用 |
+| `token_usage()` | 本轮响应中的可选 usage。stdio 单独启用官方 SDK 的 unstable_end_turn_token_usage | 当前轮次最新的 last 和 total 快照。一次工具调用可能引起多次模型请求 |
+| `turn_usage()` | 使用 Agent 自报的 token_usage | 用相邻轮次的累计值计算差额。恢复或撤销后首轮、基线缺失或计数回退时返回 None |
+| 工具事件 | `chat.on_tool_event` 提供 ID、名称、类别和状态。按 ID 合并稀疏更新 | `Config::with_tool_events` 订阅原生事件 |
+
+工具回调必须快速返回。缺失用量不应记为零，缓存命中和推理用量不应再次加到总数中。用量快照无法说明账户剩余额度。
+
+### 按需启用 MCP 就绪检查
+
+- 标准 ACP 由掌握传输生命周期的宿主调用 `chat.monitor_mcp(server)?`。每条实际连接成功完成 tools/list 后，保存 `monitor.discovered()` 返回的对象，直到该连接断开再释放。已有连接也须按真实发现记录登记。不同会话的监视器不可混用。首次等待不会触发恢复。全部已发现的连接断开后，下一轮严格恢复原会话，重新校验已选配置并等待工具重新发现。宿主无法观察工具连接时，请勿登记虚假的成功信号。
+- Codex 调用 `chat.require_mcp_tool(server, tool)?` 后，每轮按当前线程检查指定服务和精确工具名。曾经就绪后掉线，客户端至多重建一次原生连接、恢复同 ID 线程并重新检查。认证失败、线程冲突和工具缺失不会被当成就绪。
+- 两种检查都需要显式配置相应服务。可在提问前单独调用 `chat.ensure_mcp().await?`。检查受 setup 时限约束，提问内的检查同时受本轮时限和取消信号约束。恢复不授予权限，也不会自动重放已提交的输入。恢复中断导致连接失效时，宿主须使用原 ID 重连。
+
 ## 发送图片、音频和资源
 
 两个适配器都可用 `prompt_blocks` 发送一轮完整输入，或用 `prompt_blocks_until` 增加取消信号。只发文本仍可调用 `prompt`。以下片段位于 `with_session` 回调内，两个附件变量均为宿主提供的标准 Base64 字符串。

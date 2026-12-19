@@ -26,6 +26,7 @@ impl FormHandler {
 }
 
 pub(super) struct Host {
+    pub state: super::state::State,
     pub approvals: Approvals,
     pub forms: Option<FormHandler>,
 }

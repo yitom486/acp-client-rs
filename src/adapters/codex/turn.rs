@@ -55,8 +55,11 @@ impl Conversation {
         let deadline = Instant::now() + limits.turn;
         let input = tokio::select! {
             biased;
-            _=&mut cancel=>return Err(Error::Cancelled),
-            result=timeout_at(deadline,self.native_input(blocks))=>result.map_err(|_|Error::TimedOut)??,
+            _ = &mut cancel => return Err(Error::Cancelled),
+            result = timeout_at(deadline, async {
+                self.ensure_mcp().await?;
+                self.native_input(blocks).await
+            }) => result.map_err(|_| Error::TimedOut)??,
         };
         let thread = &self.opened.id;
         let mut params = json!({"threadId":thread});
@@ -70,8 +73,13 @@ impl Conversation {
                 "mode":mode,
                 "settings":{"model":self.model,"reasoning_effort":self.config.effort,"developer_instructions":null}
             });
-        } else if let Some(effort) = &self.config.effort {
-            params["effort"] = json!(effort);
+        } else {
+            if let Some(model) = &self.config.model {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = &self.config.effort {
+                params["effort"] = json!(effort);
+            }
         }
         let request = self
             .wire
@@ -114,6 +122,7 @@ impl Conversation {
                 }
             }
         };
+        self.usage.begin();
         let mut output = Output {
             remaining: limits.text_bytes,
             items: HashMap::new(),
@@ -146,6 +155,9 @@ impl Conversation {
                 requests.resolve(&params["requestId"]);
             } else if let Some(status) = terminal(&msg, thread, &turn) {
                 self.wire = Some(wire);
+                if status != "completed" {
+                    self.usage = super::usage::Meter::default();
+                }
                 return match status {
                     "completed" => Ok(turn.clone()),
                     "interrupted" => Err(Error::Cancelled),
@@ -156,6 +168,9 @@ impl Conversation {
                     }
                 };
             } else if matches {
+                if method == "thread/tokenUsage/updated" {
+                    self.usage.update(&params["tokenUsage"]);
+                }
                 if let Some(sink) = &self.config.events
                     && let Some(event) = ToolEvent::parse(method, params)?
                 {
@@ -176,6 +191,7 @@ impl Conversation {
         ) {
             return Err(Error::CancelUnconfirmed);
         }
+        self.usage = super::usage::Meter::default();
         self.wire = Some(wire);
         Err(reason)
     }
@@ -201,7 +217,8 @@ async fn begin(
             && matches!(
                 msg["method"].as_str(),
                 Some(
-                    "item/agentMessage/delta"
+                    "thread/tokenUsage/updated"
+                        | "item/agentMessage/delta"
                         | "item/started"
                         | "item/completed"
                         | "item/mcpToolCall/progress"

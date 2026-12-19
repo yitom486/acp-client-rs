@@ -122,6 +122,26 @@ fn main() {
                     );
                 }
             }
+            "model/list" if mode == "controls" => ok(
+                id,
+                json!({"data":[
+                  {"model":"fixture-model","inputModalities":["text"]},
+                  {"model":"big","inputModalities":["text","audio"],"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}
+                ]}),
+            ),
+            "thread/read" if mode == "controls" => ok(
+                id,
+                json!({"thread":{"id":"saved","model":"big","reasoningEffort":"high"}}),
+            ),
+            "mcpServerStatus/list" if mode == "health" => {
+                assert_eq!(p["serverName"], "math");
+                assert_eq!(p["threadId"], "saved");
+                let status = if n == 1 { "failed" } else { "connected" };
+                ok(
+                    id,
+                    json!({"data":[{"name":"math","runtimeStatus":status,"tools":{"add":{"name":"add"}}}]}),
+                );
+            }
             "thread/items/list" | "thread/turns/list" => codex_ext::history(method, id, p, &mode),
             "thread/revert" => {
                 assert_eq!(p, &json!({"threadId":"saved","beforeTurnId":"t2"}));
@@ -140,6 +160,26 @@ fn main() {
                 ) {
                     ok(id, json!({"turn":{"id":turn,"status":"inProgress"}}));
                     delta("saved", &turn, &p["input"].to_string());
+                    end(&turn, "completed");
+                    continue;
+                }
+                if mode == "controls" || mode == "health" {
+                    if mode == "controls" {
+                        assert_eq!(p["model"], "big");
+                        assert_eq!(p["effort"], "high");
+                        let usage = |total: u64| json!({"totalTokens":total,"inputTokens":total-5,"outputTokens":5,"cachedInputTokens":5,"reasoningOutputTokens":1});
+                        let snapshot = if n == 1 { 60 } else { 85 };
+                        for (t, total) in [
+                            (turn.as_str(), snapshot),
+                            (turn.as_str(), snapshot),
+                            ("foreign", 90),
+                        ] {
+                            send(
+                                json!({"method":"thread/tokenUsage/updated","params":{"threadId":"saved","turnId":t,"tokenUsage":{"total":usage(total),"last":usage(25),"modelContextWindow":128}}}),
+                            );
+                        }
+                    }
+                    ok(id, json!({"turn":{"id":turn,"status":"inProgress"}}));
                     end(&turn, "completed");
                     continue;
                 }

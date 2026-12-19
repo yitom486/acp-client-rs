@@ -5,7 +5,7 @@ use agent_client_protocol::{
         ActiveSession, ConnectionTo,
         schema::{
             ClientCapabilities, InitializeRequest, LoadSessionRequest, McpCapabilities, McpServer,
-            NewSessionRequest, PromptCapabilities, ResumeSessionRequest,
+            NewSessionRequest, PromptCapabilities, ResumeSessionRequest, SessionConfigOption,
         },
     },
 };
@@ -24,10 +24,22 @@ pub struct AcpV1 {
     mcp_caps: McpCapabilities,
     prompt_caps: PromptCapabilities,
     servers: Vec<McpServer>,
+    options: Vec<SessionConfigOption>,
     active: Option<ActiveSession<'static, Agent>>,
 }
 
 impl AcpV1 {
+    /// Agent settings returned by the most recent open on this connection.
+    pub fn config_options(&self) -> &[SessionConfigOption] {
+        &self.options
+    }
+    #[cfg(feature = "stdio")]
+    pub(super) fn has_server(&self, name: &str) -> bool {
+        self.servers
+            .iter()
+            .any(|s| super::mcp::name(s).ok() == Some(name))
+    }
+
     /// Input types advertised by this agent during initialization.
     pub fn prompt_capabilities(&self) -> &PromptCapabilities {
         &self.prompt_caps
@@ -73,6 +85,7 @@ impl AcpV1 {
             mcp_caps: caps.mcp_capabilities,
             prompt_caps: caps.prompt_capabilities,
             servers: Vec::new(),
+            options: Vec::new(),
             capabilities: Capabilities {
                 resume: caps.session_capabilities.resume.is_some(),
                 load: caps.load_session,
@@ -90,36 +103,43 @@ impl SessionBackend for AcpV1 {
         // Register the SDK route before the response. In particular, load may
         // replay history before its RPC completes.
         self.active = None;
+        self.options.clear();
         let cx = &self.connection;
         let servers = self.servers.clone();
         let session = match request {
             Request::New => {
-                cx.build_session_from(NewSessionRequest::new(cwd).mcp_servers(servers))
+                let setup = cx
+                    .build_session_from(NewSessionRequest::new(cwd).mcp_servers(servers))
                     .block_task()
                     .start_session()
                     .await
-                    .map_err(classify)?
-                    .session
+                    .map_err(classify)?;
+                self.options = setup.response.config_options.unwrap_or_default();
+                setup.session
             }
             Request::Resume(id) => {
-                cx.resume_session_from(
-                    ResumeSessionRequest::new(id.to_owned(), cwd).mcp_servers(servers),
-                )
-                .block_task()
-                .start_session()
-                .await
-                .map_err(classify)?
-                .session
+                let setup = cx
+                    .resume_session_from(
+                        ResumeSessionRequest::new(id.to_owned(), cwd).mcp_servers(servers),
+                    )
+                    .block_task()
+                    .start_session()
+                    .await
+                    .map_err(classify)?;
+                self.options = setup.response.config_options.unwrap_or_default();
+                setup.session
             }
             Request::Load(id) => {
-                cx.load_session_from(
-                    LoadSessionRequest::new(id.to_owned(), cwd).mcp_servers(servers),
-                )
-                .block_task()
-                .start_session()
-                .await
-                .map_err(classify)?
-                .session
+                let setup = cx
+                    .load_session_from(
+                        LoadSessionRequest::new(id.to_owned(), cwd).mcp_servers(servers),
+                    )
+                    .block_task()
+                    .start_session()
+                    .await
+                    .map_err(classify)?;
+                self.options = setup.response.config_options.unwrap_or_default();
+                setup.session
             }
         };
         let id = session.session_id().to_string();

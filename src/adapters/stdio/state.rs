@@ -1,0 +1,166 @@
+use super::Conversation;
+use crate::{Error, adapters::acp_v1::classify};
+pub use agent_client_protocol::v1::schema::{
+    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+    SessionConfigSelectOptions, ToolCallStatus, ToolKind, Usage,
+};
+use agent_client_protocol::v1::schema::{SessionUpdate, SetSessionConfigOptionRequest};
+use tokio::time::timeout;
+
+/// One live tool event. Update fields may be absent. Raw input and output are excluded.
+pub struct ToolEvent {
+    /// Correlation ID within this session.
+    pub id: String,
+    /// False for the initial call, true for subsequent patches.
+    pub update: bool,
+    /// Structured tool name, when supplied.
+    pub name: Option<String>,
+    /// Agent-reported category.
+    pub kind: Option<ToolKind>,
+    /// Agent-reported progress.
+    pub status: Option<ToolCallStatus>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    pub options: Vec<SessionConfigOption>,
+    pub usage: Option<Usage>,
+    pub context: Option<(u64, u64)>,
+    selected: std::collections::BTreeSet<String>,
+    sink: Option<Box<dyn FnMut(ToolEvent) + Send + Sync>>,
+}
+impl State {
+    pub fn restored(&mut self, options: &[SessionConfigOption]) -> Result<(), Error> {
+        for id in &self.selected {
+            let before = match option(&self.options, id)? {
+                SessionConfigKind::Boolean(b) => SessionConfigOptionValue::boolean(b.current_value),
+                SessionConfigKind::Select(s) => {
+                    SessionConfigOptionValue::value_id(s.current_value.clone())
+                }
+                _ => return Err(Error::Configuration),
+            };
+            if !accepts(option(options, id)?, &before, true) {
+                return Err(Error::Configuration);
+            }
+        }
+        self.options = options.to_vec();
+        self.context = None;
+        self.usage = None;
+        Ok(())
+    }
+
+    pub fn update(&mut self, update: SessionUpdate) {
+        let event = match update {
+            SessionUpdate::ConfigOptionUpdate(c) => {
+                self.options = c.config_options;
+                return;
+            }
+            SessionUpdate::UsageUpdate(u) => {
+                self.context = Some((u.used, u.size));
+                return;
+            }
+            SessionUpdate::ToolCall(t) => ToolEvent {
+                id: t.tool_call_id.to_string(),
+                update: false,
+                name: t.name,
+                kind: Some(t.kind),
+                status: Some(t.status),
+            },
+            SessionUpdate::ToolCallUpdate(t) => ToolEvent {
+                id: t.tool_call_id.to_string(),
+                update: true,
+                name: t.fields.name,
+                kind: t.fields.kind,
+                status: t.fields.status,
+            },
+            _ => return,
+        };
+        if let Some(sink) = &mut self.sink {
+            sink(event);
+        }
+    }
+}
+
+fn option<'a>(
+    options: &'a [SessionConfigOption],
+    id: &str,
+) -> Result<&'a SessionConfigKind, Error> {
+    let mut matches = options.iter().filter(|o| o.id.0.as_ref() == id);
+    let opt = matches.next().ok_or(Error::Configuration)?;
+    if id.trim().is_empty() || matches.next().is_some() {
+        return Err(Error::Configuration);
+    }
+    Ok(&opt.kind)
+}
+
+fn accepts(kind: &SessionConfigKind, value: &SessionConfigOptionValue, confirmed: bool) -> bool {
+    match kind {
+        SessionConfigKind::Boolean(b) => value
+            .as_bool()
+            .is_some_and(|v| !confirmed || v == b.current_value),
+        SessionConfigKind::Select(s) => value.as_value_id().is_some_and(|v| {
+            if confirmed {
+                return v == &s.current_value;
+            }
+            match &s.options {
+                SessionConfigSelectOptions::Ungrouped(items) => items.iter().any(|o| o.value == *v),
+                SessionConfigSelectOptions::Grouped(groups) => groups
+                    .iter()
+                    .flat_map(|g| &g.options)
+                    .any(|o| o.value == *v),
+                #[allow(unreachable_patterns)]
+                _ => false,
+            }
+        }),
+        _ => false,
+    }
+}
+impl Conversation {
+    /// Latest full option set, including model and reasoning choices reported by this agent.
+    pub fn config_options(&self) -> &[SessionConfigOption] {
+        &self.host.state.options
+    }
+    /// Set an advertised choice or boolean, checking the reply before allowing reuse.
+    pub async fn set_config_option(
+        &mut self,
+        id: &str,
+        value: impl Into<SessionConfigOptionValue>,
+    ) -> Result<(), Error> {
+        let value = value.into();
+        if !accepts(option(self.config_options(), id)?, &value, false) {
+            return Err(Error::Configuration);
+        }
+        let stream = self.stream.take().ok_or(Error::SessionClosed)?;
+        let request = SetSessionConfigOptionRequest::new(
+            stream.session_id().clone(),
+            id.to_owned(),
+            value.clone(),
+        );
+        let reply = timeout(
+            self.limits.setup,
+            stream.connection().send_request(request).block_task(),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)?
+        .map_err(classify)?;
+        self.host.state.options = reply.config_options;
+        if !accepts(option(self.config_options(), id)?, &value, true) {
+            return Err(Error::Configuration);
+        }
+        self.host.state.selected.insert(id.to_owned());
+        self.stream = Some(stream);
+        Ok(())
+    }
+    /// Most recent live context occupancy (used tokens, capacity).
+    pub fn context_usage(&self) -> Option<(u64, u64)> {
+        self.host.state.context
+    }
+    /// Latest usage snapshot supplied by a prompt response. Never summed locally.
+    pub fn token_usage(&self) -> Option<&Usage> {
+        self.host.state.usage.as_ref()
+    }
+    /// Observe live tool metadata in arrival order. Keep this callback nonblocking.
+    pub fn on_tool_event(&mut self, sink: impl FnMut(ToolEvent) + Send + Sync + 'static) {
+        self.host.state.sink = Some(Box::new(sink));
+    }
+}

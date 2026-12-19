@@ -80,6 +80,9 @@ pub(super) struct Approvals {
 }
 
 impl Approvals {
+    pub(super) fn reset(&mut self) {
+        self.remembered.clear();
+    }
     pub(super) fn new(policy: Permissions, servers: &[McpServer]) -> Result<Self, Error> {
         let servers = mcp::validate_rules(servers, &policy.trusted)?;
         Ok(Self {
