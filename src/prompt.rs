@@ -33,7 +33,9 @@ fn media(mime: &str, kind: mime::Name<'_>, data: &str) -> bool {
         && BASE64_STANDARD.decode(data).is_ok()
 }
 
-pub(crate) fn validate(blocks: &[ContentBlock]) -> Result<(), Error> {
+/// Check block structure and the serialized size budget without starting a CLI.
+/// Model and protocol capabilities are checked separately at submission time.
+pub fn validate(blocks: &[ContentBlock]) -> Result<(), Error> {
     serde_json::to_writer(Budget(MAX_INPUT_BYTES), blocks).map_err(|_| Error::InputLimit)?;
     let mut meaningful = false;
     for b in blocks {

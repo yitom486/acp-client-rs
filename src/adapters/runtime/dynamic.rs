@@ -225,7 +225,7 @@ impl SessionGroup<'_> {
         self.idle(&id)?;
         let controls = self.controls(&id)?;
         let snapshot = self.capabilities(&id)?;
-        let (handle, control) = Control::new(&req, controls.steer)?;
+        let (handle, control) = Control::new(&req, controls.steer, None)?;
         let key = id.0.as_ref();
         let mut unregister = None;
         let driver: BoxFuture<'static, Error>;

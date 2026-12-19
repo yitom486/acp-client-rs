@@ -260,6 +260,19 @@ enum Backend {
 #[must_use = "await disconnect to release the agent process"]
 pub struct Session(Backend);
 
+/// Adopt an already configured connection without reopening or replaying anything.
+impl From<stdio::Connection> for Session {
+    fn from(connection: stdio::Connection) -> Self {
+        Self(Backend::Acp(Box::new(connection)))
+    }
+}
+
+impl From<codex::Conversation> for Session {
+    fn from(conversation: codex::Conversation) -> Self {
+        Self(Backend::Codex(Box::new(conversation)))
+    }
+}
+
 /// Successful completion retains the original transport's stop information.
 #[derive(Debug)]
 pub enum Turn {
@@ -305,11 +318,29 @@ impl Session {
         &mut self,
         req: PromptRequest,
     ) -> Result<(super::TurnHandle, super::TurnFuture<'_>), Error> {
+        self.prepare_turn(req, None)
+    }
+
+    /// Use a single-use steering channel allocated before opening the connection.
+    /// The returned handle controls the same turn as the original sender.
+    pub fn start_turn_with_steering(
+        &mut self,
+        req: PromptRequest,
+        steering: codex::SteeringReceiver,
+    ) -> Result<(super::TurnHandle, super::TurnFuture<'_>), Error> {
+        self.prepare_turn(req, Some(steering))
+    }
+
+    fn prepare_turn(
+        &mut self,
+        req: PromptRequest,
+        steering: Option<codex::SteeringReceiver>,
+    ) -> Result<(super::TurnHandle, super::TurnFuture<'_>), Error> {
         use super::execution::{Control, Target};
         if req.session_id.0.as_ref() != self.opened().id {
             return Err(Error::SessionMismatch);
         }
-        let (handle, control) = Control::new(&req, self.controls().steer)?;
+        let (handle, control) = Control::new(&req, self.controls().steer, steering)?;
         let run = async move {
             match &mut self.0 {
                 Backend::Acp(c) => {

@@ -1314,6 +1314,44 @@ async fn tracked_turns_preserve_media_steering_and_delivery_boundaries() {
 }
 
 #[tokio::test]
+async fn adopt_open_connections_and_bind_early_steering_to_one_turn() {
+    use acp_client::adapters::{codex, runtime::Session};
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("mode"), "group").unwrap();
+    let (early, receiver) = codex::steering();
+    let mut config = codex::Config::default();
+    config.program = env!("CARGO_BIN_EXE_codex-test-server").into();
+    let connection = codex::Conversation::open(config, tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let mut c = Session::from(connection);
+    let request = PromptRequest::new(c.opened().id.clone(), vec!["hold".into()]);
+    let (handle, run) = c.start_turn_with_steering(request, receiver).unwrap();
+    let (result, steered) = tokio::join!(run, early.steer("continue"));
+    steered.unwrap();
+    result.unwrap();
+    assert_eq!(handle.steer("late").await, Err(Error::SessionClosed));
+    assert_eq!(early.steer("late").await, Err(Error::SessionClosed));
+    c.disconnect().await.unwrap();
+
+    let l = launch("opencode");
+    let options = l.limits.into();
+    let mut c = Session::from(
+        l.connect_acp(tmp.path(), OpenMode::New, options, None, Default::default())
+            .await
+            .unwrap(),
+    );
+    let request = PromptRequest::new(c.opened().id.clone(), vec!["hi".into()]);
+    acp_client::prompt::validate(&request.prompt).unwrap();
+    assert!(matches!(
+        c.start_turn_with_steering(request.clone(), codex::steering().1),
+        Err(Error::MethodNotFound)
+    ));
+    c.start_turn(request).unwrap().1.await.unwrap();
+    c.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn tracked_codex_and_acp_keep_native_ids_and_reject_unavailable_steer() {
     use acp_client::adapters::runtime::{Delivery, Outcome};
     use agent_client_protocol::v1::schema::AudioContent;

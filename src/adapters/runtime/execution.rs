@@ -89,7 +89,11 @@ impl Drop for Control {
     }
 }
 impl Control {
-    pub fn new(req: &PromptRequest, steer: bool) -> Result<(TurnHandle, Self), Error> {
+    pub fn new(
+        req: &PromptRequest,
+        steer: bool,
+        input: Option<codex::SteeringReceiver>,
+    ) -> Result<(TurnHandle, Self), Error> {
         if req.meta.is_some() {
             return Err(Error::Configuration);
         }
@@ -105,12 +109,12 @@ impl Control {
             running: false,
             outcome: Outcome::Pending,
         });
-        let (steering, input) = if steer {
-            let (tx, rx) = codex::steering();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
+        let input = match (steer, input) {
+            (false, Some(_)) => return Err(Error::MethodNotFound),
+            (true, None) => Some(codex::steering().1),
+            (_, existing) => existing,
         };
+        let steering = input.as_ref().map(codex::SteeringReceiver::sender);
         let cancel = CancellationToken::new();
         Ok((
             TurnHandle {

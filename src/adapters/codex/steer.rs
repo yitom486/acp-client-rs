@@ -11,12 +11,21 @@ pub(super) struct Instruction(Vec<ContentBlock>, Reply);
 #[derive(Clone)]
 pub struct Steering(mpsc::Sender<Instruction>);
 /// Move this into exactly one prompt_steerable call.
-pub struct SteeringReceiver(mpsc::Receiver<Instruction>);
+pub struct SteeringReceiver(
+    mpsc::Receiver<Instruction>,
+    #[cfg(feature = "runtimes")] Steering,
+);
 
 /// Create a bounded turn-specific channel. Drive the prompt and handle concurrently.
 pub fn steering() -> (Steering, SteeringReceiver) {
     let (tx, rx) = mpsc::channel(4);
-    (Steering(tx), SteeringReceiver(rx))
+    let sender = Steering(tx);
+    let receiver = SteeringReceiver(
+        rx,
+        #[cfg(feature = "runtimes")]
+        sender.clone(),
+    );
+    (sender, receiver)
 }
 
 impl Steering {
@@ -129,6 +138,11 @@ impl Inbox {
 }
 #[cfg(feature = "runtimes")]
 impl SteeringReceiver {
+    // Only the receiver can issue another sender to its own single-use channel.
+    pub(crate) fn sender(&self) -> Steering {
+        self.1.clone()
+    }
+
     pub(crate) async fn instruction(&mut self) -> (Vec<ContentBlock>, Reply) {
         loop {
             match self.0.recv().await {
