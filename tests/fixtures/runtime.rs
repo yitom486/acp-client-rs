@@ -464,6 +464,20 @@ fn claude(msg: &Value, id: &str) {
                 );
             }
             if msg["request"]["subtype"] == "interrupt" {
+                if let Ok(reason) = std::fs::read_to_string("terminal-reason") {
+                    if reason != "missing-ack" {
+                        send(
+                            json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success"}}),
+                        );
+                    }
+                    let (subtype, is_error, reason) = match reason.as_str() {
+                        "completed" => ("success", false, "completed"),
+                        "missing-ack" => ("error_during_execution", true, "aborted_streaming"),
+                        other => ("error_during_execution", true, other),
+                    };
+                    return send(json!({"type":"result","session_id":id,"subtype":subtype,
+                        "is_error":is_error,"terminal_reason":reason}));
+                }
                 send(json!({"type":"result","session_id":id,"subtype":"interrupted"}));
                 return send(
                     json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success"}}),

@@ -595,6 +595,43 @@ async fn native_cancel_requires_both_ack_and_interrupted_terminal() {
     }
 }
 #[tokio::test]
+async fn claude_interrupt_requires_ack_and_explicit_abort_reason() {
+    use acp_client::adapters::runtime::Outcome;
+    for (reason, expected) in [
+        ("aborted_streaming", Outcome::Cancelled),
+        ("aborted_tools", Outcome::Cancelled),
+        ("api_error", Outcome::CancelUnconfirmed),
+        ("completed", Outcome::CancelUnconfirmed),
+        ("missing-ack", Outcome::CancelUnconfirmed),
+    ] {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("terminal-reason"), reason).unwrap();
+        let mut launch = launch("claude");
+        launch.limits.cancel_grace = Duration::from_millis(500);
+        let mut chat = launch.open(dir.path(), OpenMode::New).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        chat.on_update(move |_| {
+            let _ = tx.send(());
+        });
+        let req = PromptRequest::new(chat.opened().id.clone(), vec!["hold".into()]);
+        let (handle, run) = chat.start_turn(req).unwrap();
+        let (result, ()) = tokio::join!(run, async {
+            rx.recv().await.unwrap();
+            assert!(handle.cancel());
+        });
+        assert_eq!(handle.snapshot().outcome, expected, "{reason}");
+        assert_eq!(
+            result.unwrap_err(),
+            if expected == Outcome::Cancelled {
+                Error::Cancelled
+            } else {
+                Error::CancelUnconfirmed
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn pi_steer_blocks_rejects_reordered_text_then_accepts_images() {
     let dir = tempdir().unwrap();
     let mut chat = launch("pi").open(dir.path(), OpenMode::New).await.unwrap();

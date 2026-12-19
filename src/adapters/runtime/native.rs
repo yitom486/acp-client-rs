@@ -649,7 +649,15 @@ async fn interrupt(
                 Some("result")
                     if msg["session_id"] == session && msg["parent_tool_use_id"].is_null() =>
                 {
-                    if msg["subtype"] != "interrupted" && msg["interrupted"] != true {
+                    // Claude Code 2.1.346 reports an aborted stream as a failed
+                    // result. Only accept explicit aborts alongside the interrupt ACK.
+                    let aborted = msg["subtype"] == "error_during_execution"
+                        && msg["is_error"] == true
+                        && matches!(
+                            msg["terminal_reason"].as_str(),
+                            Some("aborted_streaming" | "aborted_tools")
+                        );
+                    if !aborted && msg["subtype"] != "interrupted" && msg["interrupted"] != true {
                         return Err(Error::CancelUnconfirmed);
                     }
                     stopped = true;
