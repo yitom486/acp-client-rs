@@ -1,0 +1,26 @@
+[package]
+name = "forge-desk"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+acp-client = { version = "=0.1.0", path = "../..", features = ["codex"] }
+turnforge = { git = "https://github.com/yitom486/turnforge", tag = "v0.1.4" }
+gpui-kit = "=1.0.0"
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time", "process"] }
+thiserror = "2"
+directories = "6"
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

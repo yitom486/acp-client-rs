@@ -194,13 +194,21 @@ fn main() {
                         p["config"]["mcp_servers"]["docs"],
                         json!({"url":"https://example.test/mcp","http_headers":{"X-Test":"ok"}})
                     );
+                } else if matches!(mode.as_str(), "desk-read" | "desk-write" | "desk-ignore") {
+                    let expected = if mode == "desk-write" {
+                        "workspace-write"
+                    } else {
+                        "read-only"
+                    };
+                    assert_eq!(p["sandbox"], expected);
+                    assert_eq!(p["approvalPolicy"], "never");
                 } else {
                     assert_eq!(p["sandbox"], "read-only");
                     assert_eq!(p["approvalPolicy"], "on-request");
                 }
                 let sandbox = match mode.as_str() {
                     "mismatch" => "dangerFullAccess",
-                    "configured" => "workspaceWrite",
+                    "configured" | "desk-write" => "workspaceWrite",
                     _ => "readOnly",
                 };
                 ok(
@@ -424,7 +432,7 @@ fn main() {
                     end(&turn, "interrupted");
                 }
                 ok(id, json!({}));
-                if mode != "ignore" && mode != "reverse" {
+                if !matches!(mode.as_str(), "ignore" | "desk-ignore" | "reverse") {
                     end(&turn, "interrupted");
                 }
             }

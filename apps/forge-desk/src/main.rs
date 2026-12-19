@@ -1,0 +1,330 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+extern crate gpui_kit as gpui;
+mod agent;
+mod changes;
+mod store;
+#[cfg(test)]
+mod tests;
+mod view;
+use agent::{Job, Request};
+use gpui_kit::{
+    component::{Theme, ThemeMode, input::TextareaState},
+    *,
+};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use store::{Snapshot, Workspace, fresh_id};
+use uuid::Uuid;
+
+struct Desk {
+    db: PathBuf,
+    program: Option<PathBuf>,
+    workspace: Option<Workspace>,
+    selected: String,
+    data: Snapshot,
+    input: Entity<TextareaState>,
+    scroll: ScrollHandle,
+    write: bool,
+    job: Option<Job>,
+    cancelling: bool,
+    question: String,
+    partial: String,
+    status: String,
+    notice: Option<String>,
+    loading: bool,
+    picking: bool,
+    changes: Option<String>,
+    loading_changes: bool,
+}
+
+impl Desk {
+    fn new(
+        db: PathBuf,
+        initial: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("描述任务、粘贴报错或提出代码问题…")
+                .rows(3)
+        });
+        let mut desk = Self {
+            db,
+            program: acp_client::adapters::runtime::find_program("codex"),
+            workspace: None,
+            selected: fresh_id(),
+            data: Snapshot::default(),
+            input,
+            scroll: ScrollHandle::new(),
+            write: false,
+            job: None,
+            cancelling: false,
+            question: String::new(),
+            partial: String::new(),
+            status: String::new(),
+            notice: None,
+            loading: false,
+            picking: false,
+            changes: None,
+            loading_changes: false,
+        };
+        if let Some(path) = initial {
+            desk.set_workspace(&path, window, cx);
+        }
+        desk
+    }
+
+    fn set_workspace(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        match Workspace::open(path) {
+            Ok(ws) => {
+                self.workspace = Some(ws);
+                self.select(fresh_id(), window, cx);
+            }
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() || self.picking || self.loading {
+            return;
+        }
+        self.picking = true;
+        let dialog = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择受信任的项目目录".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = dialog.await;
+            let _ = this.update_in(cx, |s, w, cx| {
+                s.picking = false;
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            s.set_workspace(path, w, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        s.notice =
+                            Some("无法启动文件选择器。可以用 forge-desk <项目路径> 启动。".into())
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some() {
+            return;
+        }
+        self.changes = None;
+        self.write = false;
+        self.selected = id;
+        self.question.clear();
+        self.partial.clear();
+        self.notice = None;
+        self.data = Snapshot::default();
+        self.reload(cx);
+        self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let Some(ws) = self.workspace.clone() else {
+            return;
+        };
+        let db = self.db.clone();
+        let id = self.selected.clone();
+        self.loading = true;
+        let task = cx.background_spawn(async move { ws.load(&db, &id) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.loading = false;
+                match result {
+                    Ok(data) => s.data = data,
+                    Err(e) => {
+                        s.notice = Some(format!("无法读取记录 · {e}"));
+                        s.data.pending = true;
+                    }
+                }
+                s.scroll.scroll_to_bottom();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.job.is_some()
+            || self.loading
+            || self.data.pending
+            || self.picking
+            || self.changes.is_some()
+        {
+            return;
+        }
+        let Some(ws) = &self.workspace else {
+            self.choose(window, cx);
+            return;
+        };
+        let input = self.input.read(cx).value().to_string();
+        if input.trim().is_empty() {
+            self.input.update(cx, |i, cx| i.focus(window, cx));
+            return;
+        }
+        if input.len() > 1024 * 1024 {
+            self.notice = Some("单次输入最多 1 MiB，请改用工作区内的文件路径。".into());
+            cx.notify();
+            return;
+        }
+        let Some(program) = self.program.clone() else {
+            self.notice = Some("找不到 Codex CLI，请安装并登录后重新启动 ForgeDesk。".into());
+            cx.notify();
+            return;
+        };
+        let request = Request {
+            db: self.db.clone(),
+            cwd: ws.root.clone(),
+            key: ws.key(&self.selected),
+            program,
+            write: self.write,
+            input: input.clone(),
+            id: Uuid::new_v4().to_string(),
+        };
+        match Job::start(request) {
+            Err(e) => {
+                self.notice = Some(e.to_string());
+                cx.notify();
+                return;
+            }
+            Ok(job) => self.job = Some(job),
+        }
+        self.notice = None;
+        self.question = input;
+        self.partial.clear();
+        self.cancelling = false;
+        self.status = "正在连接 Codex".into();
+        self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.scroll.scroll_to_bottom();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(45))
+                    .await;
+                if !this.update(cx, |desk, cx| desk.poll(cx)).unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn preview(&mut self, cx: &mut Context<Self>) {
+        if self.loading_changes || self.job.is_some() {
+            return;
+        }
+        let Some(root) = self.workspace.as_ref().map(|s| s.root.clone()) else {
+            return;
+        };
+        self.loading_changes = true;
+        self.changes = Some("正在读取本地变更…".into());
+        let task = cx.background_spawn(async move { changes::read(&root) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                s.loading_changes = false;
+                if s.changes.is_some() {
+                    s.changes = Some(result.unwrap_or_else(|e| e.to_string()));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn poll(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(job) = self.job.as_ref() else {
+            return false;
+        };
+        let update = job.progress();
+        let changed = !update.status.is_empty() || !update.text.is_empty();
+        if !update.status.is_empty() {
+            self.status = update.status;
+        }
+        if !update.text.is_empty() {
+            self.partial.push_str(&update.text);
+            self.scroll.scroll_to_bottom();
+        }
+        if !job.done() {
+            if changed {
+                cx.notify();
+            }
+            return true;
+        }
+        let result = self.job.take().unwrap().finish();
+        self.cancelling = false;
+        self.status.clear();
+        match result {
+            Ok(_) => {
+                self.question.clear();
+                self.partial.clear();
+            }
+            Err(e) => self.notice = Some(e),
+        }
+        self.reload(cx);
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+        false
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let db = store::database()?;
+    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit()
+                }
+            })
+            .detach();
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1152.), px(768.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(870.), px(630.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("ForgeDesk".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |w, cx| {
+                cx.new(|cx| Desk::new(db, path, w, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+    Ok(())
+}

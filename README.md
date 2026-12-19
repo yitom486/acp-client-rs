@@ -4,6 +4,8 @@
 
 本地开发版本为 `0.1.0`，尚未发布。启用 `stdio` 后可启动本地 ACP Agent，在同一个会话中进行多轮流式文本对话。可单独启用 `codex` 连接原生 Codex App Server。当前没有 Node 或 Python 绑定。架构与后续工作见[设计说明](docs/architecture.md)和[迁移清单](docs/migration.md)。
 
+原生桌面应用 [ForgeDesk](apps/forge-desk/README.md) 使用独立的 Cargo 清单，通过 TurnForge 和本库连接 Codex App Server。
+
 ## 运行
 
 使用 Rust 2024 工具链。首次运行由 Cargo 下载锁定依赖。示例在进程内连接两个官方 SDK 端点，不需要 Bun、模型密钥、外部 Agent 或本机凭据。
