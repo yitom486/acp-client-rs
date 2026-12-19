@@ -4,7 +4,7 @@ TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统�
 
 ## 最小接入
 
-本地联调建议锁定代码提交 `9732b97808834b6e5e3bc1f5e532dfe02cd07526`。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+本地联调建议锁定代码提交 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
 
 ```toml
 [dependencies]
@@ -12,7 +12,7 @@ acp-client = { path = "../acp-client", default-features = false, features = ["ru
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 ```
 
-提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "9732b97808834b6e5e3bc1f5e532dfe02cd07526"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
+提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "206ddc0f971e25afeec10cbb345d8877ab4b9da9"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
 
 [可编译的双会话示例](../examples/turnforge.rs)展示了流式输出、延后提交 B、等待 A/B 各自的结果和清理。下面是一轮的核心调用，假设已在 Tokio 本地执行器中取得 `program: &Path` 和 `cwd: &Path`，两者均为可信绝对路径。
 
@@ -34,6 +34,41 @@ stopped?;
 ```
 
 可先运行 `cargo check --locked --features runtimes --example turnforge`。实际运行示例会提交两次提示，可能产生费用。自定义原生 ACP 程序可声明 `static CUSTOM: Runtime = Runtime::standard_acp("my-agent", &["acp"]);` 后传入 `Launch::new(&CUSTOM, program)`。只选择 CLI 原生支持的启动参数。
+
+## TurnForge 预览包
+
+ForgeDesk 使用相邻 TurnForge 检出中的预览包时，可由 TurnForge 统一引入协议依赖。以下一行放入应用的 `[dependencies]`。
+
+```toml
+turnforge = { package = "turnforge-native", path = "../turnforge/bindings/native/preview" }
+```
+
+在 TurnForge 工作区已包含 `tracked` 模块和 `Harness::settle_turn` 的前提下，调用方可复用现有宿主存储或默认 SQLite。示例中的 profile 由宿主提供，需区分账号、原生存储、可执行文件、协议及配置。principal 与 Key 的第二项一致。不要将凭据写入这些标识。
+
+```rust
+use turnforge::tracked::{Restore, Submission, TrackedGroup};
+
+// group 是已配置回调、尚未打开会话的 runtime::SessionGroup。
+let mut jobs = TrackedGroup::new(group, harness, profile, principal, Restore::Resume, on_update)?;
+match jobs.start(&key, "request-1", "检查构建结果", &[]).await? {
+    Submission::Replay(saved) => show_saved(saved),
+    Submission::Live { handle, run } => {
+        // UI 只拿本次句柄。调用方还可继续 jobs.start(...) 提交其他会话。
+        let result = run.await;
+        let execution = handle.snapshot();
+        show_result(execution, result);
+    }
+}
+jobs.disconnect().await?;
+```
+
+这里的 show_saved 和 show_result 是应用回调。实际应用在所有退出路径都要清理连接。ACP 仅声明 load 且已有持久会话时选 `Restore::Load`，不会在严格恢复失败后回退到新建。长连接的直接执行入口只接受正文及按序提供的附件快照。显式领取已有持久队首仍走原入口，不能向两处重复提交。
+
+- `start` 预留回执并取得路由。首次轮询时绑定原生 ID，随后才驱动提示。丢弃尚未轮询的 future 会尝试释放 opening 记录，已打开的路由可用 `release(&id)` 回收。绑定后丢失 future 时，存储可能仅保留 Sent。
+- 回执通过 `settle_turn` 结算。使用 `jobs.turn_evidence(&key, request)` 或 `Harness::turn_evidence` 查询实现了该扩展的存储。旧记录或自定义存储没有证据时保留未知。原生关联 ID 由 `TurnHandle` / `TurnReport` 提供，默认不进入持久证据。
+- `tracked::measurements` 按 Turn / Session / Snapshot / LastCall 输出可用字段。仅 Turn 可作为本轮用量入账。完整费用单位、推理计数、最近一次模型调用仍可从 `report.usage` 读取。重放只返回已存结果。
+
+在 TurnForge 根目录运行 `python3 validation/forgedesk/migration.py --preview ../forge-desk ../acp-client` 可用临时副本验证历史回执。需先按该项目的预演说明准备本地测试程序及桌面构建依赖。重开阶段仍会测试桌面现有的直连路径，单依赖验证单独运行。
 
 ## 能力判断
 
@@ -89,6 +124,10 @@ stopped?;
 | 固定批次及旧接口 | ✅ `prompt_many`、`prompt`、`prompt_until`、`prompt_blocks_until`、`prompt_steerable`、`prompt_acp` | 仍可使用。批次持有组的可变借用。按会话 ID 的旧 `cancellation()` 不携带轮次代次，不能用于迟到的 UI 请求。 |
 
 **执行器约定**　`start_turn` 同步保留目标，调用方必须持续轮询 future 才会发送和推进协议。它是本地 future，适合 Tokio `LocalSet` + `spawn_local`、`join!` 或本地 `FuturesUnordered`。不要用要求 Send 的 `tokio::spawn` 直接启动。等待 steer 回执时仍要驱动原轮次。避免 `try_join!` 在第一项出错时丢弃其他请求。共享进程应限定在同一信任范围、工作区和握手配置内，不跨租户按字符串 ID 合并。相同原生 ID 在不同组用不同句柄和回调上下文。
+
+**宿主已有连接**　可用 `Session::from(stdio_connection)` 或 `Session::from(codex_conversation)` 移交所有权，无需再次打开 CLI。若 UI 在建连前已调用 `codex::steering()`，将该次接收端传给 `Session::start_turn_with_steering(req, receiver)`，原发送端和新句柄控制同一轮。
+
+**派发前检查**　用 `acp_client::prompt::validate(&blocks)` 检查内容与序列化预算。组的 `workspace()` 可核对绑定目录，`preflight(&request).await` 对空闲会话复用协议输入校验。Codex 媒体可能触发模型目录查询。预检不发送提示，也不预留路由或承诺引擎接受。预检后仍须处理实际发送时的错误。
 
 ## 忙碌时的处理
 
