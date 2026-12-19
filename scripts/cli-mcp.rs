@@ -145,7 +145,38 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
             allowed
         }
     };
-    group = if runtime == "codex-native" {
+    use acp_client::adapters::runtime::NativeTools;
+    let mut servers = vec![server];
+    group = if runtime == "pi-native" {
+        let McpServer::Stdio(s) = servers.pop().unwrap() else {
+            unreachable!()
+        };
+        let profile = dir.path().join("pi-profile");
+        std::fs::create_dir(&profile)?;
+        for file in ["models.json", "settings.json"] {
+            std::fs::copy(cwd.parent().unwrap().join(file), profile.join(file))?;
+        }
+        let config = serde_json::json!({"autoEnableCodemode":false,"mcpServers":{(SERVER):{
+            "command":s.command,"args":s.args,"exposure":"direct","protocol":"2026-07-28"
+        }}});
+        std::fs::write(profile.join("mcp.json"), config.to_string())?;
+        group.with_native_tools(move || {
+            NativeTools::default()
+                .with_pi_mcp(&profile, &["mcp__turnforge_memory__memory_search"])
+                .unwrap()
+        })?
+    } else if runtime == "claude-native" {
+        group.with_native_tools(move || {
+            let check = check.clone();
+            let reviewed = reviewed.clone();
+            NativeTools::default().with_claude_reviewer(move |r| {
+                assert_eq!(r.tool, "mcp__turnforge-memory__memory_search");
+                assert_eq!(r.input, serde_json::json!({"query":"fixture"}));
+                reviewed.lock().unwrap().push(r.session_id);
+                check(SERVER.into(), SEARCH.into())
+            })
+        })?
+    } else if runtime == "codex-native" {
         group.with_codex_config(move || {
             let check = check.clone();
             let reviewed = reviewed.clone();
@@ -206,10 +237,10 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
         })?
     };
     let id = group
-        .new_session(NewSessionRequest::new(&cwd).mcp_servers(vec![server]))
+        .new_session(NewSessionRequest::new(&cwd).mcp_servers(servers))
         .await?
         .session_id;
-    if runtime == "codex-native" {
+    if matches!(runtime.as_str(), "codex-native" | "claude-native") {
         group.require_mcp_tool(&id, SERVER, SEARCH).await?;
         group.ensure_mcp(&id).await?;
     }
@@ -230,7 +261,7 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     group.disconnect().await?;
-    if runtime != "opencode" {
+    if !matches!(runtime.as_str(), "opencode" | "pi-native") {
         assert_eq!(*approved.lock().unwrap(), [id.to_string(), id.to_string()]);
     }
     let events = events.lock().unwrap();

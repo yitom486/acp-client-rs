@@ -80,6 +80,54 @@ async fn prompt(session: &mut Session, key: &str) -> Result<Option<String>> {
 
 #[tokio::test]
 #[ignore = "run with scripts/check-cli.py"]
+async fn files() -> Result<()> {
+    use acp_client::adapters::runtime::NativeTools;
+    assert_eq!(env::var("ACP_TEST_RUNTIME")?, "claude-native");
+    let program = env::var("ACP_TEST_PROGRAM")?;
+    let cwd = env::current_dir()?;
+    let target = cwd.join("probe.txt");
+    assert!(!target.exists());
+    let file = target.clone();
+    let reviews = Arc::new(Mutex::new(Vec::new()));
+    let log = reviews.clone();
+    let tools = NativeTools::new(&["Write"])?
+        .with_claude_file_checkpointing()
+        .with_claude_reviewer(move |r| {
+            assert_eq!(r.tool, "Write");
+            assert_eq!(r.input["file_path"], file.to_str().unwrap());
+            let allow = r.input["content"] == "approved";
+            log.lock().unwrap().push((r.session_id, allow));
+            async move { allow }
+        });
+    let mut chat = launch(Path::new(&program))
+        .open_native(&cwd, OpenMode::New, tools)
+        .await?;
+    let id = chat.opened().id.clone();
+    for key in ["denied", "approved"] {
+        let (_, run) = chat.start_turn(PromptRequest::new(
+            id.clone(),
+            vec![format!("acpcheck-{key}").into()],
+        ))?;
+        assert_eq!(run.await?.response.stop_reason, StopReason::EndTurn);
+        if key == "denied" {
+            assert!(!target.exists());
+        }
+    }
+    assert_eq!(*reviews.lock().unwrap(), [(id.clone(), false), (id, true)]);
+    assert_eq!(std::fs::read_to_string(&target)?, "approved");
+    let checkpoint = chat.file_checkpoint().ok_or("unconfirmed checkpoint")?;
+    let preview = chat.preview_file_rewind(&checkpoint).await?;
+    assert!(preview.can_rewind);
+    assert_eq!(std::fs::read_to_string(&target)?, "approved");
+    let result = chat.rewind_files(&checkpoint).await?;
+    assert!(result.can_rewind && result.skipped_links.unwrap_or(0) == 0);
+    assert!(!target.exists());
+    chat.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run with scripts/check-cli.py"]
 async fn restore() -> Result<()> {
     let program = env::var("ACP_TEST_PROGRAM")?;
     let cwd = env::current_dir()?;

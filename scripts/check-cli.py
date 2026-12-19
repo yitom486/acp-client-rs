@@ -58,7 +58,7 @@ stream_max_retries = 0
     return env
 
 
-def stream(path, model, ident, text, tool=None):
+def stream(path, model, ident, text, tool=None, arguments=None):
     if path.endswith("/responses"):
         item = dict(type="message", role="assistant", id="msg_" + ident,
                     content=[dict(type="output_text", text=text)])
@@ -83,6 +83,12 @@ def stream(path, model, ident, text, tool=None):
                  usage=dict(output_tokens=2)),
             dict(type="message_stop"),
         ]
+        if tool:
+            events[1]["content_block"] = dict(type="tool_use", id="call_" + ident,
+                                               name=tool, input={})
+            events[2]["delta"] = dict(type="input_json_delta",
+                                      partial_json=json.dumps(arguments or {"query": "fixture"}))
+            events[4]["delta"]["stop_reason"] = "tool_use"
     else:
         base = dict(id=ident, object="chat.completion.chunk", created=int(time.time()), model=model)
         start = dict(index=0, delta=dict(role="assistant", content=text), finish_reason=None)
@@ -126,6 +132,13 @@ class Model(http.server.BaseHTTPRequestHandler):
         users = [m for m in messages if m.get("role") == "user"]
         keys = re.findall(r"acpcheck-([a-z]+)", json.dumps(users))
         key = keys[-1] if keys else "aux"
+        if key in ("denied", "approved") and key not in self.server.requested:
+            self.server.requested.add(key)
+            if not any(t.get("name") == "Write" for t in data.get("tools", [])):
+                return self.send_error(400)
+            args = dict(file_path=str(self.server.cwd / "probe.txt"), content=key)
+            return self.reply(stream(path, data["model"], key, "", "Write", args),
+                              "text/event-stream")
         if key in ("memory", "revoked"):
             tools = [t.get("function", t).get("name", "") for t in data.get("tools", [])]
             selected = [name for name in tools if name.endswith("memory_search")]
@@ -135,6 +148,9 @@ class Model(http.server.BaseHTTPRequestHandler):
             outputs = [m for m in messages
                        if m.get("call_id", m.get("tool_call_id")) == "call_" + key
                        and (m.get("type") == "function_call_output" or m.get("role") == "tool")]
+            outputs.extend(b for m in users if isinstance(m.get("content"), list)
+                           for b in m["content"] if b.get("type") == "tool_result"
+                           and b.get("tool_use_id") == "call_" + key)
             if not outputs and key not in self.server.requested:
                 print("memory_search matches", selected, "tool count", len(tools), flush=True)
                 if len(selected) == 1:
@@ -228,6 +244,8 @@ def check(driver, runtime, program, case):
         server.requested = set()
         server.results = {}
         env = environment(root, runtime, f"http://127.0.0.1:{server.server_port}")
+        if case == "mcp" and runtime == "claude-native":
+            env["ENABLE_TOOL_SEARCH"] = "false"
         if case == "mcp" and runtime == "codex-native":
             # Select a model advertising namespaced function tools.
             config = root / "config.toml"
@@ -247,6 +265,9 @@ def check(driver, runtime, program, case):
             server.shutdown()
         calls = [c for c in server.calls if c[0] != "aux"]
         print(runtime, case, calls, flush=True)
+        if case == "files":
+            return (run.returncode == 0 and server.requested == {"denied", "approved"}
+                    and [c[0] for c in calls] == ["denied", "approved"])
         if case == "mcp":
             return (run.returncode == 0 and server.results == {"memory": True, "revoked": True}
                     and [c[0] for c in calls] == ["memory", "revoked"])
@@ -274,17 +295,17 @@ if __name__ == "__main__":
                                             "opencode", "copilot"])
     parser.add_argument("program", type=Path, help="trusted installed CLI")
     cases = ["restore", "overlap", "media", "abandon"]
-    parser.add_argument("--case", choices=cases + ["claude_queue", "mcp"])
+    parser.add_argument("--case", choices=cases + ["claude_queue", "files", "mcp"])
     parser.add_argument("--turnforge", type=Path, help="trusted TurnForge checkout for --case mcp")
     parser.add_argument("--fetch", action="store_true", help="fetch missing MCP test dependencies")
     args = parser.parse_args()
     if args.runtime == "claude-native":
-        cases.append("claude_queue")
-    elif args.case == "claude_queue":
-        parser.error("claude_queue requires claude-native")
+        cases.extend(["claude_queue", "files"])
+    elif args.case in ("claude_queue", "files"):
+        parser.error("claude_queue and files require claude-native")
     if args.case == "mcp":
-        if not args.turnforge or args.runtime not in ("codex-native", "opencode", "copilot"):
-            parser.error("mcp requires --turnforge and a supported CLI")
+        if not args.turnforge:
+            parser.error("mcp requires --turnforge")
         binary = build_mcp(args.turnforge.resolve(strict=True), args.fetch)
     else:
         binary = build()
