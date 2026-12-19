@@ -128,6 +128,37 @@ async fn files() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "run with scripts/check-cli.py"]
+async fn disconnect() -> Result<()> {
+    let program = env::var("ACP_TEST_PROGRAM")?;
+    let cwd = env::current_dir()?;
+    let mut chat = launch(Path::new(&program))
+        .open(&cwd, OpenMode::New)
+        .await?;
+    let id = chat.opened().id.clone();
+    prompt(&mut chat, "one").await?;
+    let (handle, run) = chat.start_turn(PromptRequest::new(
+        id.clone(),
+        vec!["acpcheck-disconnect".into()],
+    ))?;
+    let error = run.await.unwrap_err();
+    println!(
+        "lost connection: {error:?}, outcome {:?}",
+        handle.snapshot().outcome
+    );
+    assert_eq!(handle.snapshot().outcome, Outcome::Unknown);
+    assert!(!handle.cancel());
+    let _ = chat.disconnect().await;
+    let mut restored = launch(Path::new(&program))
+        .open(&cwd, OpenMode::RestoreOnly(&id))
+        .await?;
+    assert_eq!(restored.opened().id, id);
+    println!("strict restore via {:?}", restored.opened().method);
+    restored.disconnect().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run with scripts/check-cli.py"]
 async fn restore() -> Result<()> {
     let program = env::var("ACP_TEST_PROGRAM")?;
     let cwd = env::current_dir()?;

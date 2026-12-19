@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import tempfile
 import threading
@@ -104,6 +105,23 @@ def stream(path, model, ident, text, tool=None, arguments=None):
     return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
 
 
+def interrupt_test_cli(driver, cwd):
+    """Linux only. Pin the test driver's sole child before checking its parent and cwd."""
+    def children():
+        return [int(pid) for f in Path(f"/proc/{driver.pid}/task").glob("*/children")
+                for pid in f.read_text().split()]
+
+    pid, = children()
+    fd = os.pidfd_open(pid)
+    try:
+        if (driver.poll() is not None or children() != [pid]
+                or not Path(f"/proc/{pid}/cwd").samefile(cwd)):
+            raise RuntimeError("cannot identify isolated CLI")
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+    finally:
+        os.close(fd)
+
+
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -167,6 +185,11 @@ class Model(http.server.BaseHTTPRequestHandler):
         answers = re.findall(r"ok-([a-z]+)", json.dumps(
             [m for m in messages if m.get("role") == "assistant"]))
         self.server.calls.append((key, keys, answers))
+        if key == "disconnect" and self.server.case == "disconnect":
+            if not self.server.interrupted:
+                interrupt_test_cli(self.server.driver, self.server.cwd)
+                self.server.interrupted = True
+            return
         ident = "resp_" + str(len(self.server.calls))
         if key == "media":
             encoded = json.dumps(users)
@@ -240,6 +263,8 @@ def check(driver, runtime, program, case):
         server.cwd.mkdir()
         server.stop = threading.Event()
         server.calls = []
+        server.case = case
+        server.interrupted = False
         server.ordered = False
         server.requested = set()
         server.results = {}
@@ -258,13 +283,22 @@ def check(driver, runtime, program, case):
         env.update(ACP_TEST_PROGRAM=program, ACP_TEST_RUNTIME=runtime)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
-            run = subprocess.run([driver, "--ignored", "--nocapture", "--exact", case],
-                                 cwd=server.cwd, env=env, timeout=85)
+            with subprocess.Popen([driver, "--ignored", "--nocapture", "--exact", case],
+                                  cwd=server.cwd, env=env) as run:
+                server.driver = run
+                try:
+                    run.wait(timeout=85)
+                except subprocess.TimeoutExpired:
+                    run.kill()
+                    raise
         finally:
             server.stop.set()
             server.shutdown()
         calls = [c for c in server.calls if c[0] != "aux"]
         print(runtime, case, calls, flush=True)
+        if case == "disconnect":
+            return (run.returncode == 0 and server.interrupted
+                    and [c[0] for c in calls] == ["one", "disconnect"])
         if case == "files":
             return (run.returncode == 0 and server.requested == {"denied", "approved"}
                     and [c[0] for c in calls] == ["denied", "approved"])
@@ -295,10 +329,13 @@ if __name__ == "__main__":
                                             "opencode", "copilot"])
     parser.add_argument("program", type=Path, help="trusted installed CLI")
     cases = ["restore", "overlap", "media", "abandon"]
-    parser.add_argument("--case", choices=cases + ["claude_queue", "files", "mcp"])
+    parser.add_argument("--case", choices=cases + ["claude_queue", "files", "mcp", "disconnect"])
     parser.add_argument("--turnforge", type=Path, help="trusted TurnForge checkout for --case mcp")
     parser.add_argument("--fetch", action="store_true", help="fetch missing MCP test dependencies")
     args = parser.parse_args()
+    if args.case == "disconnect" and not (hasattr(os, "pidfd_open")
+                                           and hasattr(signal, "pidfd_send_signal")):
+        parser.error("disconnect requires Linux pidfd support")
     if args.runtime == "claude-native":
         cases.extend(["claude_queue", "files"])
     elif args.case in ("claude_queue", "files"):
