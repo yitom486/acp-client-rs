@@ -1073,3 +1073,22 @@ async fn claude_file_checkpoints_require_opt_in_and_never_cross_sessions() {
     );
     off.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn claude_never_relabels_a_queued_prompt_as_current_turn_steering() {
+    let dir = tempdir().unwrap();
+    let mut chat = launch("claude")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    assert!(!chat.controls().steer);
+    let (handle, receiver) = acp_client::adapters::codex::steering();
+    let (attempt, send) = tokio::join!(
+        chat.prompt_steerable("hold", receiver, pending(), |_| {}),
+        handle.steer("next")
+    );
+    assert_eq!(attempt.err(), Some(Error::MethodNotFound));
+    assert_eq!(send, Err(Error::SessionClosed));
+    chat.prompt("first", |_| {}).await.unwrap();
+    chat.disconnect().await.unwrap();
+}

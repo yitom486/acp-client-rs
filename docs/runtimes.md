@@ -206,6 +206,10 @@ printf '在分支里继续\n' | ACP_FORK_FROM_ID="<父会话 UUID>" cargo run --
 
 `ACP_FORK_FROM_ID` 与 `ACP_RESTORE_ID` 只用于示例且互斥。Claude Code 2.1.346 在隔离目录和本地模拟模型下验证了父历史继承、分支与父会话分别恢复，以及子会话新增内容不进入父会话。该版本拒绝 TS 使用的 `fork_session` 控制请求，未发送提示就退出的子会话没有保存。
 
+### 排队和轮中追加
+
+Claude Code 2.1.346 对回环模型的一轮请求已开始后，向同一进程再提交第二条 `user` 消息。CLI 先将其标为 `queued`，在首轮 `result` 之后才开始第二轮，最终返回两个独立的结果和用户消息 ID。因此 Claude 的 `controls().steer` 保持关闭，`prompt_steerable` 在发送前返回 `MethodNotFound`。需要排队时由宿主保存下一条输入，等待当前轮完成后再发起独立提问。
+
 ## Claude 文件检查点
 
 在 `Launch::open_native` 或 `Launch::fork_claude` 中传入 `NativeTools::default().with_claude_file_checkpointing()` 可为该子进程启用[文件检查点](https://code.claude.com/docs/en/agent-sdk/file-checkpointing)。此开关本身不授予工具权限。启用后 CLI 可能在本地存储文件备份。只有经宿主明确授权的工作区才应启用。
