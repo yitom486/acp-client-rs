@@ -139,6 +139,7 @@ impl Wire {
         // Account notifications can precede any response, including turn/start.
         if msg.get("id").is_none() {
             match msg["method"].as_str() {
+                Some("skills/changed") => self.events.publish(SessionEvent::SkillsChanged),
                 Some("account/updated") => self.events.publish(SessionEvent::AccountChanged),
                 Some("account/rateLimits/updated") => {
                     self.events.publish(SessionEvent::RateLimitsChanged)

@@ -11,6 +11,8 @@ mod lifecycle;
 mod models;
 pub use lifecycle::{list_sessions, unarchive};
 mod recovery;
+mod resources;
+pub use resources::{QueuePage, QueuedSubmission, Skill, SkillCatalog};
 mod usage;
 pub use super::forms::{Field, FormAnswer};
 pub use events::{ToolActivity, ToolEvent, ToolInfo};
@@ -287,7 +289,7 @@ async fn initialize(wire: &mut Wire, config: &Config) -> Result<String, Error> {
         "version":env!("CARGO_PKG_VERSION")
     });
     let mut params_init = json!({"clientInfo":client});
-    if config.collaboration_mode.is_some() {
+    if config.experimental() {
         params_init["capabilities"] = json!({"experimentalApi":true});
     }
     let init = wire.rpc("initialize", params_init).await?;

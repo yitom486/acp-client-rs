@@ -59,6 +59,8 @@ pub struct Config {
     pub effort: Option<String>,
     /// Explicit collaboration override. Enables the experimental App Server API.
     pub collaboration_mode: Option<CollaborationMode>,
+    /// Opt into experimental queue inspection and removal on this connection.
+    pub experimental_queue: bool,
     /// File access policy.
     pub sandbox: Sandbox,
     /// Whether Codex may ask for approval.
@@ -86,6 +88,7 @@ impl Default for Config {
             model: None,
             effort: None,
             collaboration_mode: None,
+            experimental_queue: false,
             sandbox: Sandbox::default(),
             approval: ApprovalPolicy::default(),
             mcp_servers: vec![],
@@ -104,6 +107,9 @@ impl Default for Config {
     }
 }
 impl Config {
+    pub(super) fn experimental(&self) -> bool {
+        self.collaboration_mode.is_some() || self.experimental_queue
+    }
     /// Configure native automatic approval for one exact tool of an explicitly
     /// supplied MCP server. This applies on every invocation in this thread.
     pub fn trust_tool(mut self, server: impl Into<String>, tool: impl Into<String>) -> Self {

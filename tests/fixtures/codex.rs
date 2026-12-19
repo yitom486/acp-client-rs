@@ -55,13 +55,43 @@ fn main() {
         match method {
             "initialize" => {
                 assert!(p["clientInfo"]["name"].is_string());
-                assert_eq!(p["capabilities"]["experimentalApi"] == true, mode == "plan");
+                assert_eq!(
+                    p["capabilities"]["experimentalApi"] == true,
+                    matches!(mode.as_str(), "plan" | "queue")
+                );
                 if mode == "stall" {
                     std::thread::sleep(Duration::from_secs(20));
                 }
                 ok(id, json!({"userAgent":"codex-test"}));
             }
             "initialized" => assert!(id.is_null()),
+            "skills/list" => {
+                assert_eq!(p["forceReload"], true);
+                assert_eq!(p["cwds"].as_array().unwrap().len(), 1);
+                let cwd = if mode == "foreign-skills" {
+                    json!("/other")
+                } else {
+                    p["cwds"][0].clone()
+                };
+                send(json!({"method":"skills/changed","params":{}}));
+                ok(
+                    id,
+                    json!({"data":[{"cwd":cwd,"skills":[{"name":"review","scope":"repo","path":"/fixture/SKILL.md","description":"Review","enabled":true}],"errors":[{"message":"private"}]}]}),
+                );
+            }
+            "thread/queue/list" => {
+                assert_eq!(mode, "queue");
+                assert_eq!(p["threadId"], "saved");
+                assert_eq!(p["limit"], 2);
+                ok(
+                    id,
+                    json!({"data":[{"id":"q","clientUserMessageId":"m","input":[{"text":"private"}]}],"nextCursor":"page2"}),
+                );
+            }
+            "thread/queue/delete" => {
+                assert_eq!(*p, json!({"threadId":"saved","queuedSubmissionId":"q"}));
+                ok(id, json!({"deleted":false}));
+            }
             "account/read" => {
                 assert_eq!(p, &json!({"refreshToken":false}));
                 let account = if mode == "signed-out" {

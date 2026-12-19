@@ -540,3 +540,44 @@ async fn legacy_history_stops_on_foreign_data_bad_params_or_late_refusal() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn native_skills_and_experimental_queue_keep_scope_and_real_receipts() {
+    for mode in ["queue", "foreign-skills"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let mut config = fixture(dir, mode);
+        config.experimental_queue = mode == "queue";
+        with_session(config, dir, OpenMode::New, async |chat| {
+            let mut events = chat.subscribe();
+            let skills = chat.skills(true).await;
+            if mode == "queue" {
+                let skills = skills?;
+                assert_eq!(skills.skills[0].name, "review");
+                assert_eq!(skills.error_count, 1);
+                assert_eq!(
+                    events.try_recv().unwrap(),
+                    acp_client::adapters::events::SessionEvent::SkillsChanged
+                );
+                assert_eq!(
+                    chat.queue_page(None, 0).await.err(),
+                    Some(Error::Configuration)
+                );
+                let page = chat.queue_page(None, 2).await?;
+                assert_eq!(page.next_cursor.as_deref(), Some("page2"));
+                assert_eq!(page.entries[0].client_message_id, "m");
+                assert!(!chat.cancel_queued(&page.entries[0].id).await?);
+            } else {
+                assert_eq!(skills.err(), Some(Error::SessionMismatch));
+                assert_eq!(
+                    chat.queue_page(None, 2).await.err(),
+                    Some(Error::MethodNotFound)
+                );
+                assert_eq!(chat.cancel_queued("q").await, Err(Error::MethodNotFound));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

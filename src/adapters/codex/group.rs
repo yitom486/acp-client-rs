@@ -196,6 +196,7 @@ async fn pump(
             let registry = routes.lock().unwrap();
             if msg.get("id").is_none() {
                 let event = match method {
+                    "skills/changed" => Some(SessionEvent::SkillsChanged),
                     "account/updated" => Some(SessionEvent::AccountChanged),
                     "account/rateLimits/updated" => Some(SessionEvent::RateLimitsChanged),
                     _ => None,
@@ -263,7 +264,7 @@ impl Conversation {
             server,
             cwd: self.cwd.clone(),
             program: self.config.program.clone(),
-            experimental: self.config.collaboration_mode.is_some(),
+            experimental: self.config.experimental(),
             chats: vec![self],
             abandoned: HashSet::new(),
             usable: true,
@@ -367,9 +368,7 @@ impl ThreadGroup {
         {
             return Err(Error::SessionClosed);
         }
-        if config.program != self.program
-            || (!self.experimental && config.collaboration_mode.is_some())
-        {
+        if config.program != self.program || (!self.experimental && config.experimental()) {
             return Err(Error::Configuration);
         }
         if let OpenMode::RestoreOnly(id) | OpenMode::RestoreOrCreate(id) = mode {

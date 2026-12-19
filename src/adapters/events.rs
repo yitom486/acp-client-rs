@@ -64,6 +64,8 @@ pub enum SessionEvent {
     },
     /// Codex token counters changed. Read token_usage separately, not as context occupancy.
     TokenUsageChanged,
+    /// Native skill metadata is stale. Query the authorized workspace again.
+    SkillsChanged,
     /// Standard ACP replaced its slash-command catalog.
     CommandsChanged {
         /// Number of commands in the new snapshot.
