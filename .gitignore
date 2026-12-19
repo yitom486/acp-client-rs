@@ -1,0 +1,4 @@
+/target/
+.env
+.env.*
+.tele_bot_uploads/

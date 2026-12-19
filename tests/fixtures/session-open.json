@@ -1,0 +1,12 @@
+[
+  {"policy":"new","caps":[],"fault":null,"calls":["session/new"],"result":{"id":"created","method":"new"}},
+  {"policy":"restore-only","caps":["resume","load"],"fault":null,"calls":["session/resume"],"result":{"id":"existing","method":"resume"}},
+  {"policy":"restore-only","caps":["load"],"fault":null,"calls":["session/load"],"result":{"id":"existing","method":"load"}},
+  {"policy":"restore-only","caps":["resume","load"],"fault":"method","calls":["session/resume","session/load"],"result":{"id":"existing","method":"load"}},
+  {"policy":"restore-only","caps":[],"fault":null,"calls":[],"result":null},
+  {"policy":"restore-only","caps":["resume"],"fault":"missing","calls":["session/resume"],"result":null},
+  {"policy":"restore-or-create","caps":["resume"],"fault":"missing","calls":["session/resume","session/new"],"result":{"id":"created","method":"new"}},
+  {"policy":"restore-or-create","caps":[],"fault":null,"calls":["session/new"],"result":{"id":"created","method":"new"}},
+  {"policy":"restore-or-create","caps":["resume","load"],"fault":"auth","calls":["session/resume"],"result":null},
+  {"policy":"restore-only","caps":["resume"],"fault":"different-id","calls":["session/resume"],"result":null}
+]
