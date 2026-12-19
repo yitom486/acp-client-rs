@@ -255,6 +255,16 @@ fn acp(msg: &Value, pending: &mut Value) {
                     json!({"jsonrpc":"2.0","method":"cursor/ask_question","id":399,"params":{"questions":[{"id":"q","allowMultiple":true,"prompt":"Pick","options":[{"id":"a","label":"A"},{"id":"b","label":"B"}]}]}}),
                 );
             }
+            if msg["params"]["prompt"][0]["text"] == "compact-markers" {
+                for status in ["started", "completed", "started", "failed"] {
+                    send(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":ID,"update":{
+                            "sessionUpdate":"agent_message_chunk","_meta":{"opencode/compaction":{"status":status,"error":{"message":"private details"}}},
+                            "content":{"type":"text","text":"progress"}
+                        }}}),
+                    );
+                }
+            }
             if msg["params"]["prompt"][0]["text"] == "child" {
                 assert_eq!(pending["_meta"]["opencode/child-session-updates"], true);
                 send(

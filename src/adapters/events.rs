@@ -113,6 +113,28 @@ impl Default for Events {
     }
 }
 impl Events {
+    #[cfg(feature = "stdio")]
+    pub fn compaction(
+        &self,
+        id: &str,
+        status: agent_client_protocol::v1::schema::CompactionStatus,
+        summary: Option<&str>,
+    ) {
+        use agent_client_protocol::v1::schema::{CompactionStatus, CompactionUpdate};
+        self.update(|| {
+            let mut update = CompactionUpdate::new(id.to_owned(), status.clone());
+            if let Some(text) = summary {
+                update = update.summary(vec![text.to_owned().into()]);
+            }
+            SessionUpdate::CompactionUpdate(update)
+        });
+        self.publish(SessionEvent::Notice(match status {
+            CompactionStatus::InProgress => Notice::Compacting,
+            CompactionStatus::Completed => Notice::Compacted,
+            _ => Notice::CompactionFailed,
+        }));
+    }
+
     pub fn children(&self) -> Vec<ChildSession> {
         self.2.lock().unwrap().clone()
     }

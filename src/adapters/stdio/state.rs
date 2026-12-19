@@ -31,12 +31,36 @@ pub(super) struct State {
     pub reply_meta: Option<agent_client_protocol::v1::schema::Meta>,
     pub events: Events,
     pub dialect: super::Dialect,
+    compaction_sequence: u64,
     pub commands: Option<Vec<AvailableCommand>>,
     pub context: Option<(u64, u64)>,
     selected: std::collections::BTreeSet<String>,
     sink: Option<Box<dyn FnMut(ToolEvent) + Send + Sync>>,
 }
 impl State {
+    pub fn begin_turn(&mut self) {
+        self.usage = None;
+        self.reply_meta = None;
+        self.compaction_sequence += 1;
+    }
+
+    pub fn vendor_notice(&mut self, notice: crate::adapters::events::Notice) {
+        use crate::adapters::events::Notice;
+        use agent_client_protocol::v1::schema::CompactionStatus;
+        let status = match notice {
+            Notice::Compacting => CompactionStatus::InProgress,
+            Notice::Compacted => CompactionStatus::Completed,
+            Notice::CompactionFailed => CompactionStatus::Failed,
+            _ => return self.events.publish(SessionEvent::Notice(notice)),
+        };
+        // OpenCode markers carry no ID. Pair them only within this live turn.
+        let id = format!("opencode-{}", self.compaction_sequence);
+        if status != CompactionStatus::InProgress {
+            self.compaction_sequence += 1;
+        }
+        self.events.compaction(&id, status, None);
+    }
+
     pub fn restored(&mut self, options: &[SessionConfigOption]) -> Result<(), Error> {
         for id in &self.selected {
             let before = match option(&self.options, id)? {

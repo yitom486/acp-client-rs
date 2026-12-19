@@ -10,9 +10,7 @@ use crate::{
     ports::{Request, SessionBackend},
 };
 use crate::{adapters::events::Events, prompt::ContentBlock};
-use agent_client_protocol::v1::schema::{
-    CompactionStatus, CompactionUpdate, SessionUpdate, StopReason, Usage,
-};
+use agent_client_protocol::v1::schema::{CompactionStatus, StopReason, Usage};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio::time::timeout;
@@ -230,7 +228,7 @@ impl<F: FnMut(&str)> Output<F> {
         let id = self
             .compaction
             .get_or_insert_with(|| Uuid::new_v4().to_string());
-        publish_compaction(&self.events, id, status.clone(), None);
+        self.events.compaction(id, status.clone(), None);
         if status != CompactionStatus::InProgress {
             self.compaction = None;
         }
@@ -252,22 +250,6 @@ impl<F: FnMut(&str)> Output<F> {
             msg=process.read()=>msg,
         }
     }
-}
-
-fn publish_compaction(events: &Events, id: &str, status: CompactionStatus, summary: Option<&str>) {
-    use crate::adapters::events::{Notice, SessionEvent};
-    events.update(|| {
-        let mut update = CompactionUpdate::new(id.to_owned(), status.clone());
-        if let Some(text) = summary {
-            update = update.summary(vec![ContentBlock::from(text.to_owned())]);
-        }
-        SessionUpdate::CompactionUpdate(update)
-    });
-    events.publish(SessionEvent::Notice(match status {
-        CompactionStatus::InProgress => Notice::Compacting,
-        CompactionStatus::Completed => Notice::Compacted,
-        _ => Notice::CompactionFailed,
-    }));
 }
 
 pub(super) enum InputFrame<'a> {
@@ -524,18 +506,20 @@ impl Chat {
             None => json!({}),
         };
         let id = Uuid::new_v4().to_string();
-        publish_compaction(&self.events, &id, CompactionStatus::InProgress, None);
+        self.events
+            .compaction(&id, CompactionStatus::InProgress, None);
         let result = self.control("compact", params).await;
         match result {
             Ok(data) => {
                 let summary = data["summary"]
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= self.limits.text_bytes);
-                publish_compaction(&self.events, &id, CompactionStatus::Completed, summary);
+                self.events
+                    .compaction(&id, CompactionStatus::Completed, summary);
                 Ok(())
             }
             Err(e) => {
-                publish_compaction(&self.events, &id, CompactionStatus::Failed, None);
+                self.events.compaction(&id, CompactionStatus::Failed, None);
                 Err(e)
             }
         }

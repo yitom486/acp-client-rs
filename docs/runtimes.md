@@ -181,7 +181,7 @@ println!("{:?}", reply.stop_reason);
 - [协议核对表](protocol-matrix.md)列出当前 SDK 的请求与通知。`ClientServices::on_notice` 显式声明标准会话提示能力，在活动轮次交付非阻塞回调。提示不会进入助手正文。
 - `Conversation::auth_snapshot()` 和 `quota_snapshot()` 读取本连接收到的最新整份推送，尚未收到时返回 `None`。`AccountChanged` 和 `RateLimitsChanged` 只提示变化。重复快照不重复通知，空配额快照会替换旧值。只有驱动连接时才能接收新消息。已接受的 URL 交互完成后可通过 `SessionEvent::ElicitationComplete` 取得 ID。
 
-- OpenCode 握手请求子会话通知，解析重试、压缩和命令退出码。Antigravity 支持配额、认证、子会话状态和交互警告。子会话只发布状态或活动提示，正文不并入主会话。
+- OpenCode 握手请求子会话通知，解析重试、压缩和命令退出码。实时的 `opencode/compaction` 标记同时产生 `SessionEvent::Notice` 和标准 `CompactionUpdate`。同一轮内开始与完成或失败共用本地生成的 ID，后续压缩另用新 ID。不会把进度文本、私有错误或未确认的摘要混入回复。Antigravity 支持配额、认证、子会话状态和交互警告。子会话只发布状态或活动提示，正文不并入主会话。
 - Cursor 的 `cursor/ask_question` 交给 `ClientServices::cursor_questions` 处理。`cursor/create_plan` 使用独立的 `ClientServices::cursor_plan` 审批回调，即使启用自动工具权限也要求宿主明确同意。校验问题和选项的唯一性、多选限制及答案归属。缺少回调时取消。Cursor 和 Antigravity 包装成权限请求的提问也不会自动批准。Copilot 解析 `shell_exit`，DeepSeek 区分常见的认证错误。
 - `ClientServices` 默认关闭文件与终端服务。可分别注册读写回调。终端的创建、输出、终止、等待和释放必须一起提供。宿主负责验证路径、终端归属、授权、输出限额和断开清理。回调仅在活动轮次运行。测试使用内存数据。
 - `with_provider` 和 `disable_provider` 代表一次明确的提供商操作，在同一连接打开会话前校验目录和协议。后一次设置覆盖前一次。禁用必需提供商会被拒绝。提供商请求可能含敏感请求头，宿主应审核目标并避免记录。

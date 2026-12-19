@@ -1186,3 +1186,56 @@ async fn codex_quota_mapping_keeps_windows_without_counting_the_compatibility_vi
         assert_eq!(log.matches("initialize\n").count(), 1);
     }
 }
+
+#[tokio::test]
+async fn opencode_compaction_markers_map_to_acp_only_for_that_dialect() {
+    use agent_client_protocol::v1::schema::CompactionStatus;
+    let dir = tempdir().unwrap();
+    for name in ["opencode", "copilot"] {
+        let mut chat = launch(name).open(dir.path(), OpenMode::New).await.unwrap();
+        let id = chat.opened().id.clone();
+        let mut events = chat.subscribe();
+        let (tx, rx) = std::sync::mpsc::channel();
+        chat.on_update(move |note| {
+            assert_eq!(note.session_id.to_string(), id);
+            if let SessionUpdate::CompactionUpdate(u) = note.update {
+                let wire = serde_json::to_value(&u).unwrap();
+                assert!(wire.get("error").is_none() && wire.get("summary").is_none());
+                tx.send((u.compaction_id, u.status)).unwrap();
+            }
+        });
+        let mut text = String::new();
+        chat.prompt("compact-markers", |s| text.push_str(s))
+            .await
+            .unwrap();
+        if name == "opencode" {
+            assert_eq!(text, "compact-markers");
+            let updates: Vec<_> = rx.try_iter().collect();
+            assert_eq!(updates.len(), 4);
+            assert_eq!(updates[0].0, updates[1].0);
+            assert_ne!(updates[1].0, updates[2].0);
+            assert_eq!(updates[2].0, updates[3].0);
+            assert_eq!(
+                updates.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+                [
+                    CompactionStatus::InProgress,
+                    CompactionStatus::Completed,
+                    CompactionStatus::InProgress,
+                    CompactionStatus::Failed
+                ]
+            );
+            for notice in [
+                Notice::Compacting,
+                Notice::Compacted,
+                Notice::Compacting,
+                Notice::CompactionFailed,
+            ] {
+                assert_eq!(events.try_recv().unwrap(), SessionEvent::Notice(notice));
+            }
+        } else {
+            assert_eq!(text, format!("{}compact-markers", "progress".repeat(4)));
+            assert!(rx.try_recv().is_err());
+        }
+        chat.disconnect().await.unwrap();
+    }
+}

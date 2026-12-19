@@ -159,8 +159,7 @@ impl Conversation {
         let mut route = self.route.take().ok_or(Error::SessionClosed)?;
         let stream = &mut route.stream;
         stream.send_prompt_blocks(blocks).map_err(classify)?;
-        self.host.state.usage = None;
-        self.host.state.reply_meta = None;
+        self.host.state.begin_turn();
         let mut pending = CancelOnDrop {
             connection: stream.connection().clone(),
             session: Some(stream.session_id().clone()),
@@ -391,11 +390,10 @@ async fn decode(
             if let (SessionUpdate::Notice(notice), Some(display)) = (&note.update, notices) {
                 display(notice);
             }
-            if let Some(s) = state.as_ref()
+            if let Some(s) = state.as_mut()
                 && let Some(notice) = s.dialect.notice(&note.update)
             {
-                s.events
-                    .publish(crate::adapters::events::SessionEvent::Notice(notice));
+                s.vendor_notice(notice);
                 return Ok(());
             }
             if let SessionUpdate::AgentMessageChunk(chunk) = note.update {
