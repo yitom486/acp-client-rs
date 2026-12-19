@@ -137,6 +137,13 @@ impl Session {
             Backend::Native(c) => c.select(id).await,
         }
     }
+    /// Preview the Codex turn ID for removing the latest count turns without modifying history.
+    pub async fn rewind_target(&mut self, count: u32) -> Result<String, Error> {
+        match &mut self.0 {
+            Backend::Codex(c) => c.rewind_target(count).await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
     /// Rewind to an ACP cursor or to just before a Codex turn. Does not undo external actions.
     pub async fn rewind(&mut self, id: &str) -> Result<(), Error> {
         match &mut self.0 {

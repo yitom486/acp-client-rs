@@ -296,7 +296,9 @@ fn main() {
                 assert_eq!(p["threadId"], "saved");
                 assert_eq!(p["sortDirection"], "desc");
                 let (turns, next) = match p["cursor"].as_str() {
+                    None if p["limit"] == 1 => (vec!["t3"], Some("middle")),
                     None => (vec!["t3", "t2"], Some("older")),
+                    Some("middle") => (vec!["t2"], Some("older")),
                     Some("older") => (vec!["t1"], None),
                     _ => panic!("unexpected cursor"),
                 };

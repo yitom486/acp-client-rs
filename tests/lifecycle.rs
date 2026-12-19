@@ -132,6 +132,31 @@ async fn rejected_delete_preserves_the_parent_without_archiving_it() {
 }
 
 #[tokio::test]
+async fn rewind_target_previews_distance_without_changing_history() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    codex::with_session(native(dir, "boundary"), dir, OpenMode::New, async |chat| {
+        assert_eq!(chat.rewind_target(0).await, Err(Error::Configuration));
+        assert_eq!(chat.rewind_target(1).await?, "t3");
+        assert_eq!(chat.rewind_target(3).await?, "t1");
+        assert_eq!(chat.rewind_target(4).await, Err(Error::ResourceNotFound));
+        let target = chat.rewind_target(2).await?;
+        assert_eq!(target, "t2");
+        assert!(
+            !fs::read_to_string(dir.join("log"))
+                .unwrap()
+                .contains("thread/revert")
+        );
+        chat.revert_before(&target).await
+    })
+    .await
+    .unwrap();
+    let log = fs::read_to_string(dir.join("log")).unwrap();
+    assert_eq!(log.matches("thread/revert").count(), 1);
+    assert!(!log.contains("thread/rollback"));
+}
+
+#[tokio::test]
 async fn fork_before_resolves_across_pages_and_never_falls_back_to_tip() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();

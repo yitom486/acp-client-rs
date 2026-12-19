@@ -72,30 +72,61 @@ impl Conversation {
         if turn_id.trim().is_empty() {
             return Err(Error::Configuration);
         }
-        let previous = timeout(self.config.limits.setup, async {
-            let mut pages = self.turns(50)?;
-            let mut seen = std::collections::HashSet::new();
-            let mut found = false;
-            while let Some(page) = pages.next_page().await? {
-                for turn in page {
-                    if !seen.insert(turn.id.clone()) {
-                        return Err(Error::InvalidResponse);
-                    }
-                    if found {
-                        return Ok(turn.id);
-                    }
-                    found = turn.id == turn_id;
-                }
-            }
-            Err(if found {
+        let mut found = false;
+        let previous = self
+            .find_turn(50, |id| {
+                let take = found;
+                found = id == turn_id;
+                take
+            })
+            .await?
+            .ok_or(if found {
                 Error::MethodNotFound
             } else {
                 Error::ResourceNotFound
-            })
+            })?;
+        self.fork(Some(&previous)).await
+    }
+
+    /// Preview the first turn that reverting the latest count saved turns would remove.
+    /// Pass the returned ID to revert_before only after confirming the boundary.
+    /// The preview does not lock history against other clients.
+    pub async fn rewind_target(&mut self, count: u32) -> Result<String, Error> {
+        if count == 0 {
+            return Err(Error::Configuration);
+        }
+        let mut remaining = count;
+        self.find_turn(count.min(100), |_| {
+            remaining -= 1;
+            remaining == 0
+        })
+        .await?
+        .ok_or(Error::ResourceNotFound)
+    }
+
+    async fn find_turn(
+        &mut self,
+        limit: u32,
+        mut matches: impl FnMut(&str) -> bool,
+    ) -> Result<Option<String>, Error> {
+        timeout(self.config.limits.setup, async {
+            let mut pages = self.turns(limit)?;
+            let mut seen = std::collections::HashSet::new();
+            while let Some(page) = pages.next_page().await? {
+                for turn in page {
+                    if seen.contains(&turn.id) {
+                        return Err(Error::InvalidResponse);
+                    }
+                    if matches(&turn.id) {
+                        return Ok(Some(turn.id));
+                    }
+                    seen.insert(turn.id);
+                }
+            }
+            Ok(None)
         })
         .await
-        .map_err(|_| Error::TimedOut)??;
-        self.fork(Some(&previous)).await
+        .map_err(|_| Error::TimedOut)?
     }
 
     /// Create a persistent branch through the specified turn (inclusive) or the tip.
