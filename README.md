@@ -27,6 +27,20 @@ printf '延续上次讨论\n' | CODEX_THREAD_ID="<上次的线程 ID>" cargo run
 
 [配置](src/adapters/codex/config.rs)可指定模型、推理强度、工作区权限、命令与文件变更审批回调以及 stdio 或 HTTP MCP 服务。`ApprovalPolicy::Never` 关闭询问，需要额外批准的操作可能被拒绝。若仅希望特定 MCP 工具免询问，先配置对应服务，再调用 `config.trust_tool("math", "add")`。该规则按原生工具名设置，影响该工具的每次调用。详见[官方 MCP 配置](https://developers.openai.com/codex/mcp/)。
 
+### 接收提问、工具事件与历史
+
+[原生交互](src/adapters/codex/requests.rs)通过 `Config` 的回调交给宿主。命令和文件审批、用户答案、MCP 表单分别处理。现有 `codex` 批处理示例仍只处理文本。
+
+| 需要的能力 | 接入方法 |
+| --- | --- |
+| 回答 Codex 提问 | `with_user_input` 接收一组问题，按题目 ID 返回 `Answers`。空映射表示不回答。选项用标签原文，标记为 `is_secret` 的答案应由宿主遮挡并避免记录 |
+| 打开计划模式 | 显式设置 `config.collaboration_mode = Some(CollaborationMode::Plan)`。仅设置模式时开启实验 API，指定 `Default` 可切回普通模式。未设置时服从服务端配置 |
+| 处理标准 MCP 表单 | `with_mcp_form` 接收服务名、问题和字段定义，返回 `FormAnswer`。宿主负责选项、范围和格式校验。URL 交互和扩展表单默认取消 |
+| 显示工具活动 | `with_tool_events` 接收开始、进度、命令或文件操作输出、补丁变更数量和结束事件。按线程、轮次与条目 ID 关联，勿阻塞回调或直接记录原始输出 |
+| 读持久化历史 | `chat.turns(20)?` 按新到旧分页。`chat.items(None, 50)?` 按旧到新分页，也可传 `Some(turn_id)` 限定一轮。调用 `next_page().await?` 直到返回 `None` |
+
+在 Linux 的 Codex CLI 0.178.0 实测中，默认模式拒绝 `request_user_input`，Plan 模式可交互。`ApprovalPolicy::Never` 会让 Codex 直接拒绝测试 MCP 表单。需要免询问调用指定工具并保留用户填表能力时，使用 `OnRequest` 并仅对指定工具调用 `trust_tool`。未经宿主处理的命令或文件变更请求仍然拒绝。
+
 ## 运行本地 ACP Agent
 
 通常只需启用 `stdio`。用 [with_session](src/adapters/stdio/mod.rs) 指定受信任的可执行程序、绝对工作目录、打开方式和时限。回调中先保存 `conversation.opened().id`，随后调用 `prompt`，或传入取消信号并等待 `prompt_until` 返回。回调结束时 SDK 关闭连接并回收进程。不要在文本回调里执行阻塞操作。

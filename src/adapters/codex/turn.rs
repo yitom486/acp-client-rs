@@ -1,4 +1,4 @@
-use super::{Approval, ApprovalPolicy, Conversation, Wire, string, wire};
+use super::{Conversation, ToolEvent, Wire, requests::Requests, string, wire};
 use crate::Error;
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -37,7 +37,16 @@ impl Conversation {
         let deadline = Instant::now() + limits.turn;
         let thread = &self.opened.id;
         let mut params = json!({"threadId":thread,"input":[{"type":"text","text":text}]});
-        if let Some(effort) = &self.config.effort {
+        if let Some(mode) = self.config.collaboration_mode {
+            let mode = match mode {
+                super::CollaborationMode::Plan => "plan",
+                super::CollaborationMode::Default => "default",
+            };
+            params["collaborationMode"] = json!({
+                "mode":mode,
+                "settings":{"model":self.model,"reasoning_effort":self.config.effort,"developer_instructions":null}
+            });
+        } else if let Some(effort) = &self.config.effort {
             params["effort"] = json!(effort);
         }
         let mut wire = self.wire.take().ok_or(Error::SessionClosed)?;
@@ -74,6 +83,7 @@ impl Conversation {
             remaining: limits.text_bytes,
             items: HashMap::new(),
         };
+        let mut requests = Requests::default();
         while stop.is_none() {
             let msg = tokio::select! {
                 biased;
@@ -87,38 +97,22 @@ impl Conversation {
                         None => wire.read().await,
                     }
                 } => event?,
+                reply = requests.ready() => {
+                    timeout_at(deadline,wire.send(reply)).await.map_err(|_|Error::TimedOut)??;
+                    continue;
+                }
             };
             let method = string(&msg["method"])?;
             let params = &msg["params"];
             let matches = params["threadId"] == *thread && params["turnId"] == turn;
             if msg.get("id").is_some() {
-                let mut allow = false;
-                if matches
-                    && matches!(self.config.approval, ApprovalPolicy::OnRequest)
-                    && matches!(
-                        method,
-                        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval"
-                    )
-                    && string(&params["itemId"]).is_ok()
-                    && let Some(review) = &self.config.reviewer
-                {
-                    tokio::select! {
-                        biased;
-                        reason = &mut signal => stop = Some(stopping(reason)),
-                        decision = review(Approval {
-                            method: method.into(),
-                            params: params.clone(),
-                        }) => allow = decision,
-                    }
-                }
-                let until = stop.as_ref().map_or(deadline, |(_, end)| *end);
-                timeout_at(until, wire.reply(&msg, allow))
-                    .await
-                    .map_err(|_| Error::TimedOut)??;
+                requests.add(&self.config, msg, thread, &turn)?;
+            } else if method == "serverRequest/resolved" && params["threadId"] == *thread {
+                requests.resolve(&params["requestId"]);
             } else if let Some(status) = terminal(&msg, thread, &turn) {
                 self.wire = Some(wire);
                 return match status {
-                    "completed" => Ok(turn),
+                    "completed" => Ok(turn.clone()),
                     "interrupted" => Err(Error::Cancelled),
                     "failed" => Err(Error::TurnFailed),
                     _ => {
@@ -127,6 +121,11 @@ impl Conversation {
                     }
                 };
             } else if matches {
+                if let Some(sink) = &self.config.events
+                    && let Some(event) = ToolEvent::parse(method, params)?
+                {
+                    sink(event);
+                }
                 match output.push(method, params, &mut emit) {
                     Ok(()) => (),
                     Err(Error::OutputLimit) => stop = Some(stopping(Error::OutputLimit)),
@@ -134,6 +133,7 @@ impl Conversation {
                 }
             }
         }
+        drop(requests);
         let (reason, end) = stop.ok_or(Error::InvalidResponse)?;
         if !matches!(
             timeout_at(end, interrupt(&mut wire, thread, &turn)).await,
@@ -161,11 +161,20 @@ async fn begin(
             return Ok(string(&result["turn"]["id"])?.to_owned());
         }
         if msg.get("id").is_some() {
-            wire.reply(&msg, false).await?;
+            wire.send(wire::declined(&msg)).await?;
         } else if msg["params"]["threadId"] == thread
             && matches!(
                 msg["method"].as_str(),
-                Some("item/agentMessage/delta" | "item/completed" | "turn/completed")
+                Some(
+                    "item/agentMessage/delta"
+                        | "item/started"
+                        | "item/completed"
+                        | "item/mcpToolCall/progress"
+                        | "item/commandExecution/outputDelta"
+                        | "item/fileChange/outputDelta"
+                        | "item/fileChange/patchUpdated"
+                        | "turn/completed"
+                )
             )
         {
             budget = budget
@@ -196,7 +205,7 @@ async fn interrupt(wire: &mut Wire, thread: &str, turn: &str) -> Result<(), Erro
             wire::result(msg, id)?;
             ack = true;
         } else if msg.get("id").is_some() {
-            wire.reply(&msg, false).await?;
+            wire.send(wire::declined(&msg)).await?;
         } else if let Some(status) = terminal(&msg, thread, turn) {
             if status != "interrupted" {
                 return Err(Error::CancelUnconfirmed);

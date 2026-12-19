@@ -1,4 +1,5 @@
 //! Scripted local peer. Fails on unexpected operations, including thread deletion.
+mod codex_ext;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -48,6 +49,7 @@ fn main() {
         match method {
             "initialize" => {
                 assert!(p["clientInfo"]["name"].is_string());
+                assert_eq!(p["capabilities"]["experimentalApi"] == true, mode == "plan");
                 if mode == "stall" {
                     std::thread::sleep(Duration::from_secs(20));
                 }
@@ -94,6 +96,7 @@ fn main() {
                     json!({"thread":{"id":"saved"},"model":"fixture-model","sandbox":{"type":sandbox},"approvalPolicy":p["approvalPolicy"]}),
                 );
             }
+            "thread/items/list" | "thread/turns/list" => codex_ext::history(method, id, p, &mode),
             "thread/revert" => {
                 assert_eq!(p, &json!({"threadId":"saved","beforeTurnId":"t2"}));
                 ok(id, json!({"thread":{"id":"saved"}}));
@@ -106,6 +109,20 @@ fn main() {
                 n += 1;
                 turn = format!("t{n}");
                 let text = p["input"][0]["text"].as_str().unwrap();
+                if mode == "plan" {
+                    assert_eq!(p["collaborationMode"]["mode"], "plan");
+                    assert_eq!(p["collaborationMode"]["settings"]["model"], "fixture-model");
+                    assert_eq!(
+                        p["collaborationMode"]["settings"]["reasoning_effort"],
+                        "high"
+                    );
+                    if text == "events" {
+                        send(
+                            json!({"method":"item/started","params":{"threadId":"saved","turnId":turn,
+                            "item":{"type":"mcpToolCall","id":"m","server":"math","tool":"add","status":"inProgress"}}}),
+                        );
+                    }
+                }
                 if text == "early" {
                     delta("saved", &turn, "a");
                 }
@@ -117,6 +134,10 @@ fn main() {
                     continue;
                 }
                 ok(id, json!({"turn":{"id":turn,"status":"inProgress"}}));
+                if mode == "plan" {
+                    codex_ext::start(text, &turn);
+                    continue;
+                }
                 match text {
                     "early" => {
                         delta("different", &turn, "private");
@@ -161,6 +182,10 @@ fn main() {
                 end(&turn, "completed");
             }
             "reply" => {
+                if mode == "plan" {
+                    codex_ext::answer(id, &turn, &msg["result"]);
+                    continue;
+                }
                 assert_eq!(id, "review");
                 let answer = if msg["result"] == json!({"answers":{}}) {
                     "unanswered"

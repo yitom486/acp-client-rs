@@ -1,4 +1,6 @@
 #![cfg(all(feature = "test-agent", feature = "codex"))]
+#[path = "codex/interactions.rs"]
+mod interactions;
 use acp_client::{
     Error, Method, OpenMode,
     adapters::{codex::*, mcp::*},

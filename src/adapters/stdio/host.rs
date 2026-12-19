@@ -1,27 +1,14 @@
 use super::permissions::Approvals;
-pub use agent_client_protocol::v1::schema::{
-    CreateElicitationRequest, ElicitationAcceptAction, ElicitationContentValue as Field,
-};
+pub use crate::adapters::forms::{Field, FormAnswer};
+pub use agent_client_protocol::v1::schema::{CreateElicitationRequest, ElicitationAcceptAction};
 use agent_client_protocol::{
     JsonRpcResponse, Responder,
     v1::schema::{
         ClientCapabilities, CreateElicitationResponse, ElicitationAction, ElicitationCapabilities,
-        ElicitationFormCapabilities, ElicitationMode, ElicitationPropertySchema as Property,
-        ElicitationScope,
+        ElicitationFormCapabilities, ElicitationMode, ElicitationScope,
     },
 };
 use std::{future::Future, pin::Pin};
-
-/// Explicit host response to a session form. Never inferred from permission mode.
-pub enum FormAnswer {
-    /// User-supplied fields. The host must enforce field constraints such as
-    /// patterns, enum choices and numeric ranges before submitting.
-    Submit(std::collections::BTreeMap<String, Field>),
-    /// The user declined the request.
-    Decline,
-    /// Dismiss without an answer.
-    Cancel,
-}
 
 type FormFuture = Pin<Box<dyn Future<Output = FormAnswer> + Send>>;
 
@@ -123,23 +110,8 @@ async fn resolve_form(
         FormAnswer::Decline => return Some(ElicitationAction::Decline),
         FormAnswer::Submit(fields) => fields,
     };
-    if schema
-        .required
-        .iter()
-        .flatten()
-        .any(|key| !fields.contains_key(key))
-    {
+    if !crate::adapters::forms::valid(schema, &fields) {
         return None;
-    }
-    for (key, value) in &fields {
-        match (schema.properties.get(key)?, value) {
-            (Property::String(_), Field::String(_))
-            | (Property::Integer(_) | Property::Number(_), Field::Integer(_))
-            | (Property::Boolean(_), Field::Boolean(_))
-            | (Property::Array(_), Field::StringArray(_)) => {}
-            (Property::Number(_), Field::Number(n)) if n.is_finite() => {}
-            _ => return None,
-        }
     }
     Some(ElicitationAction::Accept(
         ElicitationAcceptAction::new().content(fields),

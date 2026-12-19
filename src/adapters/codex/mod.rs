@@ -1,5 +1,12 @@
 //! Native Codex App Server over stdio. A scope owns the process and preserves saved threads.
 mod config;
+mod events;
+mod history;
+pub use super::forms::{Field, FormAnswer};
+pub use events::{ToolActivity, ToolEvent, ToolInfo};
+pub use history::{HistoryContent, HistoryItem, Pages, TurnSummary};
+mod requests;
+pub use requests::{Answers, Choice, McpForm, Question, UserInput};
 mod turn;
 mod wire;
 
@@ -8,7 +15,7 @@ use crate::{
     Capabilities, Error, OpenMode, OpenedSession, open_session,
     ports::{Request, SessionBackend},
 };
-pub use config::{Approval, ApprovalPolicy, Config, Sandbox};
+pub use config::{Approval, ApprovalPolicy, CollaborationMode, Config, Sandbox};
 use serde_json::{Value, json};
 use std::path::Path;
 use tokio::time::timeout;
@@ -131,7 +138,11 @@ pub async fn with_session<T>(
             "title":"ACP Client",
             "version":env!("CARGO_PKG_VERSION")
         });
-        let init = wire.rpc("initialize", json!({"clientInfo":client})).await?;
+        let mut params_init = json!({"clientInfo":client});
+        if config.collaboration_mode.is_some() {
+            params_init["capabilities"] = json!({"experimentalApi":true});
+        }
+        let init = wire.rpc("initialize", params_init).await?;
         string(&init["userAgent"])?;
         wire.send(json!({"method":"initialized","params":{}}))
             .await?;

@@ -1,4 +1,4 @@
-use super::Limits;
+use super::{Answers, FormAnswer, Limits, McpForm, ToolEvent, UserInput, requests::Callback};
 use crate::{
     Error,
     adapters::mcp::{self, McpServer},
@@ -9,7 +9,6 @@ use std::{
     collections::HashSet,
     future::Future,
     path::{Path, PathBuf},
-    pin::Pin,
 };
 
 /// Workspace access requested from Codex. No unrestricted mode is selected implicitly.
@@ -30,7 +29,6 @@ pub struct Approval {
     /// Full App Server parameters.
     pub params: Value,
 }
-type Reviewer = Box<dyn Fn(Approval) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 /// Native Codex approval behavior, independent of the sandbox.
 #[derive(Default)]
@@ -42,6 +40,15 @@ pub enum ApprovalPolicy {
     Never,
 }
 
+/// Opt-in experimental Codex collaboration mode. None leaves the server setting alone.
+#[derive(Clone, Copy)]
+pub enum CollaborationMode {
+    /// Normal execution, including returning from a saved plan.
+    Default,
+    /// Plan mode, allowing the model to request user input.
+    Plan,
+}
+
 /// Trusted process and thread settings. Authentication belongs to the local CLI.
 pub struct Config {
     /// Executable started directly with app-server --listen stdio://.
@@ -50,6 +57,8 @@ pub struct Config {
     pub model: Option<String>,
     /// Optional native reasoning effort for every prompt.
     pub effort: Option<String>,
+    /// Explicit collaboration override. Enables the experimental App Server API.
+    pub collaboration_mode: Option<CollaborationMode>,
     /// File access policy.
     pub sandbox: Sandbox,
     /// Whether Codex may ask for approval.
@@ -58,7 +67,10 @@ pub struct Config {
     pub mcp_servers: Vec<McpServer>,
     /// Setup, turn, output and cancellation limits.
     pub limits: Limits,
-    pub(super) reviewer: Option<Reviewer>,
+    pub(super) reviewer: Option<Callback<Approval, bool>>,
+    pub(super) questions: Option<Callback<UserInput, Answers>>,
+    pub(super) forms: Option<Callback<McpForm, FormAnswer>>,
+    pub(super) events: Option<Box<dyn Fn(ToolEvent) + Send + Sync>>,
     trusted: HashSet<(String, String)>,
 }
 
@@ -68,11 +80,15 @@ impl Default for Config {
             program: "codex".into(),
             model: None,
             effort: None,
+            collaboration_mode: None,
             sandbox: Sandbox::default(),
             approval: ApprovalPolicy::default(),
             mcp_servers: vec![],
             limits: Limits::default(),
             reviewer: None,
+            questions: None,
+            forms: None,
+            events: None,
             trusted: HashSet::new(),
         }
     }
@@ -82,6 +98,13 @@ impl Config {
     /// supplied MCP server. This applies on every invocation in this thread.
     pub fn trust_tool(mut self, server: impl Into<String>, tool: impl Into<String>) -> Self {
         self.trusted.insert((server.into(), tool.into()));
+        self
+    }
+
+    /// Observe tool activity separately from assistant text. The sink must not block.
+    /// Progress and output can contain sensitive data.
+    pub fn with_tool_events(mut self, handler: impl Fn(ToolEvent) + Send + Sync + 'static) -> Self {
+        self.events = Some(Box::new(handler));
         self
     }
 

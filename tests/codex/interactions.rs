@@ -1,0 +1,260 @@
+use super::{fixture, log, released};
+use acp_client::{Error, OpenMode, adapters::codex::*};
+use serde_json::{Value, json};
+use std::{
+    future::pending,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use tempfile::tempdir;
+
+fn plan(dir: &Path) -> Config {
+    let mut config = fixture(dir, "plan");
+    config.collaboration_mode = Some(CollaborationMode::Plan);
+    config.effort = Some("high".into());
+    config
+}
+async fn reply(chat: &mut Conversation, prompt: &str) -> Value {
+    let mut text = String::new();
+    chat.prompt(prompt, |s| text.push_str(s)).await.unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn questions_validate_choices_and_never_use_the_approval_callback() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let config = plan(dir)
+        .with_reviewer(|_| async { panic!("question treated as approval") })
+        .with_user_input(|input| async move {
+            assert_eq!(input.thread_id, "saved");
+            assert!(!input.is_blocking);
+            assert_eq!(input.questions.len(), 2);
+            assert!(input.questions[1].is_secret);
+            match input.item_id.as_str() {
+                "valid" => [
+                    ("lang".into(), vec!["Japanese".into()]),
+                    ("note".into(), vec!["test".into()]),
+                ]
+                .into(),
+                "bad-label" => [("lang".into(), vec!["invented".into()])].into(),
+                "bad-id" => [("invented".into(), vec!["Japanese".into()])].into(),
+                other => panic!("unexpected input {other}"),
+            }
+        });
+    with_session(config, dir, OpenMode::New, async |chat| {
+        let result = reply(chat, "valid").await;
+        assert_eq!(
+            result,
+            json!({"answers":{"lang":{"answers":["Japanese"]},"note":{"answers":["test"]}}})
+        );
+        for prompt in ["foreign-input", "duplicate", "bad-label", "bad-id"] {
+            assert_eq!(reply(chat, prompt).await, json!({"answers":{}}));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    released(dir).await;
+}
+
+#[tokio::test]
+async fn mcp_forms_are_independent_and_only_submit_requested_fields() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let config = plan(dir).with_mcp_form(|request| async move {
+        assert_eq!(request.server_name, "math");
+        assert!(request.turn_id.is_none());
+        match request.message.as_str() {
+            "form" => FormAnswer::Submit([("n".into(), Field::Integer(17))].into()),
+            "extra" => FormAnswer::Submit(
+                [
+                    ("n".into(), Field::Integer(17)),
+                    ("extra".into(), Field::Integer(10)),
+                ]
+                .into(),
+            ),
+            "decline" => FormAnswer::Decline,
+            _ => panic!("unsupported form sent to host"),
+        }
+    });
+    with_session(config, dir, OpenMode::New, async |chat| {
+        assert_eq!(
+            reply(chat, "form").await,
+            json!({"action":"accept","content":{"n":17}})
+        );
+        assert_eq!(reply(chat, "decline").await, json!({"action":"decline"}));
+        for q in ["extra", "url"] {
+            assert_eq!(reply(chat, q).await, json!({"action":"cancel"}));
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn another_request_can_resolve_while_a_nonblocking_question_is_pending() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+    let marker = Mutex::new(Some(tx));
+    let config = plan(dir).with_user_input(move |input| {
+        let guard = if input.item_id == "pending" {
+            marker.lock().unwrap().take()
+        } else {
+            None
+        };
+        async move {
+            if let Some(_guard) = guard {
+                return pending().await;
+            }
+            [("lang".into(), vec!["Japanese".into()])].into()
+        }
+    });
+    with_session(config, dir, OpenMode::New, async move |chat| {
+        let mut answer = String::new();
+        chat.prompt("multi", |s| {
+            // The peer resolved request 91 before this delta. Waiting until
+            // turn/completed to discard the pending handler would be too late.
+            assert_eq!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+            answer.push_str(s);
+        })
+        .await?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer).unwrap(),
+            json!({"answers":{"lang":{"answers":["Japanese"]}}})
+        );
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(log(dir).iter().filter(|s| *s == "reply").count(), 1);
+}
+
+#[tokio::test]
+async fn interrupt_abandons_host_input_and_cannot_send_a_late_answer() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Mutex::new(Some(tx));
+    let config = plan(dir).with_user_input(move |_| {
+        tx.lock().unwrap().take().unwrap().send(()).unwrap();
+        pending()
+    });
+    with_session(config, dir, OpenMode::New, async move |chat| {
+        let result = chat
+            .prompt_until("valid", async { rx.await.unwrap() }, |_| panic!())
+            .await;
+        assert_eq!(result, Err(Error::Cancelled));
+        chat.prompt("events", |s| assert_eq!(s, "visible")).await?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        log(dir),
+        [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "turn/start",
+            "turn/interrupt",
+            "turn/start",
+            "eof"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn tool_events_follow_wire_order_and_stay_out_of_assistant_text() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let events = Arc::new(Mutex::new(vec![]));
+    let sink = events.clone();
+    let config = plan(dir).with_tool_events(move |event| {
+        assert_eq!(event.thread_id, "saved");
+        assert_eq!(event.turn_id, "t1");
+        sink.lock().unwrap().push(match event.activity {
+            ToolActivity::Started(info) => {
+                assert_eq!(event.item_id, "m");
+                info.tool.unwrap()
+            }
+            ToolActivity::Progress(s) | ToolActivity::Output(s) => s,
+            ToolActivity::Completed(info) => info.status.unwrap(),
+            ToolActivity::PatchUpdated(n) => format!("changed {n}"),
+        });
+    });
+    with_session(config, dir, OpenMode::New, async |chat| {
+        let mut text = String::new();
+        chat.prompt("events", |s| text.push_str(s)).await?;
+        assert_eq!(text, "visible");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["add", "running", "completed", "log", "changed 1"]
+    );
+}
+
+#[tokio::test]
+async fn history_pages_preserve_order_filter_private_items_and_leave_prompts_clean() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    with_session(fixture(dir,"normal"),dir,OpenMode::RestoreOnly("saved"),async |chat|{
+        assert!(chat.turns(0).is_err());
+        assert!(chat.items(Some(" "),1).is_err());
+        let mut turns=chat.turns(1)?;
+        assert_eq!(turns.next_page().await?.unwrap()[0].id,"b");
+        assert_eq!(turns.next_page().await?.unwrap()[0].id,"a");
+        assert!(turns.next_page().await?.is_none());
+        let mut items=chat.items(Some("a"),1)?;
+        let first=items.next_page().await?.unwrap();
+        assert!(first[0].content==HistoryContent::User(vec!["ask".into()]));
+        assert!(items.next_page().await?.unwrap().is_empty());
+        let tools=items.next_page().await?.unwrap();
+        assert!(matches!(&tools[0].content,HistoryContent::Tool(info) if info.server.as_deref()==Some("math")));
+        let last=items.next_page().await?.unwrap();
+        assert!(last[0].content==HistoryContent::Assistant("17".into()));
+        assert!(items.next_page().await?.is_none());
+        chat.prompt("fresh",|s|assert_eq!(s,"fresh")).await?;
+        Ok(())
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_history_cursors_and_wrong_turns_stop_the_reader() {
+    for mode in ["cycle", "wrong-turn", "wrong-thread", "unsupported"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        with_session(fixture(dir, mode), dir, OpenMode::New, async |chat| {
+            if mode == "wrong-thread" {
+                let mut turns = chat.turns(1)?;
+                assert_eq!(turns.next_page().await, Err(Error::SessionMismatch));
+            } else if mode == "unsupported" {
+                let mut turns = chat.turns(1)?;
+                assert_eq!(turns.next_page().await, Err(Error::MethodNotFound));
+            } else {
+                let mut items = chat.items(Some("a"), 1)?;
+                if mode == "cycle" {
+                    items.next_page().await?;
+                    items.next_page().await?;
+                }
+                assert!(matches!(
+                    items.next_page().await,
+                    Err(Error::InvalidResponse)
+                ));
+                assert!(items.next_page().await?.is_none());
+            }
+            chat.prompt("fresh", |s| assert_eq!(s, "fresh")).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

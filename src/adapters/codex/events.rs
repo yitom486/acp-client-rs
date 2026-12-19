@@ -1,0 +1,108 @@
+use super::string;
+use crate::Error;
+use serde_json::Value;
+
+/// Public tool metadata. Raw commands, arguments, results and patches are omitted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolInfo {
+    /// Native item type, such as mcpToolCall or fileChange.
+    pub kind: String,
+    /// MCP server, when supplied.
+    pub server: Option<String>,
+    /// Structured tool name, when supplied.
+    pub tool: Option<String>,
+    /// Native execution status, when supplied.
+    pub status: Option<String>,
+}
+
+impl ToolInfo {
+    pub(super) fn parse(item: &Value) -> Option<Self> {
+        let kind = item["type"].as_str()?;
+        if !matches!(
+            kind,
+            "mcpToolCall"
+                | "commandExecution"
+                | "fileChange"
+                | "dynamicToolCall"
+                | "collabAgentToolCall"
+                | "webSearch"
+                | "imageView"
+                | "imageGeneration"
+                | "sleep"
+        ) {
+            return None;
+        }
+        let field = |key: &str| item[key].as_str().map(str::to_owned);
+        Some(Self {
+            kind: kind.into(),
+            server: field("server"),
+            tool: field("tool"),
+            status: field("status"),
+        })
+    }
+}
+
+/// Changes in native tool execution. Treat progress and output as sensitive.
+pub enum ToolActivity {
+    /// Tool execution began.
+    Started(ToolInfo),
+    /// MCP server progress message.
+    Progress(String),
+    /// Command or file operation output chunk.
+    Output(String),
+    /// Number of file changes in the updated patch.
+    PatchUpdated(usize),
+    /// Final snapshot, including failed calls.
+    Completed(ToolInfo),
+}
+
+/// A tool event scoped to the current thread and turn.
+pub struct ToolEvent {
+    /// Native thread identifier.
+    pub thread_id: String,
+    /// Native turn identifier.
+    pub turn_id: String,
+    /// Correlates start, updates and completion.
+    pub item_id: String,
+    /// Activity that triggered this event.
+    pub activity: ToolActivity,
+}
+
+impl ToolEvent {
+    pub(super) fn parse(method: &str, p: &Value) -> Result<Option<Self>, Error> {
+        let text = |key: &str| {
+            p[key]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(Error::InvalidResponse)
+        };
+        let mut id = &p["itemId"];
+        let activity = match method {
+            "item/started" | "item/completed" => {
+                let Some(info) = ToolInfo::parse(&p["item"]) else {
+                    return Ok(None);
+                };
+                id = &p["item"]["id"];
+                if method == "item/started" {
+                    ToolActivity::Started(info)
+                } else {
+                    ToolActivity::Completed(info)
+                }
+            }
+            "item/mcpToolCall/progress" => ToolActivity::Progress(text("message")?),
+            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                ToolActivity::Output(text("delta")?)
+            }
+            "item/fileChange/patchUpdated" => ToolActivity::PatchUpdated(
+                p["changes"].as_array().ok_or(Error::InvalidResponse)?.len(),
+            ),
+            _ => return Ok(None),
+        };
+        Ok(Some(Self {
+            thread_id: text("threadId")?,
+            turn_id: text("turnId")?,
+            item_id: string(id)?.to_owned(),
+            activity,
+        }))
+    }
+}

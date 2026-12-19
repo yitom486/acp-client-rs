@@ -93,30 +93,12 @@ impl Wire {
             let msg = self.read().await?;
             if msg["method"].is_string() {
                 if msg.get("id").is_some() {
-                    self.reply(&msg, false).await?;
+                    self.send(declined(&msg)).await?;
                 }
                 continue;
             }
             return result(msg, id);
         }
-    }
-
-    // The reviewer can only approve an individual command or file change.
-    pub async fn reply(&mut self, msg: &Value, allow: bool) -> Result<(), Error> {
-        let id = &msg["id"];
-        let result =
-            match msg["method"].as_str().unwrap_or_default() {
-                "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
-                    json!({"decision":if allow {"accept"} else {"decline"}})
-                }
-                "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
-                "item/tool/requestUserInput" => json!({"answers":{}}),
-                "mcpServer/elicitation/request" => json!({"action":"cancel"}),
-                _ => return self
-                    .send(json!({"id":id,"error":{"code":-32601,"message":"unsupported request"}}))
-                    .await,
-            };
-        self.send(json!({"id":id,"result":result})).await
     }
 
     pub async fn close(&mut self) -> Result<(), Error> {
@@ -168,4 +150,18 @@ pub(super) fn result(mut msg: Value, id: u64) -> Result<Value, Error> {
         });
     }
     Ok(msg["result"].take())
+}
+
+pub(super) fn declined(msg: &Value) -> Value {
+    let id = &msg["id"];
+    let result = match msg["method"].as_str().unwrap_or_default() {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({"decision":"decline"})
+        }
+        "item/permissions/requestApproval" => json!({"permissions":{},"scope":"turn"}),
+        "item/tool/requestUserInput" => json!({"answers":{}}),
+        "mcpServer/elicitation/request" => json!({"action":"cancel"}),
+        _ => return json!({"id":id,"error":{"code":-32601,"message":"unsupported request"}}),
+    };
+    json!({"id":id,"result":result})
 }

@@ -1,0 +1,128 @@
+use super::{delta, end, ok, send};
+use serde_json::{Value, json};
+
+pub fn history(method: &str, id: &Value, p: &Value, mode: &str) {
+    assert_eq!(p["threadId"], "saved");
+    assert_eq!(p["limit"], 1);
+    let cursor = p["cursor"].as_str();
+    if mode == "wrong-thread" {
+        ok(id, json!({"threadId":"other","data":[]}));
+        return;
+    }
+    if method == "thread/turns/list" {
+        assert_eq!(p["itemsView"], "notLoaded");
+        assert_eq!(p["sortDirection"], "desc");
+        if mode == "unsupported" {
+            send(json!({"id":id,"error":{"code":-32601,"message":"no pagination"}}));
+            return;
+        }
+        let (turn, next) = match cursor {
+            None => ("b", Some("opaque 1")),
+            Some("opaque 1") => ("a", None),
+            _ => panic!("unexpected cursor"),
+        };
+        ok(
+            id,
+            json!({"data":[{"id":turn,"status":"completed","items":[]}],"nextCursor":next}),
+        );
+        return;
+    }
+    assert_eq!(p["sortDirection"], "asc");
+    assert_eq!(p["turnId"], "a");
+    let (item, next) = match cursor {
+        None => (
+            json!({"type":"userMessage","id":"u","content":[{"type":"text","text":"ask"},{"type":"image","url":"hidden"}]}),
+            Some("c1"),
+        ),
+        Some("c1") => (
+            json!({"type":"reasoning","id":"private","content":["not visible"]}),
+            Some("c2"),
+        ),
+        Some("c2") => (
+            json!({"type":"mcpToolCall","id":"call","server":"math","tool":"add","arguments":{"private":true},"status":"completed"}),
+            Some("c3"),
+        ),
+        Some("c3") => (json!({"type":"agentMessage","id":"ans","text":"17"}), None),
+        _ => panic!("unexpected cursor"),
+    };
+    let turn = if mode == "wrong-turn" { "other" } else { "a" };
+    let next = if mode == "cycle" && cursor == Some("c2") {
+        Some("c1")
+    } else {
+        next
+    };
+    ok(
+        id,
+        json!({"data":[{"item":item,"turnId":turn}],"nextCursor":next}),
+    );
+}
+
+fn ask(turn: &str, id: u32, tag: &str) {
+    let source = if tag == "foreign-input" {
+        "other"
+    } else {
+        "saved"
+    };
+    let second = if tag == "duplicate" { "lang" } else { "note" };
+    send(
+        json!({"method":"item/tool/requestUserInput","id":id,"params":{
+            "threadId":source,"turnId":turn,"itemId":tag,"isBlocking":false,"questions":[
+                {"id":"lang","header":"Study","question":"Which?",
+                 "options":[{"label":"Japanese","description":"Select Japanese."}]},
+                {"id":second,"header":"Note","isSecret":true,"question":"Note?"}
+            ]
+        }}),
+    );
+}
+
+pub fn start(text: &str, turn: &str) {
+    match text {
+        "multi" => {
+            ask(turn, 91, "pending");
+            ask(turn, 92, "valid");
+        }
+        "form" | "extra" | "url" | "decline" => {
+            send(
+                json!({"method":"mcpServer/elicitation/request","id":text,"params":{
+                    "threadId":"saved","serverName":"math","mode":if text=="url"{"url"}else{"form"},"message":text,
+                    "requestedSchema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}
+                }}),
+            );
+        }
+        "events" => {
+            for tid in ["wrong", turn] {
+                send(
+                    json!({"method":"item/mcpToolCall/progress","params":{"threadId":"saved","turnId":tid,"itemId":"m","message":"running"}}),
+                );
+            }
+            send(
+                json!({"method":"item/completed","params":{"threadId":"other","turnId":turn,
+                "item":{"type":"commandExecution","id":"wrong"}}}),
+            );
+            send(
+                json!({"method":"item/completed","params":{"threadId":"saved","turnId":turn,
+                "item":{"type":"mcpToolCall","id":"m","server":"math","tool":"add","status":"completed"}}}),
+            );
+            send(
+                json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"saved","turnId":turn,"itemId":"cmd","delta":"log"}}),
+            );
+            send(
+                json!({"method":"item/fileChange/patchUpdated","params":{"threadId":"saved","turnId":turn,"itemId":"file","changes":[{}]}}),
+            );
+            delta("saved", turn, "visible");
+            end(turn, "completed");
+        }
+        _ => ask(turn, 90, text),
+    }
+}
+
+pub fn answer(id: &Value, turn: &str, result: &Value) {
+    if id == 92 {
+        send(
+            json!({"method":"serverRequest/resolved","params":{"threadId":"saved","requestId":91}}),
+        );
+    }
+    assert_ne!(id, 91);
+    delta("saved", turn, &result.to_string());
+    end(turn, "completed");
+}
