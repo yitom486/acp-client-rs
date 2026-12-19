@@ -30,6 +30,27 @@
 
 Claude 的中断回包包含成功的控制响应和同会话的失败终态。2.1.346 实测流式中断的 `terminal_reason` 为 `aborted_streaming`。客户端也识别 SDK 列出的 `aborted_tools`，后者仅用协议测试覆盖。缺少确认、普通 API 错误和自然完成竞态均不判为确认取消。
 
+## TurnForge MCP 联测
+
+[测试程序](../scripts/cli-mcp.rs)直接复用相邻 TurnForge 0.1.4 工作树中的 `MemoryServer` 和 `turnforge-memory` 源码。数据库与内容都是临时创建的。MCP 消息由 [rmcp 3.16.0](https://github.com/modelcontextprotocol/rust-sdk) 和实际 CLI 处理，Python 只作为测试入口和模型端点。
+
+1. 官方 Rust 客户端与服务端通过内存通道验证 `2026-07-28` 的 `server/discover`，不允许旧版握手回退。列举并调用 `memory_search`，撤销工具权限后验证清单为空且直接调用失败。
+2. 恢复测试工具权限，将服务传给真实 CLI。核验工具事件归属，并确认模型端收到授权笔记且不含来源问答。在原会话撤销来源读取权限后再次调用同一工具，核验本次工具结果中的笔记列表为空。撤权无法抹去已经交付的历史。各 CLI 的协议版本未强制指定。
+
+| CLI | 验证通过的配置 | 宿主审批 |
+| --- | --- | --- |
+| Codex 0.178.0 | stdio，测试模型选择 gpt-5.4，工具按命名空间发布。先通过线程原生检查 | 两次 `Config::with_mcp_approval` 都收到正确的线程和参数 |
+| OpenCode 2.5.1 | stdio，临时配置 `permission.execute = "deny"`，使 MCP 工具直接出现在模型目录。见[官方说明](https://opencode.ai/docs/mcp-servers/) | 本次未收到逐次审批，服务端实时校验数据权限 |
+| Copilot 1.0.114 | 客户端指定 stdio 时 CLI 日志显示拒绝，但会话仍能创建。改用官方 `StreamableHttpService` 在回环端口挂载同一服务后通过 | `Permissions::with_reviewer` 模拟两次单次批准。请求只含展示标题，不能据此自动信任服务。测试预设的调用 ID 和参数仅供合成用例使用 |
+
+运行下面的命令时，脚本临时生成 Cargo 测试项目，不改动应用依赖。默认离线，首次缺少依赖时追加 `--fetch`。使用可信的 TurnForge 源码和绝对 CLI 路径。回环 HTTP 服务只用于临时数据测试。
+
+```sh
+python3 scripts/check-cli.py codex-native /absolute/path/to/codex --case mcp --turnforge ../turnforge
+python3 scripts/check-cli.py opencode /absolute/path/to/opencode --case mcp --turnforge ../turnforge
+python3 scripts/check-cli.py copilot /absolute/path/to/copilot --case mcp --turnforge ../turnforge
+```
+
 ## 复测
 
 使用已安装、可信的可执行文件和已缓存的 Cargo 依赖。Python 只用标准库。运行脚本会创建临时目录和回环监听端口。临时 HOME 不提供操作系统级网络隔离，CLI 仍可能执行自己的联网检查。不要将生产配置或凭据写入测试环境。

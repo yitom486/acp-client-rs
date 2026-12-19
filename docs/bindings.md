@@ -42,6 +42,25 @@
 
 例如，[审批联测](../scripts/approvals.rs)给用户的阅读专题授予 `math` 服务的 `add` 工具权限。切换到同名主聊、另一位用户或写作专题时，`Key` 随之改变，原来的授权不会自动生效。
 
+## MCP 管理边界
+
+- **ForgeDesk** 展示服务状态与审批界面，按会话和请求关联一次性回答。
+- **TurnForge** 作为宿主选择可信服务，绑定工作区、用户和会话，持有凭据、授权、撤销及审计策略。自有服务或直接连接 MCP 时使用[官方 Rust SDK rmcp](https://github.com/modelcontextprotocol/rust-sdk)。当前内置记忆服务使用 `rmcp = "=3.16.0"`，按需开启 TurnForge 的 `mcp` 或 `mcp-stdio`。外部服务还要自行校验权限。这里是职责划分，现有 TurnForge 记忆服务并未覆盖任意第三方服务的全生命周期管理。
+- **acp-client** 负责会话配置、原生发现检查、转发工具活动与审批。生产依赖保持 `features = ["runtimes"]`，不引入第二个 MCP 客户端进程。CLI 直连时由它自己执行 MCP 协商与工具调用。AgentPools 可受宿主委托管理进程和租约。
+
+MCP [协议版本](https://modelcontextprotocol.io/docs/2026-07-28/learn/versioning)按日期标记，SDK 包版本独立演进。联测用官方 SDK 的 `ClientLifecycleMode::Discover` 指定 `2026-07-28`，再用各 CLI 自身的协议实现分别测试。[联测记录](cli-validation.md#turnforge-mcp-联测)列出传输与限制。
+
+用 `NewSessionRequest::new(cwd).mcp_servers(servers)` 向组传入服务，单会话使用 `Launch::open_codex` 的 `Config` 或 `Launch::open_acp` 的 `SessionOptions`。已有会话可在空闲时登记必须具备的工具。下例针对 Codex 线程。
+
+```rust
+group.require_mcp_tool(&id, "turnforge-memory", "memory_search").await?;
+group.ensure_mcp(&id).await?;
+```
+
+`Session` 省略第一个会话 ID 参数。登记后每轮发送前都会核验。未登记任何要求时，`ensure_mcp` 成功不代表发现了工具。Codex 通过原生状态查询检查，调用 `monitor_mcp` 返回 `MethodNotFound`。Claude 和 Pi 当前接入返回 `UnsupportedMcp`。
+
+标准 ACP 使用 `group.monitor_mcp(&id, server).await?` 获取监视器。只在能够观察 **该会话真实使用的 MCP 传输** 时登记。若 CLI 内部持有连接，宿主独立建立的 rmcp 探测连接只能验证服务可达，不能把它的结果登记给 CLI。此时让 CLI 自行发现，按实际调用核对结果。若业务必须在发送前证明工具就绪而证据不足，应停止发送。
+
 ## 三种工具入口
 
 | 入口 | 谁执行 | 本库如何接入 |
