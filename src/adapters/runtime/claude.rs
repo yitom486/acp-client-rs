@@ -61,6 +61,7 @@ pub(super) async fn open(
                 }
                 let data = &msg["response"]["response"];
                 if let Some(commands) = data["commands"].as_array() {
+                    settings.commands_known = true;
                     settings.commands = commands
                         .iter()
                         .filter_map(|c| c["name"].as_str().or_else(|| c.as_str()))

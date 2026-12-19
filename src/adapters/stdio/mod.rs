@@ -110,6 +110,37 @@ impl Conversation {
     pub(super) fn events_mut(&mut self) -> &mut super::events::Events {
         &mut self.host.state.events
     }
+    /// Current explicit vendor dialect.
+    pub fn dialect(&self) -> Dialect {
+        self.host.state.dialect
+    }
+    /// Whether the current local route is still attached. Does not probe the peer.
+    pub fn is_attached(&self) -> bool {
+        self.route.is_some() && !self.backend.disconnected()
+    }
+    /// Whether a tool review callback is installed. Automatic rules are separate.
+    pub fn has_reviewer(&self) -> bool {
+        self.host.approvals.has_reviewer()
+    }
+    /// Whether an explicit Cursor question handler is installed.
+    pub fn accepts_questions(&self) -> bool {
+        self.dialect() == Dialect::Cursor && self.host.services.questions.is_some()
+    }
+    /// Whether required tools on all monitored services were discovered.
+    pub fn mcp_ready(&self) -> Option<bool> {
+        self.route
+            .as_ref()
+            .filter(|r| r.monitored())
+            .map(recovery::Route::ready)
+    }
+    /// Whether the host installed a form handler.
+    pub fn accepts_forms(&self) -> bool {
+        self.host
+            .capabilities(Default::default())
+            .elicitation
+            .and_then(|e| e.form)
+            .is_some()
+    }
     /// Only use the vendor command when the agent explicitly advertised it.
     pub fn has_compact_command(&self) -> bool {
         self.host.state.dialect.supports_compact()

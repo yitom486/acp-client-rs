@@ -124,6 +124,18 @@ impl Conversation {
     pub fn opened(&self) -> &OpenedSession {
         &self.opened
     }
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn settings(&self) -> &Config {
+        &self.config
+    }
+    /// Cached catalog, without a model/list request.
+    pub fn cached_models(&self) -> Option<&[Model]> {
+        self.catalog.as_deref()
+    }
+    /// Whether a local wire remains attached. Does not probe the peer.
+    pub fn is_attached(&self) -> bool {
+        self.wire.is_some() && !self.ended
+    }
     /// Model selected for the next turn. Initially reported by the server.
     pub fn model(&self) -> &str {
         &self.model

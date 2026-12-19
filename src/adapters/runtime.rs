@@ -8,7 +8,11 @@ pub use session::{FileCheckpoint, FileRewindResult};
 mod pi;
 pub use catalog::{BUILTINS, Dialect, Protocol, Runtime, lookup};
 #[cfg(feature = "runtimes")]
+mod capabilities;
+#[cfg(feature = "runtimes")]
 mod execution;
+#[cfg(feature = "runtimes")]
+pub use capabilities::{Capability, CapabilitySnapshot, Feature, Support};
 #[cfg(feature = "runtimes")]
 mod group;
 #[cfg(feature = "runtimes")]

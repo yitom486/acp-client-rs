@@ -106,6 +106,9 @@ pub(super) struct Approvals {
 }
 
 impl Approvals {
+    pub(super) fn has_reviewer(&self) -> bool {
+        self.policy.reviewer.is_some() || self.policy.tool_approval.is_some()
+    }
     pub(super) fn reset(&mut self) {
         self.remembered.clear();
     }

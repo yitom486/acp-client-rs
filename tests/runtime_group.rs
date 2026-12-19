@@ -528,7 +528,14 @@ async fn dropped_or_disconnected_dynamic_turn_is_not_replayed() {
             Err(Error::SessionClosed)
         ));
         g.release(&a).await.unwrap();
-        g.disconnect().await.unwrap();
+        // Dropping an ACP turn sends a best-effort cancellation. Its orphaned
+        // terminal response can close the SDK driver before our stop signal.
+        let shutdown = g.disconnect().await;
+        if name == "opencode" {
+            assert!(matches!(shutdown, Ok(()) | Err(Error::Disconnected)));
+        } else {
+            shutdown.unwrap();
+        }
     }
     let tmp = tempdir().unwrap();
     let mut g = group("codex", tmp.path());
@@ -547,4 +554,26 @@ async fn dropped_or_disconnected_dynamic_turn_is_not_replayed() {
     assert_eq!(lost.snapshot().outcome, Outcome::Unknown);
     assert_eq!(g.session_state(&b), SessionState::Invalid);
     let _ = g.disconnect().await;
+}
+#[tokio::test]
+async fn group_controls_share_model_and_thinking_validation() {
+    for (name, target) in [("opencode", "b"), ("claude", "b"), ("pi", "org/b")] {
+        let tmp = tempdir().unwrap();
+        let mut g = group(name, tmp.path());
+        let a = g
+            .new_session(NewSessionRequest::new(tmp.path()))
+            .await
+            .unwrap()
+            .session_id;
+        assert!(g.model_ids(&a).await.unwrap().iter().any(|x| x == target));
+        g.select_model(&a, target).await.unwrap();
+        assert_eq!(g.capabilities(&a).unwrap().model.as_deref(), Some(target));
+        if name != "opencode" {
+            let value = if name == "pi" { "high" } else { "4096" };
+            g.set_thinking(&a, value).await.unwrap();
+            assert_eq!(g.capabilities(&a).unwrap().thinking.as_deref(), Some(value));
+            assert_eq!(g.command_names(&a).await.unwrap().unwrap(), ["fixture"]);
+        }
+        g.disconnect().await.unwrap();
+    }
 }

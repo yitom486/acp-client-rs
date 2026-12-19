@@ -272,6 +272,16 @@ pub enum Turn {
 }
 
 impl Session {
+    /// Session and model evidence, without launching probes or changing configuration.
+    pub fn capabilities(&self) -> super::CapabilitySnapshot {
+        use super::CapabilitySnapshot as Snapshot;
+        match &self.0 {
+            Backend::Acp(c) => Snapshot::acp(c.conversation()),
+            Backend::Codex(c) => Snapshot::codex(c),
+            Backend::Native(c) => Snapshot::native(c),
+        }
+    }
+
     /// Latest observed children for this parent. Empty when the protocol does not expose them.
     pub fn children(&self) -> Vec<crate::adapters::events::ChildSession> {
         match &self.0 {

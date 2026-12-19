@@ -42,6 +42,7 @@ pub(super) struct Slot {
     returned: oneshot::Receiver<Owned>,
     pub events: Events,
     pub controls: Controls,
+    snapshot: crate::adapters::runtime::CapabilitySnapshot,
     handle: TurnHandle,
 }
 impl Drop for Slot {
@@ -110,6 +111,47 @@ impl SessionGroup<'_> {
         }
     }
 
+    async fn with_target<T>(
+        &mut self,
+        id: &SessionId,
+        op: impl AsyncFnOnce(Target<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.idle(id)?;
+        let key = id.0.as_ref();
+        match &mut self.sessions {
+            Sessions::Acp(Some(g)) => g.run(key, async move |c| op(Target::Acp(c)).await).await,
+            Sessions::Codex(Some(g)) => g.run(key, async move |c| op(Target::Codex(c)).await).await,
+            Sessions::Native(v) => {
+                let i = index(v, key)?;
+                if !v[i].live() {
+                    return Err(Error::SessionClosed);
+                }
+                op(Target::Native(&mut v[i])).await
+            }
+            _ => Err(Error::ResourceNotFound),
+        }
+    }
+    /// Fetch the selected route's model catalog. Pi uses provider/model IDs.
+    pub async fn model_ids(&mut self, id: &SessionId) -> Result<Vec<String>, Error> {
+        self.with_target(id, async |target| target.model_ids().await)
+            .await
+    }
+    /// Select a model on an idle session.
+    pub async fn select_model(&mut self, id: &SessionId, model: &str) -> Result<(), Error> {
+        self.with_target(id, async |target| target.select_model(model).await)
+            .await
+    }
+    /// Change thinking level or Claude's token budget for a single route.
+    pub async fn set_thinking(&mut self, id: &SessionId, value: &str) -> Result<(), Error> {
+        self.with_target(id, async |target| target.set_thinking(value).await)
+            .await
+    }
+    /// Query registered commands. None means the catalog has not arrived.
+    pub async fn command_names(&mut self, id: &SessionId) -> Result<Option<Vec<String>>, Error> {
+        self.with_target(id, async |target| target.command_names().await)
+            .await
+    }
+
     /// Borrow one idle ACP route for protocol-specific configuration, MCP or lifecycle operations.
     pub async fn run_acp<T>(
         &mut self,
@@ -138,6 +180,24 @@ impl SessionGroup<'_> {
         }
     }
 
+    /// Latest capabilities, or the start snapshot for a busy session.
+    pub fn capabilities(
+        &mut self,
+        id: &SessionId,
+    ) -> Result<crate::adapters::runtime::CapabilitySnapshot, Error> {
+        use crate::adapters::runtime::CapabilitySnapshot as Snapshot;
+        self.collect_turns();
+        if let Some(slot) = self.busy.get(id) {
+            return Ok(slot.snapshot.clone());
+        }
+        let key = id.0.as_ref();
+        Ok(match &self.sessions {
+            Sessions::Acp(Some(g)) => Snapshot::acp(g.conversation(key)?),
+            Sessions::Codex(Some(g)) => Snapshot::codex(g.conversation(key)?),
+            Sessions::Native(v) => Snapshot::native(&v[index(v, key)?]),
+            _ => return Err(Error::ResourceNotFound),
+        })
+    }
     /// Latest counters for an idle route. For a dynamic invocation await its TurnReport.
     pub fn usage_snapshot(
         &mut self,
@@ -164,6 +224,7 @@ impl SessionGroup<'_> {
         let id = req.session_id.clone();
         self.idle(&id)?;
         let controls = self.controls(&id)?;
+        let snapshot = self.capabilities(&id)?;
         let (handle, control) = Control::new(&req, controls.steer)?;
         let key = id.0.as_ref();
         let mut unregister = None;
@@ -201,6 +262,7 @@ impl SessionGroup<'_> {
             Slot {
                 handle: handle.clone(),
                 controls,
+                snapshot,
                 events: events.clone(),
                 returned,
             },

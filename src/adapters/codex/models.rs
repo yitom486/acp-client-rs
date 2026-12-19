@@ -109,6 +109,8 @@ impl Conversation {
         self.model = model.into();
         self.config.model = Some(model.into());
         self.config.effort = Some(effort.into());
+        self.events
+            .publish(crate::adapters::events::SessionEvent::ConfigChanged);
         Ok(())
     }
     /// Verify the loaded thread's model and explicitly requested effort. No retry.

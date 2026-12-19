@@ -107,6 +107,22 @@ impl Default for Config {
     }
 }
 impl Config {
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn has_forms(&self) -> bool {
+        #[cfg(feature = "structured-forms")]
+        if self.structured_forms.is_some() {
+            return true;
+        }
+        self.forms.is_some() || self.openai_forms.is_some()
+    }
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn has_reviewer(&self) -> bool {
+        self.reviewer.is_some() || self.tool_approval.is_some()
+    }
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn has_questions(&self) -> bool {
+        self.questions.is_some()
+    }
     pub(super) fn experimental(&self) -> bool {
         self.collaboration_mode.is_some() || self.experimental_queue
     }

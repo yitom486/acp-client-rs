@@ -33,8 +33,16 @@ pub(super) async fn open(
     if id.len() != 36 || uuid::Uuid::try_parse(id).is_err() {
         return Err(Error::InvalidResponse);
     }
+    settings.thinking = state["thinkingLevel"].as_str().map(str::to_owned);
+    settings.image = image_support(&state["model"]);
     settings.model = model_id(&state["model"]);
     Ok((process, id.to_owned()))
+}
+
+pub(super) fn image_support(model: &Value) -> Option<bool> {
+    let input = model["input"].as_array()?;
+    (!input.is_empty() && input.iter().all(Value::is_string))
+        .then(|| input.iter().any(|v| v == "image"))
 }
 
 pub(super) fn model_id(model: &Value) -> Option<String> {

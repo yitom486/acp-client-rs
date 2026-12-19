@@ -1355,3 +1355,51 @@ async fn tracked_codex_and_acp_keep_native_ids_and_reject_unavailable_steer() {
     assert!(!info.accepted);
     c.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn capability_evidence_keeps_unknown_separate_from_unsupported() {
+    use acp_client::adapters::runtime::{Feature::*, Support::*};
+    let initial = lookup("opencode").unwrap().capabilities();
+    assert!(initial.get(Image).implemented);
+    assert_eq!(initial.get(Image).declared, Unknown);
+    assert_eq!(initial.get(Image).available, Unknown);
+    assert!(!initial.get(Steer).implemented);
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("initial-commands"), "").unwrap();
+    let mut chat = launch("opencode")
+        .open(tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let first = chat.capabilities();
+    assert_eq!(first.get(Image).declared, No);
+    assert_eq!(first.get(Fork).declared, Yes);
+    assert_eq!(first.get(Resume).declared, No);
+    assert_eq!(first.get(Load).available, Yes);
+    assert_eq!(first.get(Compact).available, Unknown);
+    chat.wait_for_command_names(Duration::from_secs(2))
+        .await
+        .unwrap();
+    let after = chat.capabilities();
+    assert_eq!(after.get(Compact).available, Yes);
+    assert_eq!(after.model.as_deref(), Some("b"));
+    assert_eq!(after.get(NativeQueue).available, No);
+    chat.disconnect().await.unwrap();
+
+    std::fs::write(tmp.path().join("mode"), "controls").unwrap();
+    let mut l = launch("codex");
+    l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+    let mut chat = l.open(tmp.path(), OpenMode::New).await.unwrap();
+    assert_eq!(chat.capabilities().get(Audio).available, Unknown);
+    chat.model_ids().await.unwrap();
+    assert_eq!(chat.capabilities().get(Audio).available, No);
+    chat.codex_mut()
+        .unwrap()
+        .select_model("big", "high")
+        .await
+        .unwrap();
+    let caps = chat.capabilities();
+    assert_eq!(caps.get(Audio).available, Yes);
+    assert_eq!(caps.thinking.as_deref(), Some("high"));
+    assert_eq!(caps.get(QueueList).available, No);
+    chat.disconnect().await.unwrap();
+}

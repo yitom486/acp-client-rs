@@ -21,6 +21,9 @@ pub(super) struct Settings {
     pub tools: super::NativeTools,
     pub fork_parent: Option<String>,
     pub commands: Vec<String>,
+    pub commands_known: bool,
+    pub thinking: Option<String>,
+    pub image: Option<bool>,
     pub model: Option<String>,
     pub models: Vec<String>,
 }
@@ -64,6 +67,9 @@ impl SessionBackend for Opening<'_> {
 pub(super) struct Chat {
     pub opened: OpenedSession,
     pub commands: Vec<String>,
+    pub commands_known: bool,
+    pub thinking: Option<String>,
+    pub image: Option<bool>,
     pub(super) tools: super::NativeTools,
     pub(super) checkpoint: Option<String>,
     process: Option<Process>,
@@ -119,6 +125,9 @@ impl Chat {
             reason: StopReason::EndTurn,
             tools: backend.settings.tools,
             commands: backend.settings.commands,
+            commands_known: backend.settings.commands_known,
+            thinking: backend.settings.thinking,
+            image: backend.settings.image,
             model: backend.settings.model,
             models: backend.settings.models,
         })
@@ -146,6 +155,9 @@ impl Chat {
         } else {
             InputFrame::Claude(&self.opened.id)
         };
+        if self.image == Some(false) && blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
+            return Err(Error::UnsupportedBlock("image"));
+        }
         let mut frame = target.encode(blocks)?;
         let checkpoint = self.tools.checkpoints.then(|| Uuid::new_v4().to_string());
         if let Some(key) = &checkpoint {
@@ -438,6 +450,7 @@ impl Chat {
             )
             .await?;
         }
+        self.thinking = Some(value.to_owned());
         self.events
             .publish(crate::adapters::events::SessionEvent::ConfigChanged);
         Ok(())
@@ -452,6 +465,11 @@ impl Chat {
                 .filter_map(|v| v["name"].as_str())
                 .map(str::to_owned)
                 .collect();
+            self.commands_known = true;
+            self.events
+                .publish(crate::adapters::events::SessionEvent::CommandsChanged {
+                    count: self.commands.len(),
+                });
         }
         Ok(self.commands.clone())
     }
@@ -479,6 +497,7 @@ impl Chat {
             let data = self
                 .control("set_model", json!({"provider":provider,"modelId":model}))
                 .await?;
+            self.image = pi::image_support(&data);
             if pi::model_id(&data).as_deref() != Some(id) {
                 self.process = None;
                 return Err(Error::InvalidResponse);
@@ -486,6 +505,7 @@ impl Chat {
         } else {
             self.control("set_model", json!({"model":id})).await?;
         }
+        self.thinking = None;
         self.model = Some(id.into());
         self.events
             .publish(crate::adapters::events::SessionEvent::ConfigChanged);

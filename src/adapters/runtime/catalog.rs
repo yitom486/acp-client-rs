@@ -134,6 +134,10 @@ pub fn lookup(id: &str) -> Option<&'static Runtime> {
 }
 
 impl Runtime {
+    /// Define a standard ACP CLI recipe in static storage. No vendor dialect or auto-install.
+    pub const fn standard_acp(id: &'static str, args: &'static [&'static str]) -> Self {
+        acp(id, None, args, Dialect::Standard)
+    }
     /// Find a candidate only. The host still needs to verify its identity and dependencies.
     pub fn discover(&self) -> Option<PathBuf> {
         super::find_program(self.program?)

@@ -35,7 +35,96 @@ fn model_option(chat: &stdio::Conversation) -> Result<&stdio::SessionConfigOptio
     Ok(opt)
 }
 
+use crate::adapters::runtime::execution::Target;
+impl Target<'_> {
+    pub(in crate::adapters::runtime) async fn set_thinking(self, value: &str) -> Result<(), Error> {
+        match self {
+            Self::Acp(c) => {
+                let mut opts = c
+                    .config_options()
+                    .iter()
+                    .filter(|o| o.category == Some(Category::ThoughtLevel));
+                let key = opts.next().ok_or(Error::MethodNotFound)?.id.to_string();
+                if opts.next().is_some() {
+                    return Err(Error::Configuration);
+                }
+                c.set_config_option(&key, value).await
+            }
+            Self::Codex(c) => {
+                let model = c.model().to_owned();
+                c.select_model(&model, value).await
+            }
+            Self::Native(c) => c.set_thinking(value).await,
+        }
+    }
+    pub(in crate::adapters::runtime) async fn model_ids(self) -> Result<Vec<String>, Error> {
+        match self {
+            Self::Acp(c) => {
+                let SessionConfigKind::Select(s) = &model_option(c)?.kind else {
+                    return Err(Error::MethodNotFound);
+                };
+                match &s.options {
+                    Options::Ungrouped(items) => {
+                        Ok(items.iter().map(|o| o.value.to_string()).collect())
+                    }
+                    Options::Grouped(groups) => Ok(groups
+                        .iter()
+                        .flat_map(|g| &g.options)
+                        .map(|o| o.value.to_string())
+                        .collect()),
+                    #[allow(unreachable_patterns)]
+                    _ => Err(Error::MethodNotFound),
+                }
+            }
+            Self::Codex(c) => Ok(c.models().await?.iter().map(|m| m.model.clone()).collect()),
+            Self::Native(c) => c.model_ids().await,
+        }
+    }
+    pub(in crate::adapters::runtime) async fn select_model(self, id: &str) -> Result<(), Error> {
+        if id.trim().is_empty() {
+            return Err(Error::Configuration);
+        }
+        match self {
+            Self::Acp(c) => {
+                let key = model_option(c)?.id.to_string();
+                c.set_config_option(&key, id).await
+            }
+            Self::Codex(c) => {
+                let effort = c
+                    .models()
+                    .await?
+                    .iter()
+                    .find(|m| m.model == id)
+                    .and_then(|m| m.default_effort.clone())
+                    .ok_or(Error::Configuration)?;
+                c.select_model(id, &effort).await
+            }
+            Self::Native(c) => c.select(id).await,
+        }
+    }
+    pub(in crate::adapters::runtime) async fn command_names(
+        self,
+    ) -> Result<Option<Vec<String>>, Error> {
+        match self {
+            Self::Acp(c) => Ok(c
+                .available_commands()
+                .map(|list| list.iter().map(|cmd| cmd.name.clone()).collect())),
+            Self::Codex(_) => Err(Error::MethodNotFound),
+            Self::Native(c) => c.command_names().await.map(Some),
+        }
+    }
+}
 impl Session {
+    async fn with_target<T>(
+        &mut self,
+        op: impl AsyncFnOnce(Target<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c.run(async move |chat| op(Target::Acp(chat)).await).await,
+            Backend::Codex(c) => op(Target::Codex(c)).await,
+            Backend::Native(c) => op(Target::Native(c)).await,
+        }
+    }
     /// Negotiated ACP lifecycle controls or direct CLI operations.
     pub fn controls(&self) -> Controls {
         match &self.0 {
@@ -46,37 +135,13 @@ impl Session {
     }
     /// Use a native level or an advertised ACP thought-level ID. Claude accepts a numeric token budget.
     pub async fn set_thinking(&mut self, value: &str) -> Result<(), Error> {
-        match &mut self.0 {
-            Backend::Acp(c) => {
-                let mut opts = c
-                    .conversation()
-                    .config_options()
-                    .iter()
-                    .filter(|o| o.category == Some(Category::ThoughtLevel));
-                let key = opts.next().ok_or(Error::MethodNotFound)?.id.to_string();
-                if opts.next().is_some() {
-                    return Err(Error::Configuration);
-                }
-                c.run(async |chat| chat.set_config_option(&key, value).await)
-                    .await
-            }
-            Backend::Codex(c) => {
-                let model = c.model().to_owned();
-                c.select_model(&model, value).await
-            }
-            Backend::Native(c) => c.set_thinking(value).await,
-        }
+        self.with_target(async |target| target.set_thinking(value).await)
+            .await
     }
     /// Latest command names. ACP returns None until a snapshot arrives. Pi queries the CLI.
     pub async fn command_names(&mut self) -> Result<Option<Vec<String>>, Error> {
-        match &mut self.0 {
-            Backend::Acp(c) => Ok(c
-                .conversation()
-                .available_commands()
-                .map(|list| list.iter().map(|cmd| cmd.name.clone()).collect())),
-            Backend::Codex(_) => Err(Error::MethodNotFound),
-            Backend::Native(c) => c.command_names().await.map(Some),
-        }
+        self.with_target(async |target| target.command_names().await)
+            .await
     }
     /// Wait up to acp_wait for the first ACP command snapshot without sending a prompt.
     /// A missing announcement returns None. An empty announcement returns Some(vec![]).
@@ -109,51 +174,13 @@ impl Session {
     }
     /// Advertised model identifiers. Pi IDs use provider/model.
     pub async fn model_ids(&mut self) -> Result<Vec<String>, Error> {
-        match &mut self.0 {
-            Backend::Acp(c) => {
-                let SessionConfigKind::Select(s) = &model_option(c.conversation())?.kind else {
-                    return Err(Error::MethodNotFound);
-                };
-                match &s.options {
-                    Options::Ungrouped(items) => {
-                        Ok(items.iter().map(|o| o.value.to_string()).collect())
-                    }
-                    Options::Grouped(groups) => Ok(groups
-                        .iter()
-                        .flat_map(|g| &g.options)
-                        .map(|o| o.value.to_string())
-                        .collect()),
-                    #[allow(unreachable_patterns)]
-                    _ => Err(Error::MethodNotFound),
-                }
-            }
-            Backend::Codex(c) => Ok(c.models().await?.iter().map(|m| m.model.clone()).collect()),
-            Backend::Native(c) => c.model_ids().await,
-        }
+        self.with_target(async |target| target.model_ids().await)
+            .await
     }
     /// Select an advertised model. Codex uses its advertised default effort.
     pub async fn select_model(&mut self, id: &str) -> Result<(), Error> {
-        if id.trim().is_empty() {
-            return Err(Error::Configuration);
-        }
-        match &mut self.0 {
-            Backend::Acp(c) => {
-                let key = model_option(c.conversation())?.id.to_string();
-                c.run(async |chat| chat.set_config_option(&key, id).await)
-                    .await
-            }
-            Backend::Codex(c) => {
-                let effort = c
-                    .models()
-                    .await?
-                    .iter()
-                    .find(|m| m.model == id)
-                    .and_then(|m| m.default_effort.clone())
-                    .ok_or(Error::Configuration)?;
-                c.select_model(id, &effort).await
-            }
-            Backend::Native(c) => c.select(id).await,
-        }
+        self.with_target(async |target| target.select_model(id).await)
+            .await
     }
     /// Preview the Codex turn ID for removing the latest count turns without modifying history.
     pub async fn rewind_target(&mut self, count: u32) -> Result<String, Error> {
