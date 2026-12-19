@@ -193,11 +193,11 @@ impl Session {
             _ => Err(Error::MethodNotFound),
         }
     }
-    /// Ask Pi to compact with explicit instructions. Observe the summary via on_update.
-    /// Other backends reject this request rather than discarding the instructions.
+    /// Ask Pi or a Claude session advertising /compact to prioritize specific details.
+    /// Observe the Pi summary or Claude compaction boundaries via on_update.
     pub async fn compact_with_instructions(&mut self, instructions: &str) -> Result<(), Error> {
         match &mut self.0 {
-            Backend::Native(c) if c.pi => c.compact(Some(instructions)).await,
+            Backend::Native(c) => c.compact(Some(instructions)).await,
             _ => Err(Error::MethodNotFound),
         }
     }
@@ -214,19 +214,6 @@ impl Session {
                     .run(async |chat| chat.prompt("/compact", |_| {}).await)
                     .await?;
                 if reason != super::StopReason::EndTurn {
-                    return Err(Error::TurnFailed);
-                }
-                Ok(None)
-            }
-            Backend::Native(c) if !c.pi => {
-                c.prompt(
-                    vec!["/compact".into()],
-                    None,
-                    std::future::pending(),
-                    |_| {},
-                )
-                .await?;
-                if c.reason != super::StopReason::EndTurn {
                     return Err(Error::TurnFailed);
                 }
                 Ok(None)

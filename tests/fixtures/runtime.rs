@@ -405,13 +405,32 @@ fn claude(msg: &Value, id: &str) {
                 msg["request"]["subtype"].as_str(),
                 Some("initialize" | "set_model" | "set_max_thinking_tokens")
             ));
+            let command = if std::path::Path::new("allow-compact").exists() {
+                "compact"
+            } else {
+                "fixture"
+            };
             send(
-                json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success","response":{"models":[{"value":"b"}],"commands":[{"name":"fixture"}]}}}),
+                json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success","response":{"models":[{"value":"b"}],"commands":[{"name":command}]}}}),
             );
         }
         "user" => {
             assert_eq!(msg["session_id"], id);
             let text = &msg["message"]["content"][0]["text"];
+            if std::path::Path::new("allow-compact").exists() {
+                assert!(matches!(
+                    text.as_str(),
+                    Some("/compact" | "/compact preserve tests" | "/compact refuse")
+                ));
+                send(json!({"type":"system","session_id":id,"status":"compacting"}));
+                if text == "/compact refuse" {
+                    return send(
+                        json!({"type":"result","session_id":id,"subtype":"success","stop_reason":"refusal"}),
+                    );
+                }
+                send(json!({"type":"system","session_id":id,"subtype":"compact_boundary"}));
+                return send(json!({"type":"result","session_id":id,"subtype":"success"}));
+            }
             if text == "hold" {
                 return send(
                     json!({"type":"stream_event","session_id":id,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hold"}}}),

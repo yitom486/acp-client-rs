@@ -957,3 +957,27 @@ async fn pi_manual_compaction_reports_scoped_progress_and_summary() {
     );
     other.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn claude_compact_instructions_require_advertised_command_and_success() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("allow-compact"), "").unwrap();
+    let mut chat = launch("claude")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    assert!(chat.controls().compact);
+    chat.compact_with_instructions("preserve tests")
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.compact_with_instructions(" ").await,
+        Err(Error::Configuration)
+    );
+    assert_eq!(chat.compact().await.unwrap(), None);
+    assert_eq!(
+        chat.compact_with_instructions("refuse").await,
+        Err(Error::TurnFailed)
+    );
+    chat.disconnect().await.unwrap();
+}

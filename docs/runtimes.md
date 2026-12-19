@@ -164,7 +164,7 @@ println!("{:?}", reply.stop_reason);
 | Claude Code | 当前会话的顶层 `result` | 优先采用流式文本，缺少增量时使用完整消息。限长、拒答和达到轮次上限分别映射。忽略子任务正文 |
 | Pi RPC | `prompt` 被接受且收到 `agent_settled`，或命令已由 CLI 处理 | `agent_end` 可能早于重试。支持 `steer`、`compact` 和思考等级，按请求 ID 关联回执 |
 
-`prompt_steerable` 在 Codex 和 Pi 上复用 `codex::steering()` 创建的单轮通道。压缩在 Pi 和 Codex 上走专用方法。Pi 可用 `compact_with_instructions("保留尚未通过的测试")` 指定摘要重点，其他入口返回 `MethodNotFound`。Pi 的手动压缩通过 `on_update` 发送同一 ID 的 ACP `CompactionUpdate`，先报告进行中，再报告完成或失败。成功时只在返回非空且未超出文本限额的摘要时填入 `summary`。摘要可能含对话内容，请按会话权限展示。超时或断线无法确认远端结果，不自动重试。OpenCode、Antigravity 和 Claude 仅当命令目录包含 `compact` 时提交 `/compact`，命令正常结束无法证明压缩质量。
+`prompt_steerable` 在 Codex 和 Pi 上复用 `codex::steering()` 创建的单轮通道。压缩在 Pi 和 Codex 上走专用方法。Pi 和已声明 `compact` 命令的 Claude 可用 `compact_with_instructions("保留尚未通过的测试")` 指定摘要重点。Claude 通过 `/compact` 提交指令，其他不支持自定义指令的入口返回 `MethodNotFound`。Pi 的手动压缩通过 `on_update` 发送同一 ID 的 ACP `CompactionUpdate`，先报告进行中，再报告完成或失败。成功时只在返回非空且未超出文本限额的摘要时填入 `summary`。摘要可能含对话内容，请按会话权限展示。超时或断线无法确认远端结果，不自动重试。OpenCode、Antigravity 和 Claude 仅当命令目录包含 `compact` 时提交 `/compact`，命令正常结束无法证明压缩质量。
 
 ## 方言与宿主能力
 

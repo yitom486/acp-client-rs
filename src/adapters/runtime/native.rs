@@ -471,17 +471,34 @@ impl Chat {
         Ok(())
     }
     pub async fn compact(&mut self, instructions: Option<&str>) -> Result<(), Error> {
-        if !self.pi {
+        if !self.pi && !self.commands.iter().any(|name| name == "compact") {
             return Err(Error::MethodNotFound);
         }
         if self.process.is_none() {
             return Err(Error::SessionClosed);
         }
-        let params = match instructions {
-            Some(text) if text.trim().is_empty() => return Err(Error::Configuration),
-            Some(text) if text.len() > crate::prompt::MAX_INPUT_BYTES => {
+        if let Some(text) = instructions {
+            if text.trim().is_empty() {
+                return Err(Error::Configuration);
+            }
+            if text.len() > crate::prompt::MAX_INPUT_BYTES {
                 return Err(Error::InputLimit);
             }
+        }
+        if !self.pi {
+            let command = match instructions {
+                Some(text) => format!("/compact {text}"),
+                None => "/compact".to_owned(),
+            };
+            self.prompt(vec![command.into()], None, std::future::pending(), |_| {})
+                .await?;
+            return if self.reason == StopReason::EndTurn {
+                Ok(())
+            } else {
+                Err(Error::TurnFailed)
+            };
+        }
+        let params = match instructions {
             Some(text) => json!({"customInstructions":text}),
             None => json!({}),
         };
