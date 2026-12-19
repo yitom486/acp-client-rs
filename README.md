@@ -4,7 +4,7 @@
 
 本地开发版本为 `0.1.0`，尚未发布。启用 `stdio` 后可启动本地 ACP Agent，在同一个会话中进行多轮流式文本对话。可单独启用 `codex` 连接原生 Codex App Server。当前没有 Node 或 Python 绑定。架构与后续工作见[设计说明](docs/architecture.md)和[迁移清单](docs/migration.md)。
 
-原生桌面应用 [ForgeDesk](apps/forge-desk/README.md) 使用独立的 Cargo 清单，通过 TurnForge 和本库连接 Codex App Server。
+原生桌面应用 [ForgeDesk](https://github.com/yitom486/forge-desk) 已独立维护。它使用 [TurnForge](https://github.com/yitom486/turnforge) 管理会话和执行记录，通过本库连接 Codex App Server。桌面构建和下载见 [ForgeDesk Actions](https://github.com/yitom486/forge-desk/actions/workflows/forge-desk.yml)。
 
 ## 运行
 
