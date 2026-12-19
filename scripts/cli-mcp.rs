@@ -89,7 +89,7 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
         sdk_check(&path, &owner, &mut db),
     )
     .await??;
-    let server = if runtime == "copilot" {
+    let server = if runtime == "copilot" || env::var_os("ACP_TEST_MCP_HTTP").is_some() {
         use rmcp::transport::streamable_http_server::{
             StreamableHttpService, session::local::LocalSessionManager,
         };
@@ -148,17 +148,19 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
     use acp_client::adapters::runtime::NativeTools;
     let mut servers = vec![server];
     group = if runtime == "pi-native" {
-        let McpServer::Stdio(s) = servers.pop().unwrap() else {
-            unreachable!()
+        let mut entry = match servers.pop().unwrap() {
+            McpServer::Stdio(s) => serde_json::json!({"command":s.command, "args":s.args}),
+            McpServer::Http(s) => serde_json::json!({"url":s.url}),
+            _ => unreachable!(),
         };
         let profile = dir.path().join("pi-profile");
         std::fs::create_dir(&profile)?;
         for file in ["models.json", "settings.json"] {
             std::fs::copy(cwd.parent().unwrap().join(file), profile.join(file))?;
         }
-        let config = serde_json::json!({"autoEnableCodemode":false,"mcpServers":{(SERVER):{
-            "command":s.command,"args":s.args,"exposure":"direct","protocol":"2026-07-28"
-        }}});
+        entry["protocol"] = "2026-07-28".into();
+        entry["exposure"] = "direct".into();
+        let config = serde_json::json!({"autoEnableCodemode":false,"mcpServers":{(SERVER):entry}});
         std::fs::write(profile.join("mcp.json"), config.to_string())?;
         group.with_native_tools(move || {
             NativeTools::default()

@@ -261,7 +261,7 @@ def build():
                 if item.get("executable") and item["target"]["name"] == "cli_live")
 
 
-def check(driver, runtime, program, case):
+def check(driver, runtime, program, case, mcp_http=False):
     with tempfile.TemporaryDirectory(prefix="acp-cli-") as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         root = Path(tmp)
@@ -287,6 +287,8 @@ def check(driver, runtime, program, case):
             config["permission"] = {"execute": "deny"}
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
         env.update(ACP_TEST_PROGRAM=program, ACP_TEST_RUNTIME=runtime)
+        if mcp_http:
+            env["ACP_TEST_MCP_HTTP"] = "1"
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with subprocess.Popen([driver, "--ignored", "--nocapture", "--exact", case],
@@ -339,7 +341,10 @@ if __name__ == "__main__":
     parser.add_argument("--case", choices=cases + ["claude_queue", "files", "mcp", "disconnect"])
     parser.add_argument("--turnforge", type=Path, help="trusted TurnForge checkout for --case mcp")
     parser.add_argument("--fetch", action="store_true", help="fetch missing MCP test dependencies")
+    parser.add_argument("--mcp-http", action="store_true", help="use Streamable HTTP for --case mcp")
     args = parser.parse_args()
+    if args.mcp_http and args.case != "mcp":
+        parser.error("--mcp-http requires --case mcp")
     if args.case == "disconnect" and not (hasattr(os, "pidfd_open")
                                            and hasattr(signal, "pidfd_send_signal")):
         parser.error("disconnect requires Linux pidfd support")
@@ -353,7 +358,7 @@ if __name__ == "__main__":
         binary = build_mcp(args.turnforge.resolve(strict=True), args.fetch)
     else:
         binary = build()
-    results = [check(binary, args.runtime, str(args.program.absolute()), case)
+    results = [check(binary, args.runtime, str(args.program.absolute()), case, args.mcp_http)
                for case in ([args.case] if args.case else cases)]
     print(args.runtime, "PASS" if all(results) else "FAIL")
     raise SystemExit(0 if all(results) else 1)
