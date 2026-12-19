@@ -2,7 +2,9 @@
 use acp_client::adapters::{
     codex,
     mcp::{McpServer, McpServerHttp, McpServerStdio},
-    runtime::{Launch, NewSessionRequest, PromptRequest, SessionUpdate, lookup},
+    runtime::{
+        Launch, NativePayload, NewSessionRequest, PromptRequest, SessionUpdate, ToolPayload, lookup,
+    },
     stdio,
 };
 use std::{
@@ -118,6 +120,66 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut group = Launch::new(lookup(&runtime).unwrap(), Path::new(&program)).sessions(&cwd)?;
+    let native = Arc::new(Mutex::new(Vec::new()));
+    let trace = native.clone();
+    let evidence = Arc::new(Mutex::new((false, false)));
+    let seen = evidence.clone();
+    let protocol = lookup(&runtime).unwrap().protocol;
+    group.on_native_event(move |event| {
+        assert_eq!(event.protocol, protocol);
+        let kind = match event.payload {
+            NativePayload::Tool(tool) => {
+                assert!(!tool.id.is_empty());
+                let data = match tool.source {
+                    ToolPayload::Acp(SessionUpdate::ToolCall(call)) => {
+                        assert_eq!(call.tool_call_id.to_string(), tool.id);
+                        serde_json::to_value(call).unwrap()
+                    }
+                    ToolPayload::Acp(SessionUpdate::ToolCallUpdate(call)) => {
+                        assert_eq!(call.tool_call_id.to_string(), tool.id);
+                        serde_json::to_value(call).unwrap()
+                    }
+                    ToolPayload::Codex {
+                        event: activity,
+                        item,
+                    } => {
+                        assert_eq!(event.turn_id, Some(activity.turn_id.as_str()));
+                        assert_eq!(activity.item_id, tool.id);
+                        item.cloned().unwrap_or_default()
+                    }
+                    ToolPayload::Claude { block, .. } => {
+                        assert!(block["id"] == tool.id || block["tool_use_id"] == tool.id);
+                        block.clone()
+                    }
+                    ToolPayload::ClaudeProgress(frame) => {
+                        assert_eq!(frame["tool_use_id"], tool.id);
+                        frame.clone()
+                    }
+                    ToolPayload::Pi(frame) => {
+                        assert_eq!(frame["toolCallId"], tool.id);
+                        frame.clone()
+                    }
+                    _ => panic!("unexpected tool frame"),
+                };
+                let mut seen = seen.lock().unwrap();
+                seen.0 |= ["args", "arguments", "input", "rawInput"]
+                    .iter()
+                    .any(|field| data[*field]["query"] == "fixture");
+                seen.1 |= data.to_string().contains("marker-7391");
+                if tool.start { "start" } else { "update" }
+            }
+            NativePayload::Finished { execution, result } => {
+                assert_eq!(execution.session_id.to_string(), event.session_id);
+                assert!(result.is_ok());
+                "finished"
+            }
+            _ => return,
+        };
+        trace
+            .lock()
+            .unwrap()
+            .push((event.session_id.to_owned(), kind));
+    });
     let events = Arc::new(Mutex::new(Vec::new()));
     let log = events.clone();
     group.on_update(move |note| {
@@ -257,6 +319,10 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
             vec![format!("acpcheck-{key}").into()],
         ))?;
         let report = run.await?;
+        let (args, note) = std::mem::take(&mut *evidence.lock().unwrap());
+        println!("native tool {key} query={args} marker={note}");
+        assert!(args, "missing native tool input");
+        assert_eq!(note, key == "memory", "unexpected native tool result");
         assert_eq!(
             report.response.stop_reason,
             acp_client::adapters::runtime::StopReason::EndTurn
@@ -269,5 +335,21 @@ async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
     let events = events.lock().unwrap();
     assert!(events.iter().all(|(sid, _)| *sid == id));
     assert!(events.iter().filter(|(_, k)| *k == "start").count() >= 2);
+    let native = native.lock().unwrap();
+    assert!(native.iter().all(|(sid, _)| sid == &id.to_string()));
+    assert_eq!(
+        native
+            .iter()
+            .filter(|(_, kind)| *kind == "finished")
+            .count(),
+        2
+    );
+    assert!(
+        native
+            .iter()
+            .filter(|(_, kind)| *kind != "finished")
+            .map(|(_, kind)| kind)
+            .eq(events.iter().map(|(_, kind)| kind))
+    );
     Ok(())
 }
