@@ -1,4 +1,6 @@
 #![cfg(all(feature = "test-agent", feature = "codex"))]
+#[path = "codex/group.rs"]
+mod group;
 #[path = "codex/interactions.rs"]
 mod interactions;
 use acp_client::{

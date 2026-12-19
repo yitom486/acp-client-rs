@@ -1,0 +1,209 @@
+# 按运行时 ID 接入智能体
+
+所有智能体由同一个 `acp-client` crate 管理。[内置目录](../src/adapters/runtime/catalog.rs)只收录 CLI 自带的协议。客户端直接启动指定版本的可执行文件，经标准输入输出通信，不启动额外的转换进程，也不安装软件。
+
+## 选择和启动
+
+`stdio` 或 `codex` 可用时，`adapters::runtime::lookup` 可查询 ID 和别名，`BUILTINS` 可枚举内置项。`discover()` 只在 PATH 的绝对目录中查找候选程序。请核对名为 `agent` 的程序是否来自 Cursor。宿主需要检查来源、版本、工作区和继承的环境变量。
+
+用 `runtimes` 同时启用 CLI 自带的 ACP、Codex App Server、Claude Code 和 Pi RPC。下面第一条命令只列出 ID、协议和候选路径。其他命令使用宿主已经安装和批准的程序，可能访问外部模型并产生费用。
+
+```sh
+cargo run --locked --features runtimes --example runtime
+printf '第一轮\n第二轮\n' | cargo run --locked --features runtimes --example runtime -- pi-native /absolute/path/to/pi
+printf '继续\n' | ACP_RESTORE_ID="<上次的 ID>" cargo run --locked --features runtimes --example runtime -- pi-native /absolute/path/to/pi
+printf '你好\n' | cargo run --locked --features runtimes --example runtime -- agy /absolute/path/to/agy
+```
+
+[示例](../examples/runtime.rs)每行一次提问，在标准错误中给出会话 ID。指定运行时但没有输入时仍会创建或恢复会话。只需探测 ACP 握手时可用 `stdio::probe(runtime.acp_config(program)?, limits)`。
+
+```rust
+use acp_client::{Error, OpenMode, adapters::runtime::{Launch, lookup}};
+use std::path::Path;
+
+async fn ask(id: &str, program: &Path, cwd: &Path) -> Result<String, Error> {
+    let runtime = lookup(id).ok_or(Error::Configuration)?;
+    let mut session = Launch::new(runtime, program).open(cwd, OpenMode::New).await?;
+    let saved = session.opened().id.clone();
+    let result = session.prompt("请介绍一下当前项目", |text| print!("{text}")).await;
+    let closed = session.disconnect().await;
+    result?;
+    closed?;
+    Ok(saved)
+}
+```
+
+所有入口都要求绝对程序路径和绝对工作目录，未知 ID 会返回 `None`。自定义 ACP 仍用 `stdio::AcpAgentConfig`。使用 `Launch::open_acp` 或 `open_codex` 可传入专用配置，其中的时限优先。需要宿主服务时用 `open_acp_with_services`。直接使用 `stdio::Connection` 时可在握手前通过 `ClientServices::dialect` 指定方言。
+
+## Antigravity 的登录与额度
+
+使用同一个操作系统账户、HOME 和经过核准的 `agy` 可执行文件。默认入口是 `agy acp`，由 CLI 复用本地登录状态。客户端不读取或搬运凭据，不切换 IDE 配置，也不在启动参数里指定认证目录。[官方 CLI 参考](https://antigravity.google/docs/cli/reference/)列出的默认配置文件是 `~/.gemini/antigravity-cli/settings.json`，它与登录凭据的存储机制分开。
+
+- 在实际运行宿主的环境执行 `agy login --status`，退出码 0 表示已登录。需要登录时由用户执行 `agy login`，无浏览器环境可使用 `agy acp --login`。程序不会自动打开浏览器或重置登录。
+- ACP 返回 `-32000` 时检查运行账户、HOME、凭据访问权限和握手中公布的认证方式。更换 HOME 的隔离测试可能需要重新认证。详见[官方 ACP 认证说明](https://antigravity.google/docs/ide/extensions/acp/)。
+- 用 `agy usage --json` 查询各分组和时间窗口的额度。某一窗口为零不代表所有分组耗尽。成功建立会话只验证了启动与会话创建，无法证明特定模型可用。不要在日志中保存完整账户信息。
+
+## 统一的多会话接口
+
+新调用方使用 [runtime::SessionGroup](../src/adapters/runtime/group.rs)。启用 `runtimes` 后，可直接从 `adapters::runtime` 导入 [ACP v1 SDK 类型](https://docs.rs/agent-client-protocol/5.9.0/agent_client_protocol/v1/schema/)。一个组绑定同一个 CLI、账户和工作区。`Launch::sessions` 只校验路径和创建句柄，首次打开会话时才启动常驻进程。运行[双会话示例](../examples/sessions.rs)可验证新建和释放，不会提交模型提示。
+
+```rust
+use acp_client::{Error, adapters::runtime::*};
+use std::path::Path;
+
+async fn compare(agent: &'static Runtime, exe: &Path, cwd: &Path) -> Result<(), Error> {
+    let mut group = Launch::new(agent, exe).sessions(cwd)?;
+    group.on_update(|note| {
+        // 按 note.session_id 分发 note.update，回调不要阻塞。
+        let _ = (note.session_id, note.update);
+    });
+    let result = async {
+        let a = group.new_session(NewSessionRequest::new(cwd)).await?.session_id;
+        let b = group.new_session(NewSessionRequest::new(cwd)).await?.session_id;
+        let [left, right] = group.prompt_many([
+            PromptRequest::new(a, vec!["检查已有测试".into()]),
+            PromptRequest::new(b, vec!["列出模块职责".into()]),
+        ]).await?;
+        println!("{:?} {:?}", left?.stop_reason, right?.stop_reason);
+        Ok::<_, Error>(())
+    }.await;
+    let closed = group.disconnect().await;
+    result.and(closed)
+}
+```
+
+| 操作 | 标准 ACP | Codex App Server | Claude Code 和 Pi |
+| --- | --- | --- | --- |
+| `new_session` | `session/new` | `thread/start` | 每个会话启动一个原生进程 |
+| `resume_session` | 仅调用已声明的 `session/resume` | `thread/resume` | 通过原生参数指定会话 UUID |
+| `load_session` | 仅调用已声明的 `session/load` | 不支持 | 不支持 |
+| `list_sessions` | 保留 SDK 结果和元数据 | 将 `thread/list` 转为 `SessionInfo` | 不支持 |
+| `prompt` | `session/prompt` | `turn/start` | stream-json 或 JSONL RPC |
+| `close_session` | 需要 `sessionCapabilities.close` | `thread/unsubscribe` | 不支持远端关闭 |
+| `release` | 移除本地订阅 | 取消有效线程订阅 | 停止单个进程 |
+
+- `agent_capabilities()` 对 ACP 返回原始握手能力，首次握手前返回 `None`。原生协议只映射可确认的能力。具体模型仍可能限制输入类型。选择恢复方式时分别检查 `session_capabilities.resume` 和 `load_session`。两种恢复都不会自行替换成新会话。
+- `session_ids()` 列出本地绑定的会话。`list_sessions(ListSessionsRequest::new())` 分页查询工作区内持久化会话。已打开组会复用连接，首次打开前使用临时连接。Codex 支持分别列出活跃或已归档的记录。
+- `prompt_many` 是本库的并发方法。每个元素仍是一次独立的 `session/prompt`，不增加协议方法。传入固定长度数组，结果按输入顺序返回。重复 ID、未知目标或请求格式错误会在发送前拒绝。连接故障可能影响整组，单轮错误保留在相应结果中。
+- 先取得 `let cancel = group.cancellation();`，在另一个任务或通知回调中调用 `cancel.cancel(CancelNotification::new(id))?`。返回 `true` 表示信号已送达，仍需等待对应的 `PromptResponse`。没有正在运行的轮次时返回 `false`。Claude 和 Pi 中断后要释放原进程再严格恢复。
+- `on_update` 统一接收 SDK 流式通知。`subscribe(&id)` 只观察单个会话的活动，`children(&id)` 查询已观察到的子智能体。共享组通过 `disconnect` 统一清理，不自动归档、删除或重发。
+- 需要审批和工具配置时，在首次打开前使用 `with_acp_services`、`with_codex_config` 或 `with_native_tools` 创建每个会话自己的回调。MCP 描述只通过 SDK 请求传入，不能同时放入宿主配置。额外目录、系统提示与初始配置项依赖 ACP 握手。原生协议拒绝无法映射的字段。
+- ACP 的打开、列表、关闭和正常提问响应保留可用的 `_meta`。当前 SDK 的有序提问入口只接收内容块。提问和取消的请求级 `_meta` 会返回配置错误。原生协议也拒绝无法传递的请求元数据。
+
+[统一入口测试](../tests/runtime_group.rs)在八个受控入口验证同一套 SDK 请求。更底层的接口见下文。
+
+## 单个 ACP 进程管理多个会话
+
+用 `Launch::connect_acp` 取得标准连接，保存首个 `opened().id` 后调用 `into_sessions()`。组内 `open` 复用工作区与握手，另行传入每个会话的权限、时限、MCP 描述和表单处理器。启用了宿主服务时，用 `open_with_services` 传入能力与握手相同的回调。认证与提供商配置只能在初始连接时指定。
+
+[双会话示例](../examples/sessions.rs)创建两个真实会话，不发送模型提示。对端声明支持 `session/close` 时逐个关闭两者，随后等待进程退出。CLI 仍可能保存空会话记录。
+
+```sh
+cargo run --locked --features runtimes --example sessions -- agy /absolute/path/to/agy
+cargo run --locked --features runtimes --example sessions -- opencode /absolute/path/to/opencode
+```
+
+已有两个远端 ID 时可以并发执行以下操作。每个会话同一时间只允许一轮，宿主应确保该版本 CLI 支持并发提问。实机验证范围见下表。
+
+```rust
+group.run_many([&first.id, &second.id], async |[a, b]| {
+    let (left, right) = tokio::join!(
+        a.prompt("分析现有测试", |_| {}),
+        b.prompt("列出模块职责", |_| {}),
+    );
+    Ok((left?, right?))
+}).await?;
+```
+
+同组共享账户、额度和进程权限，只适用于同一信任范围。需要不同身份、工作区或依赖无会话 ID 的厂商交互时，使用独立连接。单个会话用 `run(id, ...)`。调用 `release(id)` 仅移除本地订阅，远端关闭需先在 `run` 内调用 `chat.close()`。成功和失败路径都应等待 `group.disconnect().await`。
+
+## Codex 原生多线程与子智能体
+
+`Launch::connect_codex` 或 `codex::Conversation::open` 打开首个线程。记下 `opened().id`，再通过 `into_threads()?` 复用已完成初始化的 [App Server](https://developers.openai.com/codex/app-server/)。同组的工作区、用户身份、可执行程序和实验能力由首次连接决定。每个新线程都要提供自己的 `codex::Config`，包括相同的程序路径。模型、工具要求、审核回调和轮次时限按线程维护。
+
+```sh
+cargo run --locked --features runtimes --example sessions -- codex /absolute/path/to/codex
+```
+
+[示例](../examples/sessions.rs)只创建两个线程并取消订阅，无模型提示。用 `group.open(config, OpenMode::RestoreOnly(id))` 严格恢复，用 `run_many` 并发提交不同线程的操作。用 `group.release(id).await` 取消正常线程的订阅并移除本地记录，历史仍由 Codex 保存。结束时始终等待 `group.disconnect().await`。
+
+收到取消信号时使用 `prompt_until` 并等待中断确认。直接丢弃进行中的提问会使该线程失效，无法确认远端是否停止。释放失效的线程只清理本地状态，其 ID 无法在同一个进程上重新绑定。共享模式下 MCP 检查失败会返回错误，宿主可在独立连接上严格恢复。客户端不会为了恢复一个线程而重启其他线程所在的进程。
+
+`runtime::Session::children()` 与两种 `Conversation::children()` 返回当前父会话最近活动的至多 256 个子会话，按最后活动时间从早到晚排列。快照包含 ID、最后已知状态及无状态更新次数。订阅 `SessionEvent::Child` 可接收后续变化。OpenCode、Antigravity 使用根会话 ID 关联。Codex 仅在发起线程匹配且 `spawnAgent` 报告了接收线程时建立关系，后续等待或消息操作只更新已知子线程。子智能体的提示和回答不会进入父会话正文，状态不授予控制权。当前没有自动接管、完整子会话历史或跨重启的子会话索引。
+
+## 使用 ACP 类型调用
+
+以下片段在持有 `runtime::Session` 的异步函数中使用。[可执行示例](../examples/runtime.rs)另支持通过 `ACP_EXAMPLE_MODEL` 显式选择模型。
+
+```rust
+use acp_client::{adapters::runtime::{PromptRequest, SessionUpdate}, prompt::ContentBlock};
+
+session.on_update(|notification| {
+    if let SessionUpdate::AgentMessageChunk(chunk) = notification.update
+        && let ContentBlock::Text(text) = chunk.content
+    {
+        print!("{}", text.text);
+    }
+});
+let request = PromptRequest::new(session.opened().id.clone(), vec!["你好".into()]);
+let reply = session.prompt_acp(request, std::future::pending()).await?;
+println!("{:?}", reply.stop_reason);
+```
+
+- `prompt_acp` 校验会话 ID。请求级 `_meta` 暂不支持。使用 `on_update` 接收正文、工具进度及可用的计划、命令、配置和上下文更新。工具事件保留关联 ID、名称、类别和状态，省略原始参数与结果。该回调同步执行，可能包含敏感信息。只关心进度时使用 `subscribe()`，慢订阅者可检测丢失的事件。
+- `PromptResponse.usage` 按本轮提供，用量缺失时保持未知。Codex 从已知基线计算差额，Claude 读取最终结果，Pi 汇总本轮各助手步骤。缓存和推理用量为分项，不重复相加。账户配额与上下文占用单独查询。
+- `controls()` 显示当前可调用的操作。原生 CLI 仍可能拒绝。用 `model_ids()`、`model()`、`select_model()` 和 `set_thinking()` 管理模型。Pi 使用 `provider/model`，Claude 的思考预算用十进制 token 数，Codex 切换模型使用对端公布的默认强度。命令名通过 `command_names()` 获取。标准 ACP 还可以在 `acp_mut().run` 中等待首份命令快照。
+- 统一入口保留 `acp_mut()` 和 `codex_mut()` 供高级操作使用。`Launch::list_sessions`、`fork`、`fork_at`、`rewind`、`archive`、`delete` 和 `close` 适用于支持相应操作的 ACP 与 Codex。ACP 使用实时游标，Codex 使用轮次 ID。回退只改变会话历史，外部操作仍然有效。回退后会清空本地 ACP 游标，等对端重新公布。
+
+| 直连协议 | 一轮消息的完成条件 | 专用操作与限制 |
+| --- | --- | --- |
+| ACP v1 | `session/prompt` 回执 | 能力由握手与后续更新共同决定。可选功能包括配额、提供商、会话选项、游标和回退。部分功能仍处于官方实验阶段 |
+| Codex App Server | 当前线程和轮次对应的 `turn/completed` | `turn/plan/updated` 转成 ACP 计划，默认优先级为中。支持轮中追加、压缩和历史查询。保留原生轮次 ID 时用 `prompt` |
+| Claude Code | 当前会话的顶层 `result` | 优先采用流式文本，缺少增量时使用完整消息。限长、拒答和达到轮次上限分别映射。忽略子任务正文 |
+| Pi RPC | `prompt` 被接受且收到 `agent_settled`，或命令已由 CLI 处理 | `agent_end` 可能早于重试。支持 `steer`、`compact` 和思考等级，按请求 ID 关联回执 |
+
+`prompt_steerable` 在 Codex 和 Pi 上复用 `codex::steering()` 创建的单轮通道。压缩在 Pi 和 Codex 上走专用方法。OpenCode、Antigravity 和 Claude 仅当命令目录包含 `compact` 时提交 `/compact`，命令正常结束无法证明压缩质量。
+
+## 方言与宿主能力
+
+- [协议核对表](protocol-matrix.md)列出当前 SDK 的请求与通知。`ClientServices::on_notice` 显式声明标准会话提示能力，在活动轮次交付非阻塞回调。提示不会进入助手正文。
+- `Conversation::auth_snapshot()` 和 `quota_snapshot()` 读取本连接收到的最新整份推送，尚未收到时返回 `None`。`AccountChanged` 和 `RateLimitsChanged` 只提示变化。重复快照不重复通知，空配额快照会替换旧值。只有驱动连接时才能接收新消息。已接受的 URL 交互完成后可通过 `SessionEvent::ElicitationComplete` 取得 ID。
+
+- OpenCode 握手请求子会话通知，解析重试、压缩和命令退出码。Antigravity 支持配额、认证、子会话状态和交互警告。子会话只发布状态或活动提示，正文不并入主会话。
+- Cursor 的 `cursor/ask_question` 交给 `ClientServices::cursor_questions` 处理。`cursor/create_plan` 使用独立的 `ClientServices::cursor_plan` 审批回调，即使启用自动工具权限也要求宿主明确同意。校验问题和选项的唯一性、多选限制及答案归属。缺少回调时取消。Cursor 和 Antigravity 包装成权限请求的提问也不会自动批准。Copilot 解析 `shell_exit`，DeepSeek 区分常见的认证错误。
+- `ClientServices` 默认关闭文件与终端服务。可分别注册读写回调。终端的创建、输出、终止、等待和释放必须一起提供。宿主负责验证路径、终端归属、授权、输出限额和断开清理。回调仅在活动轮次运行。测试使用内存数据。
+- `with_provider` 和 `disable_provider` 代表一次明确的提供商操作，在同一连接打开会话前校验目录和协议。后一次设置覆盖前一次。禁用必需提供商会被拒绝。提供商请求可能含敏感请求头，宿主应审核目标并避免记录。
+
+## 支持矩阵
+
+“受控测试”使用仓库内的脚本化进程验证启动配置、消息往返和恢复。“新建”表示在 Linux 上启动实际程序并打开了会话。“多轮恢复”还用本地模拟模型检查了前两轮输出及重启后的第三轮历史。本轮联调使用临时 HOME、临时工作目录和隔离配置。需要认证表示建会话未完成。未验证真实付费账户、厂商配额或所有版本。
+
+| ID | CLI 命令 | 本次验证 |
+| --- | --- | --- |
+| `codex-native` | `codex app-server --listen stdio://` | 0.178.0 同一进程新建两个线程，连接本地模拟 Responses 服务并发提问，核对各自回复后确认取消订阅，既有多轮记录见[迁移清单](migration.md) |
+| `claude-native` | `claude` 的双向 stream-json | 真实 CLI 连接本地模拟模型，重启后第三轮保留前两轮历史 |
+| `copilot` | [`copilot --acp --stdio`](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) | 本机 1.0.114 返回需要认证，另有受控测试 |
+| `opencode` | `opencode acp` | 2.5.1 同一连接新建两个会话并确认关闭，既有多轮记录见[迁移清单](migration.md) |
+| `cursor-cli` | [`agent acp`](https://forum.cursor.com/t/cursor-is-now-available-in-jetbrains-ides/153584) | 受控测试，本机未找到独立 CLI |
+| `deepseek` | `dsh --profile acp` | 新建，0.2.2-rc.5，占位密钥 |
+| `antigravity-cli` | `agy acp` | 1.6.1 当前用户登录有效，同一连接新建两个会话并确认关闭。空白 HOME 需要认证 |
+| `pi-native` | `pi --mode rpc` | 真实 CLI 1.8.0 连接本地模拟模型，重启后第三轮保留前两轮历史 |
+
+短名 `codex`、`claude`、`pi`、`agy`、`cursor` 分别指向 `codex-native`、`claude-native`、`pi-native`、`antigravity-cli`、`cursor-cli`。`codex-app-server` 和 `claude-stream-json` 也可用。`agy` 始终使用官方 `agy acp`。从旧版迁移时，请同时更换 `claude`、`agy` 的可执行路径，重新核对会话归属，避免将旧协议的 ID 传给新入口。
+
+OpenCode V1 和 V2 共用 `opencode`。旧配置中的 `opencode-v2` 请改为 `opencode`，保留原可执行文件路径。实际版本由路径决定，功能以 ACP 握手和会话响应为准。跨大版本切换前参见[官方迁移说明](https://opencode.ai/docs/migrate-v1/)。
+
+## 会话与限制
+
+本文的支持范围以当前适配器为准。Claude 和 Pi 的原生能力、进程选择与工具授权边界见[绑定规范](bindings.md#claude-和-pi-的具体边界)。
+
+- 持久化 ID 时绑定用户、工作目录、运行时和配置。恢复时选 `OpenMode::RestoreOnly`。Claude 和 Pi 只接受完整 UUID。Claude CLI 用 `--session-id` / `--resume` 指定 ID，初始化回复可能不带 ID，后续校验消息和最终结果。Pi 通过 `get_state` 检查实际 ID。
+- Claude 和 Pi 支持串行文本与 Base64 图片，模型需支持图片。Pi 要求非空文本在所有图片之前。音频、资源链接和内嵌资源在这两个协议上会明确报错。默认关闭工具，Claude 限制 MCP，Pi 禁用扩展、MCP 和项目本地授权。通过 `Launch::open_native` 和 `NativeTools::new` 显式列出允许 CLI 使用的内置工具。Claude 的 `with_claude_reviewer` 只处理 CLI 实际发来的 `can_use_tool`，不修改原始参数。CLI 自身策略可能直接放行。Pi 只能配置工具清单，不能逐次审批。此配置不提供操作系统级隔离。Pi 需要支持 `prompt` 的 `disposition` 和 `agent_settled`，避免把自动重试前的 `agent_end` 当作最终完成。
+- Claude 和 Pi 发送前取消返回 `Cancelled`。写入完整请求后，Claude 发 `interrupt`，Pi 发 `abort`。控制回执和最终停止事件均确认时返回 `Cancelled`，否则返回 `CancelUnconfirmed`。发送后取消均丢弃该进程。`prompt_acp` 将明确取消转成 `StopReason::Cancelled`。超时、超限、断线和协议错误都会丢弃进程，调用方应核对远端结果，不能自动重发。标准 ACP 和 Codex 保留原先的协作取消行为。
+- CLI 的安装、版本选择和登录由宿主负责。切换 CLI 版本时，请使用指定版本的绝对路径。
+
+## 离线回归
+
+```sh
+cargo test --locked --all-features --test runtimes
+```

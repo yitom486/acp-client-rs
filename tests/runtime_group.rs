@@ -1,0 +1,323 @@
+#![cfg(all(feature = "test-agent", feature = "runtimes"))]
+use acp_client::{Error, adapters::runtime::*};
+use agent_client_protocol::v1::schema::ContentBlock;
+use std::{
+    fs,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tempfile::tempdir;
+
+fn group(name: &str, dir: &Path) -> SessionGroup<'static> {
+    fs::write(dir.join("group"), "").unwrap();
+    fs::write(dir.join("mode"), "group").unwrap();
+    fs::write(dir.join("confirm"), "").unwrap();
+    let exe = if name == "codex" {
+        env!("CARGO_BIN_EXE_codex-test-server")
+    } else {
+        env!("CARGO_BIN_EXE_runtime-test-agent")
+    };
+    let mut launch = Launch::new(lookup(name).unwrap(), Path::new(exe));
+    launch.limits.turn = Duration::from_secs(3);
+    launch.sessions(dir).unwrap()
+}
+
+fn prompt(id: &SessionId, text: &str) -> PromptRequest {
+    PromptRequest::new(id.clone(), vec![text.to_owned().into()])
+}
+
+#[tokio::test]
+async fn identical_sdk_interface_across_all_builtin_agents() {
+    for agent in BUILTINS {
+        let dir = tempdir().unwrap();
+        let name = if agent.protocol == Protocol::Codex {
+            "codex"
+        } else {
+            agent.id
+        };
+        let mut g = group(name, dir.path());
+        let a = g
+            .new_session(NewSessionRequest::new(dir.path()))
+            .await
+            .unwrap()
+            .session_id;
+        let b = g
+            .new_session(NewSessionRequest::new(dir.path()))
+            .await
+            .unwrap()
+            .session_id;
+        assert_ne!(a, b);
+        let caps = g.agent_capabilities().unwrap();
+        assert_eq!(
+            caps.session_capabilities.close.is_some(),
+            g.controls(&a).unwrap().close
+        );
+        let page = g.list_sessions(ListSessionsRequest::new()).await;
+        if caps.session_capabilities.list.is_some() {
+            let page = page.unwrap();
+            assert_eq!(page.next_cursor.as_deref(), Some("page2"));
+            assert_eq!(page.sessions[0].session_id.to_string(), "persisted");
+            if agent.protocol == Protocol::Acp {
+                assert_eq!(page.sessions[0].meta.as_ref().unwrap()["kept"], true);
+            }
+        } else {
+            assert_eq!(page.unwrap_err(), Error::MethodNotFound);
+        }
+        assert_eq!(g.session_ids(), [a.clone(), b.clone()]);
+        let updates = Arc::new(Mutex::new(Vec::new()));
+        let sink = updates.clone();
+        g.on_update(move |note| {
+            if let SessionUpdate::AgentMessageChunk(c) = note.update
+                && let ContentBlock::Text(t) = c.content
+            {
+                sink.lock().unwrap().push((note.session_id, t.text));
+            }
+        });
+        assert_eq!(
+            g.prompt_many([prompt(&a, "duplicate"), prompt(&a, "again")])
+                .await
+                .unwrap_err(),
+            Error::SessionAlreadyOpen
+        );
+        let unknown = SessionId::new("unknown");
+        assert_eq!(
+            g.prompt_many([prompt(&b, "ignored"), prompt(&unknown, "missing")])
+                .await
+                .unwrap_err(),
+            Error::ResourceNotFound
+        );
+        assert!(updates.lock().unwrap().is_empty());
+        let [rb, ra] = g
+            .prompt_many([prompt(&b, "second"), prompt(&a, "first")])
+            .await
+            .unwrap();
+        for reply in [ra.unwrap(), rb.unwrap()] {
+            if matches!(agent.protocol, Protocol::Claude | Protocol::Pi) {
+                assert_eq!(reply.stop_reason, StopReason::MaxTokens);
+                assert!(reply.usage.is_some());
+            } else {
+                assert_eq!(reply.stop_reason, StopReason::EndTurn);
+            }
+        }
+        let data = updates.lock().unwrap().clone();
+        assert_eq!(data.len(), 2, "{name}");
+        for (id, text) in [(&a, "first"), (&b, "second")] {
+            let text = if name == "codex" {
+                id.to_string()
+            } else {
+                text.to_owned()
+            };
+            assert!(data.contains(&(id.clone(), text)), "{name}");
+        }
+        if g.controls(&a).unwrap().close {
+            g.close_session(CloseSessionRequest::new(a.clone()))
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(
+                g.close_session(CloseSessionRequest::new(a.clone()))
+                    .await
+                    .unwrap_err(),
+                Error::MethodNotFound
+            );
+            g.release(&a).await.unwrap();
+        }
+        assert_eq!(g.session_ids(), std::slice::from_ref(&b));
+        g.prompt(prompt(&b, "still-live")).await.unwrap();
+        if agent.protocol == Protocol::Acp {
+            assert_eq!(
+                g.resume_session(ResumeSessionRequest::new(a.clone(), dir.path()))
+                    .await
+                    .unwrap_err(),
+                Error::RestoreUnsupported
+            );
+            g.load_session(LoadSessionRequest::new(a.clone(), dir.path()))
+                .await
+                .unwrap();
+        } else {
+            assert_eq!(
+                g.load_session(LoadSessionRequest::new(a.clone(), dir.path()))
+                    .await
+                    .unwrap_err(),
+                Error::MethodNotFound
+            );
+            g.resume_session(ResumeSessionRequest::new(a.clone(), dir.path()))
+                .await
+                .unwrap();
+        }
+        g.prompt(prompt(&a, "restored")).await.unwrap();
+        g.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sdk_cancellation_is_scoped_and_does_not_affect_the_next_prompt() {
+    for name in ["opencode", "codex", "pi", "claude"] {
+        let tmp = tempdir().unwrap();
+        let mut g = group(name, tmp.path());
+        let a = g
+            .new_session(NewSessionRequest::new(tmp.path()))
+            .await
+            .unwrap()
+            .session_id;
+        let b = g
+            .new_session(NewSessionRequest::new(tmp.path()))
+            .await
+            .unwrap()
+            .session_id;
+        let handle = g.cancellation();
+        let target = a.clone();
+        assert!(!handle.cancel(CancelNotification::new(a.clone())).unwrap());
+        g.on_update(move |notification| {
+            if notification.session_id == target
+                && matches!(notification.update, SessionUpdate::AgentMessageChunk(_))
+            {
+                assert!(
+                    handle
+                        .cancel(CancelNotification::new(target.clone()))
+                        .unwrap()
+                );
+                assert!(
+                    !handle
+                        .cancel(CancelNotification::new(target.clone()))
+                        .unwrap()
+                );
+            }
+        });
+        let [left, right] = g
+            .prompt_many([prompt(&a, "hold"), prompt(&b, "continue")])
+            .await
+            .unwrap();
+        assert_eq!(left.unwrap().stop_reason, StopReason::Cancelled, "{name}");
+        assert_ne!(right.unwrap().stop_reason, StopReason::Cancelled);
+        g.prompt(prompt(&b, "next")).await.unwrap();
+        g.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn acp_session_snapshots_metadata_and_workspace_are_preserved() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path();
+    let mut g = group("opencode", cwd);
+    let tag = serde_json::Map::from_iter([("test".to_owned(), serde_json::json!("echo"))]);
+    assert_eq!(
+        g.new_session(NewSessionRequest::new(cwd.join("other")))
+            .await
+            .unwrap_err(),
+        Error::Configuration
+    );
+    assert_eq!(
+        g.new_session(NewSessionRequest::new(cwd).additional_directories(vec![cwd.to_owned()]))
+            .await
+            .unwrap_err(),
+        Error::MethodNotFound
+    );
+    let r = g
+        .new_session(NewSessionRequest::new(cwd).meta(tag.clone()))
+        .await
+        .unwrap();
+    assert_eq!(r.meta.as_ref(), Some(&tag));
+    assert_eq!(r.config_options.unwrap().len(), 1);
+    let id = r.session_id;
+    let reply = g.prompt(prompt(&id, "child")).await.unwrap();
+    assert_eq!(reply.meta.unwrap()["scope"], "turn");
+    assert_eq!(g.children(&id).unwrap()[0].id, "worker");
+    assert_eq!(
+        g.prompt(prompt(&id, "unused").meta(tag.clone()))
+            .await
+            .unwrap_err(),
+        Error::Configuration
+    );
+    let closed = g
+        .close_session(CloseSessionRequest::new(id.clone()).meta(tag.clone()))
+        .await
+        .unwrap();
+    assert_eq!(closed.meta.as_ref(), Some(&tag));
+    let restored = g
+        .load_session(LoadSessionRequest::new(id.clone(), cwd).meta(tag.clone()))
+        .await
+        .unwrap();
+    assert_eq!(restored.meta.as_ref(), Some(&tag));
+    assert!(g.children(&id).unwrap().is_empty());
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn listing_without_opening_does_not_create_an_empty_session() {
+    for agent in ["opencode", "codex"] {
+        let tmp = tempdir().unwrap();
+        let mut g = group(agent, tmp.path());
+        assert_eq!(
+            g.list_sessions(ListSessionsRequest::new().cwd(tmp.path().join("elsewhere")))
+                .await
+                .unwrap_err(),
+            Error::Configuration
+        );
+        let response = g.list_sessions(ListSessionsRequest::new()).await.unwrap();
+        assert_eq!(response.sessions[0].title.as_deref(), Some("saved"));
+        assert!(g.session_ids().is_empty());
+        if agent == "codex" {
+            let trace = fs::read_to_string(tmp.path().join("log")).unwrap();
+            assert!(!trace.contains("thread/start"));
+        }
+        g.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn malformed_pi_turn_does_not_discard_the_other_result() {
+    let tmp = tempdir().unwrap();
+    let mut g = group("pi", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let [bad, ok] = g
+        .prompt_many([prompt(&a, "wrong"), prompt(&b, "fine")])
+        .await
+        .unwrap();
+    assert!(bad.is_err());
+    assert_eq!(ok.unwrap().stop_reason, StopReason::MaxTokens);
+    g.prompt(prompt(&b, "again")).await.unwrap();
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn initial_option_and_system_prompt_require_advertised_capabilities() {
+    use agent_client_protocol::v1::schema::{
+        InitialSessionConfigOption, SessionConfigOptionValue, SystemPrompt, SystemPromptMode,
+    };
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path();
+    let mut g = group("opencode", cwd);
+    let id = g
+        .new_session(NewSessionRequest::new(cwd))
+        .await
+        .unwrap()
+        .session_id;
+    let system = SystemPrompt::new(vec!["instructions".into()]).mode(SystemPromptMode::Override);
+    assert_eq!(
+        g.new_session(NewSessionRequest::new(cwd).system_prompt(system))
+            .await
+            .unwrap_err(),
+        Error::MethodNotFound
+    );
+    let option =
+        InitialSessionConfigOption::new("llm", SessionConfigOptionValue::value_id("a".to_owned()));
+    assert_eq!(
+        g.new_session(NewSessionRequest::new(cwd).config_options(vec![option.clone(), option]))
+            .await
+            .unwrap_err(),
+        Error::Configuration
+    );
+    assert_eq!(g.session_ids(), [id]);
+    g.disconnect().await.unwrap();
+}

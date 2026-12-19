@@ -53,6 +53,9 @@ pub enum Error {
     /// A provider returned a different session on restore.
     #[error("the returned session does not match the requested session")]
     SessionMismatch,
+    /// This connection already has a route for the requested session.
+    #[error("session already attached")]
+    SessionAlreadyOpen,
     /// The negotiated protocol is incompatible.
     #[error("unsupported protocol version")]
     ProtocolVersion,

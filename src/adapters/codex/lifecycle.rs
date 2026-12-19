@@ -15,15 +15,25 @@ pub async fn list_sessions(
     cursor: Option<&str>,
 ) -> Result<SessionPage, Error> {
     sessions::validate(cwd, cursor)?;
+    inspect(config, cwd, async |wire, _| {
+        list_on(wire, cwd, archived, cursor).await
+    })
+    .await
+}
+
+pub(super) async fn list_on(
+    wire: &mut Wire,
+    cwd: &Path,
+    archived: bool,
+    cursor: Option<&str>,
+) -> Result<SessionPage, Error> {
     let path = cwd.to_str().ok_or(Error::Configuration)?;
-    let page = inspect(config, cwd, async |wire, _| {
-        wire.rpc(
+    let page = wire
+        .rpc(
             "thread/list",
             json!({"cwd":path,"archived":archived,"cursor":cursor,"limit":50}),
         )
-        .await
-    })
-    .await?;
+        .await?;
     let mut sessions = vec![];
     for row in page["data"].as_array().ok_or(Error::InvalidResponse)? {
         if Path::new(string(&row["cwd"])?) != cwd {
@@ -43,11 +53,15 @@ pub async fn list_sessions(
         Value::Null => None,
         v => Some(string(v)?.to_string()),
     };
-    SessionPage {
+    sessions::validate_page(
+        sessions.iter().map(|s| s.id.as_str()),
+        next_cursor.as_deref(),
+        cursor,
+    )?;
+    Ok(SessionPage {
         sessions,
         next_cursor,
-    }
-    .checked(cursor)
+    })
 }
 
 impl Conversation {
@@ -114,6 +128,7 @@ impl Conversation {
         {
             return Err(Error::InvalidResponse);
         }
+        self.ended = true;
         closed
     }
 

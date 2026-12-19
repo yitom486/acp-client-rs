@@ -1,0 +1,63 @@
+# 宿主、客户端与工具的绑定规范
+
+换智能体时先看它提供的协议。换客户端时检查应用依赖的 Rust 接口。换工具时检查工具由谁执行、谁授权。这三项可以分别选择。
+
+## 哪些接口可以替换
+
+| 接入位置 | 当前约定 | 更换实现时要做什么 |
+| --- | --- | --- |
+| 宿主与标准 ACP 智能体 | [ACP v1](https://agentclientprotocol.com/protocol/v1/schema) 的请求、响应、通知和能力协商 | 可用另一套兼容客户端。重新握手，按实际声明选择操作，单独核对不稳定方法和厂商扩展 |
+| 宿主与 Codex、Claude Code、Pi | 直连 App Server、stream-json、JSONL RPC。由本库在进程内映射为 ACP 类型 | 换库时确认它支持相应的原生协议和所需语义。仅支持 ACP 的客户端无法直接与这三个原生入口通信 |
+| 应用与本库 | [Cargo.toml](../Cargo.toml) 直接依赖官方 Rust SDK `agent-client-protocol = "=5.9.0"`。统一入口使用它的 v1 类型 | 调用 `Launch`、`SessionGroup`、`prompt_many`、`release` 或匹配本库 `Error` 的代码需要适配。这些 Rust 接口不属于 ACP 协议 |
+| 智能体与独立工具服务 | [MCP 工具规范](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) 定义工具发现和调用 | 其他兼容的 MCP 客户端也可连接同一服务。核对传输、认证、工具参数和授权范围 |
+
+本库独立于 TS 版 `@yitom/acp-client`。两者没有运行时依赖关系，也不共享二进制接口。目前本库仅提供 Rust API，没有 Node 或 Python 绑定。
+
+## 宿主怎样选客户端
+
+- **想保留替换整套客户端的能力**，把客户端类型、错误和回调留在宿主的接入模块。已有调度或工作流接口时，直接实现这些接口。只用标准 ACP 的宿主也可直接使用官方 SDK，自行负责进程、审批、超时和清理。
+- **只想复用本库的打开策略**，为已连接的后端实现 [`SessionBackend`](../src/ports.rs)。`capabilities()` 返回当前连接的恢复能力。`execute(cwd, request)` 每次执行一次 `New`、`Resume` 或 `Load`，返回实际会话 ID。[策略层](../src/application.rs)负责选择方法和核对 ID。这个接口只覆盖打开会话，无法把任意后端注册进 [`SessionGroup`](../src/adapters/runtime/group.rs) 或自动获得流式对话和取消。
+- **只想更换内置 CLI**，用 `lookup` 和经过核准的绝对路径构造 `Launch`，按[运行时支持矩阵](runtimes.md)检查所需能力。各入口在同一 crate 内直接启动 CLI，无需额外的协议转换进程。
+
+### 下游实例
+
+以下是本地工作树核对结果，具体应用以各自的依赖清单和锁文件为准。
+
+| 项目 | 实际依赖与替换位置 |
+| --- | --- |
+| [AgentPools](https://github.com/yitom486/agentpools/blob/932d235/src/backend.rs) | 核心通过 `AgentBackend` 和 `AgentSession` 管理工作进程和租约，可由宿主接入其他客户端 |
+| [TurnForge](https://github.com/yitom486/turnforge/blob/1051d50/src/ports/runtime.rs) | 核心通过 `Runtime` 和 `Session` 调用执行端。可选的 `acp-runtime` 使用 `agentpools-acp-engine`。两者都不要求直接依赖本库 |
+| [ForgeDesk](https://github.com/yitom486/forge-desk) | 本地清单固定本库 Git 提交 `29ad5a2`，启用 `codex` 和 `stdio`。接入代码直接使用本库的连接、错误和工具事件。要启用本次统一入口，需更新依赖、启用 `runtimes` 并迁移调用点 |
+
+[下游联测](../scripts/downstream.rs)展示宿主如何组合三个库。联测通过只说明该组合在测试场景下可用，不能据此判断应用已经升级。
+
+## 会话与授权怎样绑定
+
+以下约定供宿主接入或更换客户端时使用。业务身份和授权由宿主维护，ACP 不规定应用数据库的结构。
+
+1. **确定归属**。由宿主从可信上下文取得工作区、用户、频道和会话名。另行记录运行时、原生协议、绝对工作目录和区分账户与会话存储的非敏感配置标识。不要让模型指定用户身份，也不要把密钥或完整环境写入标识。
+2. **绑定真实会话**。新建成功后保存上述范围与实际返回的会话 ID。恢复前核对范围。单会话入口用 `OpenMode::RestoreOnly`，组入口明确选 `resume_session` 或 `load_session`。恢复失败或 ID 不符时停止发送。换客户端后，只有确认仍指向同一原生会话存储且能严格恢复时才沿用旧 ID。
+3. **区分轮次和工具调用**。按会话和当前轮次路由更新、取消与审批。工具调用 ID 只用来关联事件。授权还要核对当前服务配置、实际发现的工具、精确工具名、参数和用户权限。服务端仍应校验调用凭据。服务被替换或凭据变化时重新确认授权。
+4. **确认结束**。取消信号送达后继续等待最终结果。超时、断线或取消未确认时保留结果未知的状态，避免自动重发。释放本地资源与远端关闭、归档、删除分别处理。
+
+例如，[审批联测](../scripts/approvals.rs)给用户的阅读专题授予 `math` 服务的 `add` 工具权限。切换到同名主聊、另一位用户或写作专题时，`Key` 随之改变，原来的授权不会自动生效。
+
+## 三种工具入口
+
+| 入口 | 谁执行 | 本库如何接入 |
+| --- | --- | --- |
+| 外部 MCP 服务 | 独立服务 | 统一入口在打开会话的 SDK 请求中传 `mcp_servers`，避免在回调配置中重复填写。标准 ACP 按协商结果接入，Codex 支持 stdio 和 HTTP。会话打开成功不代表 `tools/list` 发现了工具，也不代表有权执行 `tools/call` |
+| ACP 文件与终端服务 | 宿主 | 通过 [`ClientServices`](../src/adapters/stdio/services.rs) 显式提供并声明能力。更换客户端时重新注册和限制访问范围 |
+| Claude Code、Pi 内置工具 | 各自的 CLI | [`NativeTools`](../src/adapters/runtime/tools.rs) 默认关闭，按名称开启。Claude 仅能审核 CLI 实际发来的 `can_use_tool`。当前 Pi 接入只支持工具清单。要求每次经宿主审批的操作不能仅靠这份清单放行 |
+
+### Claude 和 Pi 的具体边界
+
+[Claude Code CLI](https://code.claude.com/docs/en/cli-reference) 可按 ID 恢复会话。[Pi RPC](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md) 提供 `new_session` 和按文件切换的 `switch_session`。切换当前会话与同时路由多个会话的请求、通知和取消属于不同操作。
+
+当前实现选择每个会话独立进程，允许不同会话并发。两者均支持新建、按完整 UUID 恢复、提问和取消。发送后取消会丢弃该进程，继续前需释放并严格恢复。统一入口尚未提供这两个后端的远端列表、历史加载或远端关闭，传入非空 MCP 服务列表会返回 `UnsupportedMcp`。这些是当前接入范围，不能据此推断 CLI 的其他模式也缺少相关功能。
+
+## 替换客户端时的验收
+
+- 验证新建、恢复原 ID、错误 ID 拒绝发送，以及两个会话交错输出时只取消其中一个。参见[统一入口测试](../tests/runtime_group.rs)。
+- 验证工具发现、同名工具隔离、撤权后拒绝和断线后的清理。用应用自己的真实身份与服务配置复测，不能只看模拟测试。
+- 对照[协议方法表](protocol-matrix.md)记录缺失能力。遇到无法映射的输入或审批要求时明确报告，避免静默丢弃字段或扩大权限。发布与实际应用迁移另见[后续验收](parity.md#下一批验收)。

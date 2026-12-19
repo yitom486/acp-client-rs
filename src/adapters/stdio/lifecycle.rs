@@ -9,8 +9,9 @@ use crate::{
 use agent_client_protocol::{
     AcpAgent, Client,
     v1::schema::{
-        ArchiveSessionRequest, CloseSessionRequest, DeleteSessionRequest, ForkSessionRequest,
-        ListSessionsRequest, SessionArchiveFilter,
+        ArchiveSessionRequest, CloseSessionRequest, CloseSessionResponse, DeleteSessionRequest,
+        ForkSessionRequest, ListSessionsRequest, ListSessionsResponse, SessionArchiveFilter,
+        SessionStatus, SessionStatusRequest, SetSessionTitleRequest,
     },
 };
 use std::path::Path;
@@ -47,42 +48,39 @@ pub async fn list_sessions(
     cursor: Option<&str>,
     limits: Limits,
 ) -> Result<SessionPage, Error> {
-    sessions::validate(cwd, cursor)?;
+    let mut request = ListSessionsRequest::new()
+        .cwd(cwd.to_owned())
+        .cursor(cursor.map(str::to_owned));
+    if archived {
+        request = request.archived(SessionArchiveFilter::Only);
+    }
+    let page = list_page(agent, cwd, request, limits).await?;
+    Ok(SessionPage {
+        sessions: page
+            .sessions
+            .into_iter()
+            .map(|s| SessionSummary {
+                id: s.session_id.to_string(),
+                title: s.title,
+            })
+            .collect(),
+        next_cursor: page.next_cursor,
+    })
+}
+
+pub(crate) async fn list_page(
+    agent: AcpAgentConfig,
+    cwd: &Path,
+    request: ListSessionsRequest,
+    limits: Limits,
+) -> Result<ListSessionsResponse, Error> {
+    sessions::validate(cwd, request.cursor.as_deref())?;
     Client
         .v1()
         .connect_with(AcpAgent::new(agent), async move |cx| {
             let read = async {
-                let backend = AcpV1::initialize(cx.clone()).await?;
-                let caps = backend.session_capabilities();
-                if caps.list.is_none() || (archived && caps.archive.is_none()) {
-                    return Err(Error::MethodNotFound);
-                }
-                let mut request = ListSessionsRequest::new()
-                    .cwd(cwd.to_owned())
-                    .cursor(cursor.map(str::to_owned));
-                if archived {
-                    request = request.archived(SessionArchiveFilter::Only);
-                }
-                let page = cx
-                    .send_request(request)
-                    .block_task()
-                    .await
-                    .map_err(classify)?;
-                let mut sessions = Vec::new();
-                for s in page.sessions {
-                    if s.cwd != cwd || s.archived.is_some_and(|a| a != archived) {
-                        return Err(Error::InvalidResponse);
-                    }
-                    sessions.push(SessionSummary {
-                        id: s.session_id.to_string(),
-                        title: s.title,
-                    });
-                }
-                SessionPage {
-                    sessions,
-                    next_cursor: page.next_cursor,
-                }
-                .checked(cursor)
+                let backend = AcpV1::initialize(cx).await?;
+                backend.list_page(cwd, request).await
             };
             Ok(timeout(limits.setup, read)
                 .await
@@ -92,8 +90,52 @@ pub async fn list_sessions(
         .map_err(|_| Error::Disconnected)?
 }
 
+impl AcpV1 {
+    pub(super) async fn list_page(
+        &self,
+        cwd: &Path,
+        mut request: ListSessionsRequest,
+    ) -> Result<ListSessionsResponse, Error> {
+        let caps = self.session_capabilities();
+        let archived = match request.archived.as_ref() {
+            None | Some(SessionArchiveFilter::Exclude) => Some(false),
+            Some(SessionArchiveFilter::Only) => Some(true),
+            Some(SessionArchiveFilter::Include) => None,
+            _ => return Err(Error::Configuration),
+        };
+        if caps.list.is_none() || (archived != Some(false) && caps.archive.is_none()) {
+            return Err(Error::MethodNotFound);
+        }
+        if caps.archive.is_none() {
+            request.archived = None;
+        }
+        request.cwd = Some(cwd.to_owned());
+        let cursor = request.cursor.clone();
+        let page = self
+            .connection
+            .send_request(request)
+            .block_task()
+            .await
+            .map_err(classify)?;
+        if page.sessions.iter().any(|s| {
+            s.cwd != cwd
+                || s.archived
+                    .zip(archived)
+                    .is_some_and(|(actual, want)| actual != want)
+        }) {
+            return Err(Error::InvalidResponse);
+        }
+        sessions::validate_page(
+            page.sessions.iter().map(|s| s.session_id.0.as_ref()),
+            page.next_cursor.as_deref(),
+            cursor.as_deref(),
+        )?;
+        Ok(page)
+    }
+}
+
 enum End {
-    Close,
+    Close(CloseSessionRequest),
     Archive,
     Delete,
 }
@@ -105,13 +147,28 @@ impl Conversation {
     /// Fork at the tip with the same workspace and server descriptors. The parent stays active.
     /// Use the returned ID in a separate connection when the agent supports restoration.
     pub async fn fork(&mut self) -> Result<String, Error> {
+        self.branch(None).await
+    }
+    /// Fork from an explicitly advertised live cursor.
+    pub async fn fork_at(&mut self, id: &str) -> Result<String, Error> {
+        if !self.cursors().get(id).is_some_and(|c| c.fork) {
+            return Err(Error::Configuration);
+        }
+        self.branch(Some(id)).await
+    }
+    async fn branch(&mut self, cursor: Option<&str>) -> Result<String, Error> {
         if self.session_capabilities().fork.is_none() {
             return Err(Error::MethodNotFound);
         }
         let route = self.route.take().ok_or(Error::SessionClosed)?;
         let stream = &route.stream;
-        let request = ForkSessionRequest::new(stream.session_id().clone(), &self.cwd)
+        let mut request = ForkSessionRequest::new(stream.session_id().clone(), &self.cwd)
             .mcp_servers(self.backend.servers.clone());
+        if let Some(id) = cursor {
+            request = request.cursor_id(agent_client_protocol::v1::schema::CursorId::new(
+                id.to_owned(),
+            ));
+        }
         let result = timeout(
             self.limits.setup,
             stream.connection().send_request(request).block_task(),
@@ -135,22 +192,74 @@ impl Conversation {
         self.route = Some(route);
         Ok(id)
     }
+    /// Inspect advertised session status without changing the subscription.
+    pub async fn status(&self) -> Result<SessionStatus, Error> {
+        if self.session_capabilities().status.is_none() {
+            return Err(Error::MethodNotFound);
+        }
+        let stream = &self.route.as_ref().ok_or(Error::SessionClosed)?.stream;
+        let request = SessionStatusRequest::new(stream.session_id().clone());
+        let reply = timeout(
+            self.limits.setup,
+            stream.connection().send_request(request).block_task(),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)?
+        .map_err(classify)?;
+        Ok(reply.status)
+    }
+
+    /// Change the title and return the title actually stored by the peer.
+    pub async fn set_title(&mut self, title: &str) -> Result<String, Error> {
+        if self.session_capabilities().title.is_none() {
+            return Err(Error::MethodNotFound);
+        }
+        if title.trim().is_empty() {
+            return Err(Error::Configuration);
+        }
+        let route = self.route.take().ok_or(Error::SessionClosed)?;
+        let stream = &route.stream;
+        let request = SetSessionTitleRequest::new(stream.session_id().clone(), title);
+        let reply = timeout(
+            self.limits.setup,
+            stream.connection().send_request(request).block_task(),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)?
+        .map_err(classify)?;
+        if reply.title.trim().is_empty() {
+            return Err(Error::InvalidResponse);
+        }
+        self.route = Some(route);
+        Ok(reply.title)
+    }
     /// Ask the provider to release the current session without deleting it.
     pub async fn close(&mut self) -> Result<(), Error> {
-        self.end(End::Close).await
+        self.close_request(CloseSessionRequest::new(self.opened.id.clone()))
+            .await
+            .map(drop)
+    }
+    pub(crate) async fn close_request(
+        &mut self,
+        req: CloseSessionRequest,
+    ) -> Result<CloseSessionResponse, Error> {
+        if req.session_id.0.as_ref() != self.opened.id {
+            return Err(Error::SessionMismatch);
+        }
+        self.end(End::Close(req)).await
     }
     /// Explicitly archive the current session when supported.
     pub async fn archive(&mut self) -> Result<(), Error> {
-        self.end(End::Archive).await
+        self.end(End::Archive).await.map(drop)
     }
     /// Explicitly delete the current session. This may be irreversible.
     pub async fn delete(&mut self) -> Result<(), Error> {
-        self.end(End::Delete).await
+        self.end(End::Delete).await.map(drop)
     }
-    async fn end(&mut self, action: End) -> Result<(), Error> {
+    async fn end(&mut self, action: End) -> Result<CloseSessionResponse, Error> {
         let caps = self.session_capabilities();
         let supported = match action {
-            End::Close => caps.close.is_some(),
+            End::Close(_) => caps.close.is_some(),
             End::Archive => caps.archive.is_some(),
             End::Delete => caps.delete.is_some(),
         };
@@ -163,21 +272,17 @@ impl Conversation {
         let id = stream.session_id().clone();
         let result = timeout(self.limits.setup, async {
             match action {
-                End::Close => cx
-                    .send_request(CloseSessionRequest::new(id))
-                    .block_task()
-                    .await
-                    .map(|_| ()),
+                End::Close(req) => cx.send_request(req).block_task().await,
                 End::Archive => cx
                     .send_request(ArchiveSessionRequest::new(id))
                     .block_task()
                     .await
-                    .map(|_| ()),
+                    .map(|_| CloseSessionResponse::new()),
                 End::Delete => cx
                     .send_request(DeleteSessionRequest::new(id))
                     .block_task()
                     .await
-                    .map(|_| ()),
+                    .map(|_| CloseSessionResponse::new()),
             }
         })
         .await
@@ -186,6 +291,7 @@ impl Conversation {
         if sessions::refused(&result) {
             self.route = Some(route);
         }
+        self.ended_by_peer = result.is_ok();
         result
     }
 }

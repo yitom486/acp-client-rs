@@ -1,0 +1,516 @@
+//! CLI-native sessions. One process owns one session and one active turn.
+use super::{Launch, Protocol, claude, pi};
+use crate::{
+    Capabilities, Error, OpenMode, OpenedSession,
+    adapters::{
+        jsonl::Process,
+        limits::{Idle, Limits},
+    },
+    open_session,
+    ports::{Request, SessionBackend},
+};
+use crate::{adapters::events::Events, prompt::ContentBlock};
+use agent_client_protocol::v1::schema::{StopReason, Usage};
+use serde_json::{Value, json};
+use std::path::Path;
+use tokio::time::timeout;
+use uuid::Uuid;
+
+#[derive(Default)]
+pub(super) struct Settings {
+    pub tools: super::NativeTools,
+    pub commands: Vec<String>,
+    pub model: Option<String>,
+    pub models: Vec<String>,
+}
+
+struct Opening<'a> {
+    launch: Launch<'a>,
+    settings: Settings,
+    process: Option<Process>,
+}
+
+impl SessionBackend for Opening<'_> {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            resume: true,
+            load: false,
+        }
+    }
+
+    async fn execute(&mut self, cwd: &Path, request: Request<'_>) -> Result<String, Error> {
+        let resume = match request {
+            Request::New => None,
+            Request::Resume(id) => {
+                // Pi also accepts file names and ID prefixes. Never interpret a saved ID as either.
+                if Uuid::try_parse(id).is_err() || id.len() != 36 {
+                    return Err(Error::Configuration);
+                }
+                Some(id)
+            }
+            Request::Load(_) => return Err(Error::MethodNotFound),
+        };
+        let (process, id) = if self.launch.runtime.protocol == Protocol::Pi {
+            pi::open(self.launch.program, cwd, resume, &mut self.settings).await?
+        } else {
+            claude::open(self.launch.program, cwd, resume, &mut self.settings).await?
+        };
+        self.process = Some(process);
+        Ok(id)
+    }
+}
+
+pub(super) struct Chat {
+    pub opened: OpenedSession,
+    pub commands: Vec<String>,
+    tools: super::NativeTools,
+    process: Option<Process>,
+    pub pi: bool,
+    limits: Limits,
+    serial: u64,
+    pub events: Events,
+    pub usage: Option<Usage>,
+    pub reason: StopReason,
+    pub model: Option<String>,
+    pub models: Vec<String>,
+}
+
+impl Chat {
+    pub async fn open(
+        launch: Launch<'_>,
+        cwd: &Path,
+        mode: OpenMode<'_>,
+        tools: super::NativeTools,
+    ) -> Result<Self, Error> {
+        let pi = launch.runtime.protocol == Protocol::Pi;
+        let limits = launch.limits;
+        let mut backend = Opening {
+            launch,
+            settings: Settings {
+                tools,
+                ..Default::default()
+            },
+            process: None,
+        };
+        let opened = timeout(limits.setup, open_session(&mut backend, cwd, mode))
+            .await
+            .map_err(|_| Error::TimedOut)??;
+        Ok(Self {
+            opened,
+            process: backend.process,
+            pi,
+            limits,
+            serial: 0,
+            events: Events::default(),
+            usage: None,
+            reason: StopReason::EndTurn,
+            tools: backend.settings.tools,
+            commands: backend.settings.commands,
+            model: backend.settings.model,
+            models: backend.settings.models,
+        })
+    }
+
+    pub async fn disconnect(self) -> Result<(), Error> {
+        if let Some(mut process) = self.process {
+            process.close().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn prompt(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        steering: Option<crate::adapters::codex::SteeringReceiver>,
+        cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<(), Error> {
+        crate::prompt::validate(&blocks)?;
+        self.serial += 1;
+        let request = self.serial.to_string();
+        let frame = prompt_frame(self.pi, &self.opened.id, &request, blocks)?;
+        let line = Process::encode(frame)?;
+        tokio::pin!(cancel);
+        if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
+            return Err(Error::Cancelled);
+        }
+        // Taking ownership invalidates the connection on cancellation, timeout, protocol
+        // failure or an abandoned future. Never replay an uncertain prompt.
+        let mut process = self.process.take().ok_or(Error::SessionClosed)?;
+        self.usage = None;
+        let mut output = Output {
+            emit,
+            events: self.events.clone(),
+            usage: None,
+            reason: StopReason::EndTurn,
+            remaining: self.limits.text_bytes,
+            idle: Idle::new(self.limits.idle),
+            compaction: None,
+        };
+        let mut sent = false;
+        let run = async {
+            process.write(line).await?;
+            sent = true;
+            if self.pi {
+                pi::turn(&mut process, &request, &mut output, steering).await
+            } else {
+                claude::turn(&mut process, &self.opened.id, &mut output, &self.tools).await
+            }
+        };
+        let completed = tokio::select! {
+            biased;
+            _=&mut cancel=>false,
+            result=timeout(self.limits.turn,run)=>{result.map_err(|_|Error::TimedOut)??;true},
+        };
+        if !completed {
+            if sent
+                && matches!(
+                    timeout(
+                        self.limits.cancel_grace,
+                        interrupt(&mut process, self.pi, &self.opened.id, &request)
+                    )
+                    .await,
+                    Ok(Ok(()))
+                )
+            {
+                return Err(Error::Cancelled);
+            }
+            return Err(Error::CancelUnconfirmed);
+        }
+        self.usage = output.usage;
+        self.reason = output.reason;
+        self.process = Some(process);
+        Ok(())
+    }
+}
+
+pub(super) struct Output<F> {
+    emit: F,
+    pub events: Events,
+    pub usage: Option<Usage>,
+    pub reason: StopReason,
+    remaining: usize,
+    idle: Idle,
+    compaction: Option<String>,
+}
+impl<F: FnMut(&str)> Output<F> {
+    pub(super) fn progress(&mut self) {
+        self.idle.reset();
+    }
+
+    pub(super) fn notice(&self, notice: crate::adapters::events::Notice) {
+        self.events
+            .publish(crate::adapters::events::SessionEvent::Notice(notice));
+    }
+
+    pub(super) fn compacting(
+        &mut self,
+        status: agent_client_protocol::v1::schema::CompactionStatus,
+    ) {
+        use crate::adapters::events::Notice;
+        use agent_client_protocol::v1::schema::{
+            CompactionStatus, CompactionUpdate, SessionUpdate,
+        };
+        let id = self
+            .compaction
+            .get_or_insert_with(|| Uuid::new_v4().to_string())
+            .clone();
+        self.events
+            .update(|| SessionUpdate::CompactionUpdate(CompactionUpdate::new(id, status.clone())));
+        if status != CompactionStatus::InProgress {
+            self.compaction = None;
+        }
+        self.notice(match status {
+            CompactionStatus::InProgress => Notice::Compacting,
+            CompactionStatus::Completed => Notice::Compacted,
+            _ => Notice::CompactionFailed,
+        });
+    }
+    pub(super) fn text(&mut self, text: &str) -> Result<(), Error> {
+        self.remaining = self
+            .remaining
+            .checked_sub(text.len())
+            .ok_or(Error::OutputLimit)?;
+        if !text.is_empty() {
+            (self.emit)(text);
+            self.events.text(text);
+        }
+        Ok(())
+    }
+    pub(super) async fn next(&mut self, process: &mut Process) -> Result<Value, Error> {
+        tokio::select! {
+            _=self.idle.expired()=>Err(Error::IdleTimedOut),
+            msg=process.read()=>msg,
+        }
+    }
+}
+
+fn prompt_frame(
+    pi: bool,
+    id: &str,
+    request: &str,
+    blocks: Vec<ContentBlock>,
+) -> Result<Value, Error> {
+    let mut content = Vec::new();
+    let mut message = String::new();
+    for block in blocks {
+        match block {
+            ContentBlock::Text(t) if t.annotations.is_none() && t.meta.is_none() => {
+                if pi {
+                    if !content.is_empty() {
+                        return Err(Error::UnsupportedBlock("text after Pi image"));
+                    }
+                    message.push_str(&t.text);
+                } else {
+                    content.push(json!({"type":"text","text":t.text}));
+                }
+            }
+            ContentBlock::Image(i)
+                if i.annotations.is_none() && i.meta.is_none() && i.uri.is_none() =>
+            {
+                content.push(if pi {json!({"type":"image","mimeType":i.mime_type,"data":i.data})}
+                    else {json!({"type":"image","source":{"type":"base64","media_type":i.mime_type,"data":i.data}})});
+            }
+            ContentBlock::Audio(_) => return Err(Error::UnsupportedBlock("audio")),
+            ContentBlock::ResourceLink(_) => return Err(Error::UnsupportedBlock("resource_link")),
+            ContentBlock::Resource(_) => return Err(Error::UnsupportedBlock("resource")),
+            _ => return Err(Error::UnsupportedBlock("extended")),
+        }
+    }
+    if pi {
+        if message.trim().is_empty() {
+            return Err(Error::UnsupportedBlock("Pi requires text"));
+        }
+        let mut frame = json!({"id":request,"type":"prompt","message":message});
+        if !content.is_empty() {
+            frame["images"] = Value::Array(content);
+        }
+        Ok(frame)
+    } else {
+        Ok(
+            json!({"type":"user","session_id":id,"parent_tool_use_id":null,
+            "message":{"role":"user","content":content}}),
+        )
+    }
+}
+
+// Anthropic and Pi report uncached input separately. Preserve an unknown counter
+// instead of turning partial, malformed or overflowing data into a zero bill.
+pub(super) fn tokens(data: &Value, pi: bool) -> Option<Usage> {
+    let [input, output, read, write] = if pi {
+        ["input", "output", "cacheRead", "cacheWrite"]
+    } else {
+        [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+    };
+    let optional = |key: &str| match data.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(n) => Some(Some(n.as_u64()?)),
+    };
+    let read = optional(read)?;
+    let write = optional(write)?;
+    let input = data[input]
+        .as_u64()?
+        .checked_add(read.unwrap_or(0))?
+        .checked_add(write.unwrap_or(0))?;
+    let output = data[output].as_u64()?;
+    Some(
+        Usage::new(input.checked_add(output)?, input, output)
+            .cached_read_tokens(read)
+            .cached_write_tokens(write),
+    )
+}
+impl Chat {
+    async fn control(&mut self, action: &str, mut params: Value) -> Result<Value, Error> {
+        self.serial += 1;
+        let id = self.serial.to_string();
+        let frame = if self.pi {
+            params["type"] = json!(action);
+            params["id"] = json!(id);
+            params
+        } else {
+            params["subtype"] = json!(action);
+            json!({"type":"control_request","request_id":id,"request":params})
+        };
+        let line = Process::encode(frame)?;
+        let mut process = self.process.take().ok_or(Error::SessionClosed)?;
+        let deadline = if action == "compact" {
+            self.limits.turn
+        } else {
+            self.limits.setup
+        };
+        let result = timeout(deadline, async {
+            process.write(line).await?;
+            loop {
+                let msg = process.read().await?;
+                if self.pi {
+                    if matches!(
+                        msg["type"].as_str(),
+                        Some(
+                            "auto_compaction_start"
+                                | "auto_compaction_end"
+                                | "compaction_start"
+                                | "compaction_end"
+                        )
+                    ) {
+                        continue;
+                    }
+                    return pi::pi_response(&msg, &id, action).cloned();
+                }
+                claude::check_session(&msg, &self.opened.id)?;
+                match msg["type"].as_str() {
+                    Some("system" | "rate_limit_event") => continue,
+                    Some("control_request") => claude::decline(&mut process, &msg).await?,
+                    Some("control_response") if msg["response"]["request_id"] == id => {
+                        return match msg["response"]["subtype"].as_str() {
+                            Some("success") => Ok(msg["response"]["response"].clone()),
+                            Some("error") => Err(Error::TurnFailed),
+                            _ => Err(Error::InvalidResponse),
+                        };
+                    }
+                    _ => return Err(Error::InvalidResponse),
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::TimedOut)??;
+        self.process = Some(process);
+        Ok(result)
+    }
+    pub async fn set_thinking(&mut self, value: &str) -> Result<(), Error> {
+        if self.pi {
+            if !matches!(
+                value,
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh"
+            ) {
+                return Err(Error::Configuration);
+            }
+            self.control("set_thinking_level", json!({"level":value}))
+                .await?;
+        } else {
+            let max = value.parse::<u32>().map_err(|_| Error::Configuration)?;
+            self.control(
+                "set_max_thinking_tokens",
+                json!({"max_thinking_tokens":max}),
+            )
+            .await?;
+        }
+        self.events
+            .publish(crate::adapters::events::SessionEvent::ConfigChanged);
+        Ok(())
+    }
+    pub async fn command_names(&mut self) -> Result<Vec<String>, Error> {
+        if self.pi {
+            let data = self.control("get_commands", json!({})).await?;
+            self.commands = data["commands"]
+                .as_array()
+                .ok_or(Error::InvalidResponse)?
+                .iter()
+                .filter_map(|v| v["name"].as_str())
+                .map(str::to_owned)
+                .collect();
+        }
+        Ok(self.commands.clone())
+    }
+    pub async fn model_ids(&mut self) -> Result<Vec<String>, Error> {
+        if self.pi && self.models.is_empty() {
+            let data = self.control("get_available_models", json!({})).await?;
+            self.models = data["models"]
+                .as_array()
+                .ok_or(Error::InvalidResponse)?
+                .iter()
+                .map(|m| pi::model_id(m).ok_or(Error::InvalidResponse))
+                .collect::<Result<_, _>>()?;
+        }
+        if self.models.is_empty() {
+            return Err(Error::MethodNotFound);
+        }
+        Ok(self.models.clone())
+    }
+    pub async fn select(&mut self, id: &str) -> Result<(), Error> {
+        if self.model_ids().await?.iter().filter(|m| *m == id).count() != 1 {
+            return Err(Error::Configuration);
+        }
+        if self.pi {
+            let (provider, model) = id.split_once('/').ok_or(Error::Configuration)?;
+            let data = self
+                .control("set_model", json!({"provider":provider,"modelId":model}))
+                .await?;
+            if pi::model_id(&data).as_deref() != Some(id) {
+                self.process = None;
+                return Err(Error::InvalidResponse);
+            }
+        } else {
+            self.control("set_model", json!({"model":id})).await?;
+        }
+        self.model = Some(id.into());
+        self.events
+            .publish(crate::adapters::events::SessionEvent::ConfigChanged);
+        Ok(())
+    }
+    pub async fn compact(&mut self) -> Result<(), Error> {
+        if !self.pi {
+            return Err(Error::MethodNotFound);
+        }
+        self.control("compact", json!({})).await?;
+        Ok(())
+    }
+}
+
+// An abort acknowledgement alone does not prove the model stopped. Always discard the
+// cancelled process, since a tool reply or steering request may still be in flight.
+async fn interrupt(
+    process: &mut Process,
+    pi: bool,
+    session: &str,
+    turn: &str,
+) -> Result<(), Error> {
+    let id = format!("cancel-{turn}");
+    process
+        .send(if pi {
+            json!({"type":"abort","id":id})
+        } else {
+            json!({"type":"control_request","request_id":id,"request":{"subtype":"interrupt"}})
+        })
+        .await?;
+    let (mut ack, mut stopped) = (false, false);
+    while !ack || !stopped {
+        let msg = process.read().await?;
+        if pi {
+            if msg["type"] == "response" && msg["id"] == id {
+                pi::pi_response(&msg, &id, "abort")?;
+                ack = true;
+            } else if msg["type"] == "agent_settled" {
+                if msg["aborted"] != true {
+                    return Err(Error::CancelUnconfirmed);
+                }
+                stopped = true;
+            }
+        } else {
+            claude::check_session(&msg, session)?;
+            match msg["type"].as_str() {
+                Some("control_request") => claude::decline(process, &msg).await?,
+                Some("control_response") if msg["response"]["request_id"] == id => {
+                    if msg["response"]["subtype"] != "success" {
+                        return Err(Error::CancelUnconfirmed);
+                    }
+                    ack = true;
+                }
+                Some("result")
+                    if msg["session_id"] == session && msg["parent_tool_use_id"].is_null() =>
+                {
+                    if msg["subtype"] != "interrupted" && msg["interrupted"] != true {
+                        return Err(Error::CancelUnconfirmed);
+                    }
+                    stopped = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}

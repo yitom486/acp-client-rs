@@ -24,10 +24,13 @@ pub struct ToolEvent {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub cursors: super::cursor::Cursors,
     pub modes: super::modes::Modes,
     pub options: Vec<SessionConfigOption>,
     pub usage: Option<Usage>,
+    pub reply_meta: Option<agent_client_protocol::v1::schema::Meta>,
     pub events: Events,
+    pub dialect: super::Dialect,
     pub commands: Option<Vec<AvailableCommand>>,
     pub context: Option<(u64, u64)>,
     selected: std::collections::BTreeSet<String>,
@@ -47,6 +50,7 @@ impl State {
                 return Err(Error::Configuration);
             }
         }
+        self.cursors.clear();
         self.options = options.to_vec();
         self.context = None;
         self.commands = None;
@@ -60,7 +64,35 @@ impl State {
         self.events.publish(SessionEvent::CommandsChanged { count });
     }
     pub fn update(&mut self, update: SessionUpdate) {
+        self.dialect.observe(&update, &self.events);
+        if matches!(
+            update,
+            SessionUpdate::CursorUpdate(_)
+                | SessionUpdate::SessionRewound(_)
+                | SessionUpdate::SessionInfoUpdate(_)
+                | SessionUpdate::PromptSuggestionsUpdate(_)
+                | SessionUpdate::Plan(_)
+                | SessionUpdate::PlanUpdate(_)
+                | SessionUpdate::PlanRemoved(_)
+                | SessionUpdate::CurrentModeUpdate(_)
+                | SessionUpdate::ConfigOptionUpdate(_)
+                | SessionUpdate::CompactionUpdate(_)
+                | SessionUpdate::CompactionSummaryChunk(_)
+                | SessionUpdate::Notice(_)
+        ) {
+            self.events.update(|| update.clone());
+        }
         let event = match update {
+            SessionUpdate::CursorUpdate(u) => {
+                self.cursors.update(u);
+                return;
+            }
+            SessionUpdate::SessionRewound(_) => {
+                self.cursors.clear();
+                self.context = None;
+                self.usage = None;
+                return;
+            }
             SessionUpdate::CurrentModeUpdate(change) => {
                 self.modes.changed(change.current_mode_id);
                 self.events.publish(SessionEvent::ConfigChanged);
@@ -73,10 +105,7 @@ impl State {
             }
             SessionUpdate::UsageUpdate(u) => {
                 self.context = Some((u.used, u.size));
-                self.events.publish(SessionEvent::Context {
-                    used: u.used,
-                    capacity: u.size,
-                });
+                self.events.usage(u);
                 return;
             }
             SessionUpdate::ToolCall(t) => ToolEvent {
@@ -95,10 +124,13 @@ impl State {
             },
             _ => return,
         };
-        self.events.publish(SessionEvent::Tool {
-            id: event.id.clone(),
-            status: event.status,
-        });
+        self.events.tool(
+            event.id.clone(),
+            event.name.as_deref(),
+            event.kind,
+            !event.update,
+            event.status,
+        );
         if let Some(sink) = &mut self.sink {
             sink(event);
         }

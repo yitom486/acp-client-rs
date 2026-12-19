@@ -8,6 +8,8 @@ pub mod elicitation;
 pub mod events;
 #[cfg(any(feature = "stdio", feature = "codex"))]
 mod forms;
+#[cfg(feature = "codex")]
+mod jsonl;
 #[cfg(any(feature = "stdio", feature = "codex"))]
 mod limits;
 pub mod mcp;

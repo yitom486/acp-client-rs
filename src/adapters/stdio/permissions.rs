@@ -209,16 +209,10 @@ impl Approvals {
 // Never infer the identity of a trusted tool from a human-readable title.
 fn ordinary(review: &Review) -> bool {
     let params = &review.params;
-    let call = &params["toolCall"];
-    if params.get("kind").is_some_and(|v| v != "permission")
+    if review.is_question()
+        || params.get("kind").is_some_and(|v| v != "permission")
         || params.get("nonAutoApprovable").is_some_and(|v| v != false)
         || !params["securityWarning"].is_null()
-        || call["rawInput"].get("questions").is_some()
-        || call["rawInput"].get("question").is_some()
-        || matches!(
-            call["name"].as_str(),
-            Some("AskUserQuestion" | "ask_user_question" | "ask_user" | "question")
-        )
         || review.request.meta.is_some()
         || review.request.tool_call.meta.is_some()
         || review.request.options.iter().any(|o| o.meta.is_some())

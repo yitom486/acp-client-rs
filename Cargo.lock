@@ -21,6 +21,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "url",
+ "uuid",
  "which",
 ]
 

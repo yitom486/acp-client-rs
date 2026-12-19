@@ -1,8 +1,36 @@
-//! Resolve an explicitly selected client executable without launching it.
+//! Built-in runtime IDs and side-effect-free discovery. Launch only trusted programs.
+mod catalog;
+#[cfg(feature = "runtimes")]
+mod claude;
+#[cfg(feature = "runtimes")]
+mod pi;
+pub use catalog::{BUILTINS, Dialect, Protocol, Runtime, lookup};
+#[cfg(feature = "runtimes")]
+mod group;
+#[cfg(feature = "runtimes")]
+mod native;
+#[cfg(feature = "runtimes")]
+mod session;
+#[cfg(feature = "runtimes")]
+pub use group::{Cancellation, SessionGroup};
+#[cfg(feature = "runtimes")]
+mod tools;
+#[cfg(feature = "runtimes")]
+pub use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse,
+    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
+    ResumeSessionResponse, SessionArchiveFilter, SessionCapabilities, SessionId, SessionInfo,
+    SessionNotification, SessionUpdate, StopReason, Usage,
+};
+#[cfg(feature = "runtimes")]
+pub use session::{Controls, Launch, Session, Turn};
 use std::{
     env,
     path::{Path, PathBuf},
 };
+#[cfg(feature = "runtimes")]
+pub use tools::{ClaudeApproval, NativeTools};
 
 /// Search absolute PATH entries for the requested executable name, in order.
 /// Relative paths and implicit working-directory searches are excluded. A host

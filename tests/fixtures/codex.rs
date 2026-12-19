@@ -1,5 +1,6 @@
 //! Scripted local peer. Fails on unexpected operations, including thread deletion.
 mod codex_ext;
+mod codex_group;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
@@ -40,12 +41,17 @@ fn main() {
         .unwrap();
     let mut n = 0;
     let mut turn = String::new();
+    let mut shared = codex_group::Peer::default();
     for line in io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let id = &msg["id"];
         let p = &msg["params"];
         let method = msg["method"].as_str().unwrap_or("reply");
         writeln!(log, "{method}").unwrap();
+        if mode == "group" && !matches!(method, "initialize" | "initialized") {
+            shared.handle(method, id, p, &msg);
+            continue;
+        }
         match method {
             "initialize" => {
                 assert!(p["clientInfo"]["name"].is_string());
@@ -440,6 +446,21 @@ fn main() {
                         json!({"method":"item/completed","params":{"threadId":"saved","turnId":turn,
                             "item":{"type":"agentMessage","id":"j","text":"complete"}}}),
                     ),
+                    "mapped-plan" => {
+                        for (method, status) in [
+                            ("item/started", "inProgress"),
+                            ("item/completed", "completed"),
+                        ] {
+                            send(
+                                json!({"method":method,"params":{"threadId":"saved","turnId":turn,
+                                "item":{"type":"commandExecution","id":"cmd","status":status,"command":"secret","exitCode":17}}}),
+                            );
+                        }
+                        send(
+                            json!({"method":"turn/plan/updated","params":{"threadId":"saved","turnId":turn,"plan":[{"step":"verify","status":"inProgress"}]}}),
+                        );
+                        delta("saved", &turn, text);
+                    }
                     _ => delta("saved", &turn, text),
                 }
                 end(&turn, "completed");

@@ -1,0 +1,254 @@
+use super::{Backend, Error, Session, stdio};
+use stdio::{
+    SessionConfigKind, SessionConfigOptionCategory as Category,
+    SessionConfigSelectOptions as Options,
+};
+
+/// Local routes available for this session. Native servers can still reject operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Controls {
+    /// Branch at the current tip.
+    pub fork: bool,
+    /// Close the remote session.
+    pub close: bool,
+    /// Archive the remote session.
+    pub archive: bool,
+    /// Permanently delete the session.
+    pub delete: bool,
+    /// Explicit native compaction.
+    pub compact: bool,
+    /// In-turn steering via a dedicated channel.
+    pub steer: bool,
+    /// Rewind using a live ACP cursor or a persisted Codex turn.
+    pub rewind: bool,
+}
+
+fn model_option(chat: &stdio::Conversation) -> Result<&stdio::SessionConfigOption, Error> {
+    let mut opts = chat
+        .config_options()
+        .iter()
+        .filter(|o| o.category == Some(Category::Model));
+    let opt = opts.next().ok_or(Error::MethodNotFound)?;
+    if opts.next().is_some() {
+        return Err(Error::Configuration);
+    }
+    Ok(opt)
+}
+
+impl Session {
+    /// Negotiated ACP lifecycle controls or direct CLI operations.
+    pub fn controls(&self) -> Controls {
+        match &self.0 {
+            Backend::Acp(c) => Controls::acp(c.conversation()),
+            Backend::Codex(_) => Controls::codex(),
+            Backend::Native(c) => Controls::native(c),
+        }
+    }
+    /// Use a native level or an advertised ACP thought-level ID. Claude accepts a numeric token budget.
+    pub async fn set_thinking(&mut self, value: &str) -> Result<(), Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => {
+                let mut opts = c
+                    .conversation()
+                    .config_options()
+                    .iter()
+                    .filter(|o| o.category == Some(Category::ThoughtLevel));
+                let key = opts.next().ok_or(Error::MethodNotFound)?.id.to_string();
+                if opts.next().is_some() {
+                    return Err(Error::Configuration);
+                }
+                c.run(async |chat| chat.set_config_option(&key, value).await)
+                    .await
+            }
+            Backend::Codex(c) => {
+                let model = c.model().to_owned();
+                c.select_model(&model, value).await
+            }
+            Backend::Native(c) => c.set_thinking(value).await,
+        }
+    }
+    /// Latest command names. ACP returns None until a snapshot arrives. Pi queries the CLI.
+    pub async fn command_names(&mut self) -> Result<Option<Vec<String>>, Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => Ok(c
+                .conversation()
+                .available_commands()
+                .map(|list| list.iter().map(|cmd| cmd.name.clone()).collect())),
+            Backend::Codex(_) => Err(Error::MethodNotFound),
+            Backend::Native(c) => c.command_names().await.map(Some),
+        }
+    }
+    /// Model reported by the CLI or explicitly selected for the next turn.
+    pub fn model(&self) -> Option<&str> {
+        match &self.0 {
+            Backend::Acp(c) => match &model_option(c.conversation()).ok()?.kind {
+                SessionConfigKind::Select(s) => Some(s.current_value.0.as_ref()),
+                _ => None,
+            },
+            Backend::Codex(c) => Some(c.model()),
+            Backend::Native(c) => c.model.as_deref(),
+        }
+    }
+    /// Advertised model identifiers. Pi IDs use provider/model.
+    pub async fn model_ids(&mut self) -> Result<Vec<String>, Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => {
+                let SessionConfigKind::Select(s) = &model_option(c.conversation())?.kind else {
+                    return Err(Error::MethodNotFound);
+                };
+                match &s.options {
+                    Options::Ungrouped(items) => {
+                        Ok(items.iter().map(|o| o.value.to_string()).collect())
+                    }
+                    Options::Grouped(groups) => Ok(groups
+                        .iter()
+                        .flat_map(|g| &g.options)
+                        .map(|o| o.value.to_string())
+                        .collect()),
+                    #[allow(unreachable_patterns)]
+                    _ => Err(Error::MethodNotFound),
+                }
+            }
+            Backend::Codex(c) => Ok(c.models().await?.iter().map(|m| m.model.clone()).collect()),
+            Backend::Native(c) => c.model_ids().await,
+        }
+    }
+    /// Select an advertised model. Codex uses its advertised default effort.
+    pub async fn select_model(&mut self, id: &str) -> Result<(), Error> {
+        if id.trim().is_empty() {
+            return Err(Error::Configuration);
+        }
+        match &mut self.0 {
+            Backend::Acp(c) => {
+                let key = model_option(c.conversation())?.id.to_string();
+                c.run(async |chat| chat.set_config_option(&key, id).await)
+                    .await
+            }
+            Backend::Codex(c) => {
+                let effort = c
+                    .models()
+                    .await?
+                    .iter()
+                    .find(|m| m.model == id)
+                    .and_then(|m| m.default_effort.clone())
+                    .ok_or(Error::Configuration)?;
+                c.select_model(id, &effort).await
+            }
+            Backend::Native(c) => c.select(id).await,
+        }
+    }
+    /// Rewind to an ACP cursor or to just before a Codex turn. Does not undo external actions.
+    pub async fn rewind(&mut self, id: &str) -> Result<(), Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c.run(async |chat| chat.rewind(id).await).await,
+            Backend::Codex(c) => c.revert_before(id).await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+    /// Fork at a live ACP cursor or through a Codex turn, inclusive.
+    pub async fn fork_at(&mut self, id: &str) -> Result<String, Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c.run(async |chat| chat.fork_at(id).await).await,
+            Backend::Codex(c) => c.fork(Some(id)).await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+    /// Create a branch, leaving this session at the original tip.
+    pub async fn fork(&mut self) -> Result<String, Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c.run(async |chat| chat.fork().await).await,
+            Backend::Codex(c) => c.fork(None).await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+    /// Request compaction. Codex returns the confirmed turn ID. An advertised /compact
+    /// command ending normally confirms the command turn, not how much history was saved.
+    pub async fn compact(&mut self) -> Result<Option<String>, Error> {
+        if !self.controls().compact {
+            return Err(Error::MethodNotFound);
+        }
+        match &mut self.0 {
+            Backend::Codex(c) => c.compact().await.map(Some),
+            Backend::Acp(c) => {
+                let reason = c
+                    .run(async |chat| chat.prompt("/compact", |_| {}).await)
+                    .await?;
+                if reason != super::StopReason::EndTurn {
+                    return Err(Error::TurnFailed);
+                }
+                Ok(None)
+            }
+            Backend::Native(c) if !c.pi => {
+                c.prompt(
+                    vec!["/compact".into()],
+                    None,
+                    std::future::pending(),
+                    |_| {},
+                )
+                .await?;
+                if c.reason != super::StopReason::EndTurn {
+                    return Err(Error::TurnFailed);
+                }
+                Ok(None)
+            }
+            Backend::Native(c) => c.compact().await.map(|()| None),
+        }
+    }
+    /// Close the remote session without deleting it.
+    pub async fn close(&mut self) -> Result<(), Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c.run(async |chat| chat.close().await).await,
+            Backend::Codex(c) => c.close().await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+    /// Archive the current session.
+    pub async fn archive(&mut self) -> Result<(), Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c.run(async |chat| chat.archive().await).await,
+            Backend::Codex(c) => c.archive().await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+    /// Permanently delete the current session. Requires explicit host authorization.
+    pub async fn delete(&mut self) -> Result<(), Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c.run(async |chat| chat.delete().await).await,
+            Backend::Codex(c) => c.delete().await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+}
+
+impl Controls {
+    pub(crate) fn acp(c: &stdio::Conversation) -> Self {
+        let caps = c.session_capabilities();
+        Self {
+            compact: c.has_compact_command(),
+            rewind: c.cursors().values().any(|c| c.rewind),
+            fork: caps.fork.is_some(),
+            close: caps.close.is_some(),
+            archive: caps.archive.is_some(),
+            delete: caps.delete.is_some(),
+            ..Default::default()
+        }
+    }
+    pub(crate) fn codex() -> Self {
+        Self {
+            fork: true,
+            close: true,
+            archive: true,
+            delete: true,
+            compact: true,
+            steer: true,
+            rewind: true,
+        }
+    }
+    pub(in crate::adapters::runtime) fn native(c: &super::native::Chat) -> Self {
+        Self {
+            compact: c.pi || c.commands.iter().any(|name| name == "compact"),
+            steer: c.pi,
+            ..Default::default()
+        }
+    }
+}

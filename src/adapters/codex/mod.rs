@@ -3,6 +3,8 @@ mod account;
 pub use account::{Account, RateBucket, RateLimits, RateWindow, RuntimeInfo, probe};
 mod config;
 mod events;
+mod group;
+pub use group::ThreadGroup;
 mod history;
 mod input;
 mod lifecycle;
@@ -69,6 +71,11 @@ impl SessionBackend for Backend<'_> {
         };
         let result = self.wire.rpc(method, params).await?;
         let id = string(&result["thread"]["id"])?;
+        if let Some(cwd) = result["thread"].get("cwd")
+            && Path::new(string(cwd)?) != Path::new(string(&self.params["cwd"])?)
+        {
+            return Err(Error::SessionMismatch);
+        }
         verify_settings(&self.params, &result)?;
         self.model = Some(string(&result["model"])?.to_owned());
         self.provider = result
@@ -89,18 +96,24 @@ fn string(v: &Value) -> Result<&str, Error> {
 /// A single loaded persistent thread, borrowed within with_session.
 pub struct Conversation {
     wire: Option<Wire>,
+    shared: bool,
+    ended: bool,
     opened: OpenedSession,
     model: String,
     provider: Option<String>,
     catalog: Option<Vec<Model>>,
     usage: usage::Meter,
-    events: super::events::Events,
+    pub(super) events: super::events::Events,
     cwd: std::path::PathBuf,
     required: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     discovered: bool,
     config: Config,
 }
 impl Conversation {
+    /// Children observed via spawnAgent on this thread, without private agent messages.
+    pub fn children(&self) -> Vec<super::events::ChildSession> {
+        self.events.children()
+    }
     /// Observe subsequent activity while the conversation is being driven.
     pub fn subscribe(&self) -> super::events::Subscription {
         self.events.subscribe()
@@ -181,7 +194,20 @@ impl Conversation {
             return Err(Error::RelativeDirectory);
         }
         let (wire, opened, model, provider) = connect(&config, cwd, mode).await?;
-        Ok(Self {
+        Ok(Self::attached(config, cwd, wire, opened, model, provider))
+    }
+
+    fn attached(
+        config: Config,
+        cwd: &Path,
+        wire: Wire,
+        opened: OpenedSession,
+        model: String,
+        provider: Option<String>,
+    ) -> Self {
+        Self {
+            shared: wire.destination().is_some(),
+            ended: false,
             events: wire.events.clone(),
             wire: Some(wire),
             usage: usage::Meter::new(opened.method == crate::Method::New),
@@ -193,7 +219,7 @@ impl Conversation {
             required: Default::default(),
             discovered: false,
             config,
-        })
+        }
     }
 
     /// Stop App Server without deleting or archiving the remote thread.
@@ -214,23 +240,32 @@ async fn connect(
     let mut wire = Wire::spawn(&config.program, cwd)?;
     let setup = async {
         initialize(&mut wire, config).await?;
-        let mut backend = Backend {
-            wire: &mut wire,
-            params,
-            model: None,
-            provider: None,
-        };
-        let opened = open_session(&mut backend, cwd, mode).await?;
-        Ok::<_, Error>((
-            opened,
-            backend.model.ok_or(Error::InvalidResponse)?,
-            backend.provider,
-        ))
+        attach(&mut wire, params, cwd, mode).await
     };
     let (opened, model, provider) = timeout(config.limits.setup, setup)
         .await
         .map_err(|_| Error::TimedOut)??;
     Ok((wire, opened, model, provider))
+}
+
+async fn attach(
+    wire: &mut Wire,
+    params: Value,
+    cwd: &Path,
+    mode: OpenMode<'_>,
+) -> Result<(OpenedSession, String, Option<String>), Error> {
+    let mut backend = Backend {
+        wire,
+        params,
+        model: None,
+        provider: None,
+    };
+    let opened = open_session(&mut backend, cwd, mode).await?;
+    Ok((
+        opened,
+        backend.model.ok_or(Error::InvalidResponse)?,
+        backend.provider,
+    ))
 }
 
 async fn initialize(wire: &mut Wire, config: &Config) -> Result<String, Error> {

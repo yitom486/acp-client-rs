@@ -1,11 +1,48 @@
 //! Bounded, per-conversation observation. No task or background reader is started.
-pub use agent_client_protocol::v1::schema::ToolCallStatus;
+use agent_client_protocol::v1::schema::{
+    SessionNotification, SessionUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+};
+pub use agent_client_protocol::v1::schema::{ToolCallStatus, ToolKind};
+use std::sync::Arc;
 use tokio::sync::broadcast;
+
+/// Provider status signals, separate from assistant output and credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// A provider is retrying internally. The host must not resubmit the turn.
+    Retry,
+    /// A usage or billing limit was reported.
+    Quota,
+    /// The peer started compacting the context.
+    Compacting,
+    /// Context compaction finished.
+    Compacted,
+    /// The peer reported a failed compaction.
+    CompactionFailed,
+    /// The peer reported an authentication issue.
+    Authentication,
+}
 
 /// Live metadata only. Existing callbacks remain the source of text and detailed tool events.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionEvent {
+    /// Child session activity scoped to its parent, without nested content.
+    Child {
+        /// Child session ID.
+        id: String,
+        /// Normalized lifecycle status, or None for an update to the child transcript.
+        status: Option<String>,
+    },
+    /// Non-text status reported by an agent.
+    Notice(Notice),
+    /// Exit code from a typed tool result. Output is never broadcast.
+    ShellExit {
+        /// Correlation ID within this session.
+        id: String,
+        /// Exit code, including non-zero failures.
+        code: i32,
+    },
     /// Bytes delivered to the assistant text callback.
     Output {
         /// Size of this UTF-8 chunk.
@@ -32,9 +69,14 @@ pub enum SessionEvent {
     },
     /// Standard ACP replaced its current configuration options.
     ConfigChanged,
-    /// Codex account metadata changed. Read the current account separately.
+    /// A previously accepted URL request completed. This is not an authorization grant.
+    ElicitationComplete {
+        /// The original connection-local elicitation identifier.
+        id: String,
+    },
+    /// Account metadata changed. Read the snapshot separately.
     AccountChanged,
-    /// A sparse Codex rate-limit update arrived. Fetch a complete snapshot if needed.
+    /// Quota changed. ACP replaces the full snapshot. Codex may send sparse updates.
     RateLimitsChanged,
 }
 
@@ -42,18 +84,159 @@ pub enum SessionEvent {
 /// Dropping the receiver unsubscribes it without affecting the session.
 pub type Subscription = broadcast::Receiver<SessionEvent>;
 
+/// Latest observed activity of a child under this parent. It conveys no permission
+/// to control or resume the child. Only the 256 most recently active IDs are retained.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildSession {
+    /// Agent-provided ID, meaningful within this parent.
+    pub id: String,
+    /// Last reported lifecycle state. Activity alone does not replace it.
+    pub status: Option<String>,
+    /// Number of activity updates without lifecycle information.
+    pub updates: u64,
+}
+
 #[derive(Clone)]
-pub(super) struct Events(broadcast::Sender<SessionEvent>);
+pub(super) struct Events(
+    broadcast::Sender<SessionEvent>,
+    Option<UpdateSink>,
+    Arc<std::sync::Mutex<Vec<ChildSession>>>,
+);
+#[derive(Clone)]
+struct UpdateSink {
+    session: String,
+    send: Arc<dyn Fn(SessionNotification) + Send + Sync>,
+}
 impl Default for Events {
     fn default() -> Self {
-        Self(broadcast::channel(64).0)
+        Self(broadcast::channel(64).0, None, Default::default())
     }
 }
 impl Events {
+    pub fn children(&self) -> Vec<ChildSession> {
+        self.2.lock().unwrap().clone()
+    }
+    pub fn child(&self, id: &str, status: Option<&str>, allow_new: bool) {
+        if id.trim().is_empty() || id.len() > 1024 {
+            return;
+        }
+        let mut children = self.2.lock().unwrap();
+        let mut child = if let Some(index) = children.iter().position(|c| c.id == id) {
+            children.remove(index)
+        } else if allow_new {
+            if children.len() >= 256 {
+                children.remove(0);
+            }
+            ChildSession {
+                id: id.into(),
+                status: None,
+                updates: 0,
+            }
+        } else {
+            return;
+        };
+        if let Some(state) = status {
+            child.status = Some(state.into());
+        } else {
+            child.updates = child.updates.saturating_add(1);
+        }
+        children.push(child);
+        drop(children);
+        self.publish(SessionEvent::Child {
+            id: id.into(),
+            status: status.map(str::to_owned),
+        });
+    }
+    #[cfg(feature = "stdio")]
+    pub(super) fn weak(&self) -> broadcast::WeakSender<SessionEvent> {
+        self.0.downgrade()
+    }
     pub fn subscribe(&self) -> Subscription {
         self.0.subscribe()
     }
+    #[cfg(feature = "runtimes")]
+    pub fn on_update(
+        &mut self,
+        session: String,
+        send: impl Fn(SessionNotification) + Send + Sync + 'static,
+    ) {
+        self.1 = Some(UpdateSink {
+            session,
+            send: Arc::new(send),
+        });
+    }
+    pub fn update(&self, build: impl FnOnce() -> SessionUpdate) {
+        if let Some(sink) = &self.1 {
+            (sink.send)(SessionNotification::new(sink.session.clone(), build()));
+        }
+    }
+    #[cfg(feature = "codex")]
+    pub fn text(&self, text: &str) {
+        self.update(|| {
+            SessionUpdate::AgentMessageChunk(agent_client_protocol::v1::schema::ContentChunk::new(
+                text.to_owned().into(),
+            ))
+        });
+        self.publish(SessionEvent::Output { bytes: text.len() });
+    }
+    pub fn tool(
+        &self,
+        id: String,
+        name: Option<&str>,
+        kind: Option<ToolKind>,
+        start: bool,
+        status: Option<ToolCallStatus>,
+    ) {
+        self.update(|| {
+            if start {
+                SessionUpdate::ToolCall(
+                    ToolCall::new(id.clone(), name.unwrap_or("Tool"))
+                        .kind(kind.unwrap_or(ToolKind::Other))
+                        .name(name.map(str::to_owned))
+                        .status(status.unwrap_or(ToolCallStatus::InProgress)),
+                )
+            } else {
+                let fields = ToolCallUpdateFields::new()
+                    .kind(kind)
+                    .status(status)
+                    .name(name.map(str::to_owned));
+                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(id.clone(), fields))
+            }
+        });
+        self.publish(SessionEvent::Tool { id, status });
+    }
+    pub fn usage(&self, snapshot: UsageUpdate) {
+        let event = SessionEvent::Context {
+            used: snapshot.used,
+            capacity: snapshot.size,
+        };
+        self.update(|| SessionUpdate::UsageUpdate(snapshot));
+        self.publish(event);
+    }
     pub fn publish(&self, event: SessionEvent) {
         let _ = self.0.send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn child_snapshot_is_bounded_and_activity_keeps_the_last_status() {
+        let events = Events::default();
+        events.child("other", Some("working"), false);
+        events.child(&"x".repeat(1025), None, true);
+        assert!(events.children().is_empty());
+        for i in 0..257 {
+            events.child(&i.to_string(), Some("working"), true);
+        }
+        events.child("1", None, true);
+        let children = events.children();
+        assert_eq!(children.len(), 256);
+        assert_eq!(children[0].id, "2");
+        let last = children.last().unwrap();
+        assert_eq!(last.id, "1");
+        assert_eq!(last.status.as_deref(), Some("working"));
+        assert_eq!(last.updates, 1);
     }
 }

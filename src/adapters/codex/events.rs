@@ -16,6 +16,16 @@ pub struct ToolInfo {
 }
 
 impl ToolInfo {
+    pub(super) fn acp_kind(&self) -> Option<crate::adapters::events::ToolKind> {
+        use crate::adapters::events::ToolKind;
+        match self.kind.as_str() {
+            "commandExecution" => Some(ToolKind::Execute),
+            "fileChange" => Some(ToolKind::Edit),
+            "webSearch" => Some(ToolKind::Search),
+            "imageView" => Some(ToolKind::Read),
+            _ => None,
+        }
+    }
     pub(super) fn parse(item: &Value) -> Option<Self> {
         let kind = item["type"].as_str()?;
         if !matches!(
@@ -119,5 +129,45 @@ impl ToolEvent {
             item_id: string(id)?.to_owned(),
             activity,
         }))
+    }
+}
+
+// Only spawn establishes parentage. A wait/send may target an unrelated peer.
+// Never forward the collab prompt, agent message, or raw state object.
+pub(super) fn observe_children(
+    parent: &str,
+    method: &str,
+    item: &Value,
+    events: &crate::adapters::events::Events,
+) {
+    if !matches!(method, "item/started" | "item/completed")
+        || item["type"] != "collabAgentToolCall"
+        || item["senderThreadId"] != parent
+    {
+        return;
+    }
+    let Some(receivers) = item["receiverThreadIds"]
+        .as_array()
+        .filter(|ids| ids.len() <= 256)
+    else {
+        return;
+    };
+    let spawn = item["tool"] == "spawnAgent"
+        && item["status"] != "failed"
+        && item["status"] != "interrupted";
+    let mut seen = std::collections::HashSet::new();
+    for id in receivers.iter().filter_map(Value::as_str) {
+        if id == parent || !seen.insert(id) {
+            continue;
+        }
+        let status = match item["agentsStates"][id]["status"].as_str() {
+            Some("pendingInit" | "running") => "working",
+            Some("interrupted" | "shutdown") => "stopped",
+            Some("completed") => "completed",
+            Some("errored" | "notFound") => "failed",
+            None if spawn => "working",
+            _ => continue,
+        };
+        events.child(id, Some(status), spawn);
     }
 }

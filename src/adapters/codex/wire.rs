@@ -1,26 +1,38 @@
+pub(super) use crate::adapters::jsonl::MAX_FRAME;
+use crate::adapters::jsonl::Process;
 use crate::{
     Error,
     adapters::events::{Events, SessionEvent},
 };
-use futures_util::StreamExt;
-use process_wrap::tokio::*;
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::{
-    io::AsyncWriteExt,
-    process::{ChildStdin, ChildStdout},
-    time::timeout,
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
-use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio::sync::{mpsc, oneshot};
 
-pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
+pub(super) struct Outbound {
+    pub line: Vec<u8>,
+    pub request: Option<(u64, mpsc::WeakSender<Value>)>,
+    pub reply: Option<(Value, mpsc::WeakSender<Value>)>,
+    pub written: oneshot::Sender<()>,
+}
 
-/// Single-reader App Server transport. No background reader or detached tasks.
+enum Endpoint {
+    Direct(Process),
+    Shared {
+        writes: mpsc::Sender<Outbound>,
+        destination: mpsc::Sender<Value>,
+        inbox: mpsc::Receiver<Value>,
+    },
+}
+
 pub(super) struct Wire {
-    child: Option<Box<dyn ChildWrapper>>,
-    input: Option<ChildStdin>,
-    output: FramedRead<ChildStdout, LinesCodec>,
-    serial: u64,
+    endpoint: Endpoint,
+    pub(super) serial: Arc<AtomicU64>,
     pub(super) events: Events,
 }
 
@@ -31,81 +43,90 @@ pub(super) struct Request {
 
 impl Wire {
     pub fn spawn(program: &Path, cwd: &Path) -> Result<Self, Error> {
-        let mut cmd = CommandWrap::with_new(program, |cmd| {
-            cmd.args(["app-server", "--listen", "stdio://"])
-                .current_dir(cwd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-        });
-        cmd.wrap(KillOnDrop);
-        #[cfg(unix)]
-        cmd.wrap(ProcessGroup::leader());
-        #[cfg(windows)]
-        cmd.wrap(JobObject);
-        let mut child = cmd.spawn().map_err(|_| Error::Disconnected)?;
-        let input = child.stdin().take().ok_or(Error::Disconnected)?;
-        let stdout = child.stdout().take().ok_or(Error::Disconnected)?;
         Ok(Self {
-            child: Some(child),
-            input: Some(input),
-            output: FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_FRAME)),
-            serial: 0,
+            endpoint: Endpoint::Direct(Process::spawn(
+                program,
+                cwd,
+                &["app-server", "--listen", "stdio://"],
+            )?),
+            serial: Default::default(),
             events: Default::default(),
         })
     }
-
-    fn encode(value: Value) -> Result<Vec<u8>, Error> {
-        let mut line = serde_json::to_vec(&value).map_err(|_| Error::Configuration)?;
-        if line.len() > MAX_FRAME {
-            return Err(Error::InputLimit);
+    pub fn shared(writes: mpsc::Sender<Outbound>, serial: Arc<AtomicU64>) -> Self {
+        let (destination, inbox) = mpsc::channel(32);
+        Self {
+            endpoint: Endpoint::Shared {
+                writes,
+                destination,
+                inbox,
+            },
+            serial,
+            events: Default::default(),
         }
-        line.push(b'\n');
-        Ok(line)
     }
-
+    pub fn destination(&self) -> Option<mpsc::WeakSender<Value>> {
+        match &self.endpoint {
+            Endpoint::Shared { destination, .. } => Some(destination.downgrade()),
+            Endpoint::Direct(_) => None,
+        }
+    }
+    pub(super) async fn write(
+        &mut self,
+        line: Vec<u8>,
+        id: Option<u64>,
+        reply: Option<Value>,
+    ) -> Result<(), Error> {
+        match &mut self.endpoint {
+            Endpoint::Direct(process) => process.write(line).await,
+            Endpoint::Shared {
+                writes,
+                destination,
+                ..
+            } => {
+                let (written, ready) = oneshot::channel();
+                writes
+                    .send(Outbound {
+                        line,
+                        request: id.map(|id| (id, destination.downgrade())),
+                        reply: reply.map(|id| (id, destination.downgrade())),
+                        written,
+                    })
+                    .await
+                    .map_err(|_| Error::Disconnected)?;
+                ready.await.map_err(|_| Error::Disconnected)
+            }
+        }
+    }
     pub async fn send(&mut self, value: Value) -> Result<(), Error> {
-        self.write(Self::encode(value)?).await
+        let reply = value.get("id").cloned();
+        self.write(Process::encode(value)?, None, reply).await
     }
-
-    async fn write(&mut self, line: Vec<u8>) -> Result<(), Error> {
-        self.input
-            .as_mut()
-            .ok_or(Error::SessionClosed)?
-            .write_all(&line)
-            .await
-            .map_err(|_| Error::Disconnected)
-    }
-
     pub async fn request(&mut self, method: &str, params: Value) -> Result<u64, Error> {
         let request = self.prepare(method, params)?;
         self.send_request(request).await
     }
 
     pub fn prepare(&mut self, method: &str, params: Value) -> Result<Request, Error> {
-        self.serial += 1;
-        let mut msg = json!({"method":method,"id":self.serial});
+        let id = self.serial.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut msg = json!({"method":method,"id":id});
         msg["params"] = params;
         Ok(Request {
-            id: self.serial,
-            line: Self::encode(msg)?,
+            id,
+            line: Process::encode(msg)?,
         })
     }
 
     pub async fn send_request(&mut self, request: Request) -> Result<u64, Error> {
-        self.write(request.line).await?;
+        self.write(request.line, Some(request.id), None).await?;
         Ok(request.id)
     }
 
-    // FramedRead retains partial lines when a deadline wins a select.
     pub async fn read(&mut self) -> Result<Value, Error> {
-        let frame = self
-            .output
-            .next()
-            .await
-            .ok_or(Error::Disconnected)?
-            .map_err(|_| Error::InvalidResponse)?;
-        let msg: Value = serde_json::from_str(&frame).map_err(|_| Error::InvalidResponse)?;
+        let msg = match &mut self.endpoint {
+            Endpoint::Direct(process) => process.read().await?,
+            Endpoint::Shared { inbox, .. } => return inbox.recv().await.ok_or(Error::Disconnected),
+        };
         match msg.get("method") {
             Some(Value::String(method))
                 if !method.is_empty()
@@ -143,38 +164,12 @@ impl Wire {
     }
 
     pub async fn close(&mut self) -> Result<(), Error> {
-        self.input.take();
-        let child = self.child.as_mut().ok_or(Error::SessionClosed)?;
-        let exit = timeout(Duration::from_secs(2), child.wait()).await;
-        let status = match exit {
-            Ok(status) => status.map_err(|_| Error::Disconnected)?,
-            Err(_) => {
-                let _ = child.start_kill();
-                timeout(Duration::from_secs(2), child.wait())
-                    .await
-                    .map_err(|_| Error::TimedOut)?
-                    .map_err(|_| Error::Disconnected)?;
-                self.child.take();
-                return Err(Error::TimedOut);
-            }
-        };
-        self.child.take();
-        if status.success() {
-            Ok(())
-        } else {
-            Err(Error::Disconnected)
+        match &mut self.endpoint {
+            Endpoint::Direct(process) => process.close().await,
+            Endpoint::Shared { .. } => Ok(()),
         }
     }
 }
-
-impl Drop for Wire {
-    fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
-            let _ = child.start_kill();
-        }
-    }
-}
-
 pub(super) fn result(mut msg: Value, id: u64) -> Result<Value, Error> {
     if msg["id"] != id || msg.get("result").is_some() == msg.get("error").is_some() {
         return Err(Error::InvalidResponse);

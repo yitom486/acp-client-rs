@@ -81,6 +81,12 @@ async fn automatic_mode_never_guesses_or_grants_persistent_access() {
         ("/nonAutoApprovable", json!(true)),
         ("/toolCall/name", json!("AskUserQuestion")),
         ("/toolCall/toolCallId", json!(" ")),
+        ("/toolCall/toolCallId", json!("interaction_123")),
+        ("/options/1/optionId", json!("__ask_question_skip__")),
+        (
+            "/options/2/_meta",
+            json!({"agy.security.warning":{"text":"confirm"}}),
+        ),
         ("/toolCall/rawInput/questions", json!([])),
         ("/options/0/_meta", json!({"warning":true})),
         ("/options/0/kind", json!("allow_once")),
@@ -365,6 +371,7 @@ async fn url_consent_is_separate_from_automatic_permissions_and_form_submission(
         };
         let mode = if enabled { "url" } else { "no-url" };
         with_session(fixture(dir, mode), dir, OpenMode::New, opts, async |chat| {
+            let mut notifications = chat.subscribe();
             for (text, outcome) in [
                 ("allow", "accept"),
                 ("decline", "decline"),
@@ -374,6 +381,19 @@ async fn url_consent_is_separate_from_automatic_permissions_and_form_submission(
                 let mut out = String::new();
                 chat.prompt(text, |s| out.push_str(s)).await?;
                 assert_eq!(out, if enabled { outcome } else { "cancel" });
+                let mut completed = Vec::new();
+                while let Ok(event) = notifications.try_recv() {
+                    if let acp_client::adapters::events::SessionEvent::ElicitationComplete { id } =
+                        event
+                    {
+                        completed.push(id);
+                    }
+                }
+                if enabled && text == "allow" {
+                    assert_eq!(completed, ["url-1"]);
+                } else {
+                    assert!(completed.is_empty());
+                }
             }
             Ok(())
         })

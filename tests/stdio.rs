@@ -1,5 +1,7 @@
 #![cfg(feature = "test-agent")]
 
+#[path = "stdio/group.rs"]
+mod group;
 #[path = "stdio/permissions.rs"]
 mod permissions;
 

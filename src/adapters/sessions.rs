@@ -36,20 +36,17 @@ pub(super) fn validate(cwd: &Path, cursor: Option<&str>) -> Result<(), Error> {
     }
     Ok(())
 }
-impl SessionPage {
-    pub(super) fn checked(self, cursor: Option<&str>) -> Result<Self, Error> {
-        let mut ids = HashSet::new();
-        if self
-            .next_cursor
-            .as_deref()
-            .is_some_and(|s| s.trim().is_empty() || Some(s) == cursor)
-            || self
-                .sessions
-                .iter()
-                .any(|s| s.id.trim().is_empty() || !ids.insert(&s.id))
-        {
-            return Err(Error::InvalidResponse);
-        }
-        Ok(self)
+/// Shared pagination checks for native summaries and full ACP session metadata.
+pub(super) fn validate_page<'a>(
+    mut entries: impl Iterator<Item = &'a str>,
+    next: Option<&str>,
+    cursor: Option<&str>,
+) -> Result<(), Error> {
+    let mut ids = HashSet::new();
+    if next.is_some_and(|s| s.trim().is_empty() || Some(s) == cursor)
+        || entries.any(|id| id.trim().is_empty() || !ids.insert(id))
+    {
+        return Err(Error::InvalidResponse);
     }
+    Ok(())
 }

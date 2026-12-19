@@ -44,14 +44,16 @@ impl FormHandler {
 }
 
 pub(super) struct Host {
+    pub notifications: super::notifications::Notifications,
+    pub extensions: super::extensions::Router,
+    pub services: super::ClientServices,
     pub state: super::state::State,
     pub approvals: Approvals,
     pub forms: Option<FormHandler>,
 }
 
 impl Host {
-    pub fn capabilities(&self) -> ClientCapabilities {
-        let caps = ClientCapabilities::new();
+    pub fn capabilities(&self, caps: ClientCapabilities) -> ClientCapabilities {
         let Some(h) = &self.forms else {
             return caps;
         };
@@ -105,11 +107,15 @@ pub(super) async fn answer<T: JsonRpcResponse, R>(
 
 pub(super) async fn form(
     handler: Option<&FormHandler>,
+    notifications: Option<(
+        &super::notifications::Notifications,
+        &crate::adapters::events::Events,
+    )>,
     req: CreateElicitationRequest,
     schema: Option<&serde_json::Value>,
     reply: Responder<CreateElicitationResponse>,
 ) -> Result<(), agent_client_protocol::Error> {
-    answer(
+    let accepted = answer(
         reply,
         CreateElicitationResponse::new(ElicitationAction::Cancel),
         async {
@@ -118,11 +124,22 @@ pub(super) async fn form(
             {
                 return None;
             }
+            let url = if let ElicitationMode::Url(mode) = &req.mode {
+                let id = mode.elicitation_id.to_string();
+                let (feed, events) = notifications?;
+                Some(feed.reserve(id, events)?)
+            } else {
+                None
+            };
             let action = resolve_form(handler?, req).await?;
-            Some((CreateElicitationResponse::new(action), ()))
+            let tracked = url.filter(|_| matches!(action, ElicitationAction::Accept(_)));
+            Some((CreateElicitationResponse::new(action), tracked))
         },
     )
     .await?;
+    if let Some(Some(reservation)) = accepted {
+        reservation.accept();
+    }
     Ok(())
 }
 

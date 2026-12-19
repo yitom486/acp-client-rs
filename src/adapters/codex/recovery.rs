@@ -80,7 +80,9 @@ impl Conversation {
         }
         timeout(self.config.limits.setup, async {
             match self.check_tools().await {
-                Err(Error::McpUnavailable | Error::Disconnected) if self.discovered => {
+                Err(Error::McpUnavailable | Error::Disconnected)
+                    if self.discovered && !self.shared =>
+                {
                     self.discovered = false;
                     if let Some(mut old) = self.wire.take() {
                         old.close().await?;

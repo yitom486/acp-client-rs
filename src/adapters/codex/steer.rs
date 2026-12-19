@@ -113,3 +113,15 @@ impl Inbox {
         Ok(())
     }
 }
+#[cfg(feature = "runtimes")]
+impl SteeringReceiver {
+    pub(crate) async fn instruction(&mut self) -> (String, Reply) {
+        loop {
+            match self.0.recv().await {
+                Some(Instruction(text, reply)) if !reply.is_closed() => return (text, reply),
+                Some(_) => continue,
+                None => return pending().await,
+            }
+        }
+    }
+}

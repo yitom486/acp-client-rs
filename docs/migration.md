@@ -6,12 +6,15 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 
 ## 现有证据
 
+- [统一协议测试](../tests/runtimes.rs)覆盖四条协议的类型化流式输出、模型配置、原生工具、取消确认、Pi 追加、Claude 图片、Cursor 无会话 ID 提问、OpenCode 子会话，以及标准 ACP 的认证、提供商、文件、终端和游标回退。认证、注销与提供商配置仅使用模拟端点。
+
 - [会话行为对照](../tests/session_contract.rs)使用 [TS 会话函数](https://github.com/yitom486/acp-client/blob/v0.4.11/src/application/session-open.ts)和受控请求生成的 10 组样本，逐项核对调用顺序、成功或失败、最终 ID 和方法。失败分类另按 Rust 规则断言。TS 端未启动真实 Agent。
 - [SDK 互通](../tests/acp_v1.rs)让官方 v1 Client 和受控 Agent 完成握手、新建、恢复、方法缺失后加载、认证失败与取消。该组测试完全在进程内执行。
 - [stdio 集成测试](../tests/stdio.rs)启动[脚本化 Rust 子进程](../tests/fixtures/agent.rs)，核对协议顺序、回放隔离、权限拒绝、取消确认、超时、进程崩溃与重连。子进程持有文件锁，测试在连接结束后确认锁已释放。
 - Linux 本机互通已用 AgentPools 的独立测试 Agent 完成两轮。另用 OpenCode 2.5.1 的 `opencode acp` 连接本地模拟模型，完成新建、两轮输出、进程退出、同 ID 恢复和第三轮输出。第三次提问发给模拟模型的请求仍含前两轮提问，宿主只收到新回答。未使用真实模型或账号。Windows 只做过交叉编译检查，Android 只检查默认库配置。
 - [权限测试](../tests/stdio/permissions.rs)覆盖权限模式、精确工具名、跨连接隔离、扩展字段、表单与审批中断。官方 SDK 端点验证 stdio、HTTP 和 SSE 描述在 new、resume、load 中完整传递。
 - Linux 本机另测了 OpenCode 2.5.1 和 AgentPools 的 Rust `agentpools-mcp-add` 服务。由本地模拟模型通过 OpenCode 的 Code Mode 调用真实加法工具。新会话返回 17，重启后原 ID 恢复返回 23，服务端两个不同 PID 各记录一次调用。此项为本机互通记录，不属于默认 CI，也不代表所有 Agent 已兼容。
+- [Codex 线程复用测试](../tests/codex/group.rs)覆盖反序响应、独立审批、重复请求 ID、父子活动、局部中断和进程退出。另用隔离的 `CODEX_HOME` 和 CLI 0.178.0 连接本机模拟 Responses 服务。服务等待收到两个请求后才返回各自的文本，同一 App Server 的两个线程均收到对应回答，随后取消订阅。子智能体协作事件使用受控进程验证。
 - [Codex 原生测试](../tests/codex.rs)覆盖持久线程、恢复 ID 不一致、配置差异、事件乱序、授权、取消和进程回收。Linux 本机另用 Codex CLI 0.178.0、隔离的 `CODEX_HOME` 与本地模拟 Responses 服务验证了两轮对话后重启续聊。另一条测试先撤销第二轮再重启，第三轮的请求只包含第一、第三轮提问。中断流式输出后还能再提问。使用 `never` 和精确的 `calculator.add` 授权，AgentPools 的 Rust MCP 服务在重启前后分别返回 17、23。未使用真实模型或收费账户。
 - [原生交互测试](../tests/codex/interactions.rs)覆盖多题、无效答案、回调撤回、表单、工具事件及历史分页。另用 Linux 本机 Codex CLI 0.178.0 和本地模拟 Responses 服务验证 Plan 模式的 `message_user.request_user_input`、标准 MCP 表单以及重启后每页一项的历史读取。隔离的 rmcp 3.16.0 测试服务按协商版本用 `InputRequiredResult` 发起表单。`OnRequest` 配合指定工具授权后收到测试答案，`Never` 下服务端直接返回拒绝。真实工具的开始、结束事件与计算结果均已核对。这些本机互通测试未接入收费模型。
 - [多模态对照](../tests/prompts.rs)使用 TS 0.4.11 生成的[有序输入](../tests/fixtures/prompts.json)。标准 ACP 子进程逐块回显，Codex 子进程验证分页模型目录、未知能力、请求大小和取消。Linux 本机另用 Codex CLI 0.178.0、隔离的模型目录与本地模拟 Responses 服务验证。未列入目录的模型曾把音频替换为提示文本仍报告成功。加入能力检查后，服务只收到下一轮文本。对声明支持图像和音频的测试模型，服务收到一次题干及逐字节一致的 PNG 和 WAV。该测试验证传输，未验证实际模型的识图和听力质量。
@@ -30,7 +33,7 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 ## 交互与下游联测
 
 - 在 Linux 本机用 Codex CLI 0.178.0 接本地模拟 Responses 服务。同一线程先用 `Never` 再用 `OnRequest`，两轮均得到预期文本。关闭 App Server 后用新进程按原 ID 严格恢复，返回的线程 ID 一致。实际策略字段、审批回调、HTTPS 确认和 `openaiForm` 子集由[受控测试](../tests/codex/interactions.rs)验证。两轮文本探测没有触发真实的工具审批。
-- 在隔离环境下启动 `agy acp`，Antigravity ACP Server 1.6.0 完成 v1 握手并报告三种认证方式。未登录或调用模型。已安装的 Pi 只在帮助里确认了 text、json 和 rpc 模式，尚未验证 ACP 接入。
+- 在隔离环境下启动 `agy acp`，Antigravity ACP Server 1.6.0 完成 v1 握手并报告三种认证方式。Pi 通过原生 RPC 接入。各入口的验证范围见[运行时矩阵](runtimes.md)。
 - 有可信的 TurnForge 0.1.4 源码（本次为 `1051d50`）、Node 和已缓存的 Cargo 依赖时，运行 `python3 scripts/check-downstream.py /path/to/turnforge`。脚本离线创建临时测试清单，使用 AgentPools 0.2.0、TurnForge SQLite 和该仓库的 Node 测试 Agent。客户端不引入本地路径依赖。
 - [下游测试](../scripts/downstream.rs)与[持久授权联测](../scripts/approvals.rs)共五项用例连续三轮通过。两个租约分别运行主聊与专题。断开后严格恢复专题，取消主聊后可继续提问。重复提交已完成的专题请求不产生新 RPC。核对 SQLite 历史、取消次数和工作线程退出。同一专题连续两轮只启动一个进程，重置后重新加载，切换主聊另开连接。单工作线程和单等待位占满后额外租约请求返回 QueueFull。取消后收到迟到的正常结束时，保留未决记录，原请求重试返回 Pending，工作线程仍能服务另一专题。尚未接入生产应用。
 - 用受控 ACP、Codex 进程和 TurnForge SQLite 验证指定工具授权。ACP 覆盖重启恢复、用户和专题隔离、工具名差异，两个适配器均在原连接上验证撤销。实际工具执行前的资源鉴权仍由宿主负责。
@@ -41,7 +44,7 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 
 | 阶段 | 状态 | 验收条件 |
 | --- | --- | --- |
-| 1. 核心会话 | 单会话完成 | 新建、严格恢复、显式允许新建、历史隔离和连接关闭已覆盖。独立连接并发隔离已覆盖，已验证双租约调度和同一会话的进程复用 |
+| 1. 核心会话 | 已覆盖独立连接和共享 ACP 连接 | 新建、严格恢复、显式允许新建、历史隔离和连接关闭已覆盖。独立连接并发隔离已覆盖，已验证双租约调度和同一会话的进程复用。OpenCode 和 Antigravity 已用[双会话示例](../examples/sessions.rs)验证同一连接新建与关闭 |
 | 2. 标准 ACP 对话 | 输入与文本输出已验证 | 受控进程验证五类输入、多轮流式文本、取消、超时、断线后不重发和进程回收。配置、工具事件与用量快照已覆盖，仍需各平台原生实测与非文本内容输出支持 |
 | 3. 宿主能力与 MCP | 标准链路已验证 | 权限策略、会话表单、MCP 配置及 OpenCode 重启后调用已覆盖。支持宿主报告发现和 Codex 按线程检查，已验证本机 HTTP 和 SSE 恢复，仍需验证各厂商工作区约束及下游实际工具桥 |
 | 4. 原生适配器 | Codex 核心与交互链路通过 | 支持图文音频输入、原生提问、标准 MCP 表单、按次工具审批、分页、工具事件、运行中追加文本、分支、压缩及会话管理。支持轮间切换审批、HTTPS 确认与可选嵌套 openaiForm。旧式历史仍待补。Claude CLI 的双向 stream-json 单独验证 |
@@ -50,12 +53,8 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 
 ## 运行时取舍
 
-| TS 入口 | 初步安排 |
-| --- | --- |
-| `codex-native` | 已通过 `codex` 功能接入 App Server。默认保留线程，无需 ACP 桥 |
-| `claude-native` | 保留 CLI 方向，独立验证权限、恢复和版本兼容 |
-| `opencode`、`opencode-v2`、`deepseek`、`gemini`、`copilot`、`cursor-cli`、`antigravity-cli`、自定义运行时 | 逐项验证实际启动命令、登录方式、传输协议和能力，不凭名称宣称兼容 |
-| `pi-native` | 单独评估原生协议和控制能力 |
-| `codex-acp`、`claude`、`agy`、`claude-sdk` | 首版不内置旧桥或可选 JS SDK。当前 TS 调用方与默认值不变，迁移前核对 DawnSight 等项目的回退路径 |
+[运行时目录](runtimes.md)只保留 CLI 自带协议的 8 个入口。所有适配器位于同一个 crate。启用 `runtimes` 后可用 `Session::prompt_acp`、`on_update` 和 `controls` 统一发起请求、接收更新和查询控制能力。`claude` 和 `agy` 分别指向 Claude Code 和 Antigravity 官方 CLI。Claude 和 Pi 支持显式指定内置工具。Claude 的 `can_use_tool` 可由宿主逐次处理。Pi 缺少同类审核入口。
+
+Linux 本机使用隔离 HOME、临时工作目录、占位密钥和回环模拟模型。在 Claude Code 和 Pi 上各连续发送两轮，接收每轮回复，再用保存的原 ID 重启续聊。第三轮在模拟模型侧确认包含前两轮提问。这两个入口另用不存在的 UUID 测试，均在发送模型请求前失败。
 
 宿主显式指定外部工具链和输入内容。客户端不会自动选择供应商或下载 CLI。外部 Agent 如何调用模型由其自身配置决定。

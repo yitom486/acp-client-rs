@@ -1,0 +1,372 @@
+use super::{
+    PromptRequest, PromptResponse, Protocol, Runtime, SessionNotification, StopReason, Usage,
+    native,
+};
+use crate::{
+    adapters::{events::Subscription, sessions::SessionPage},
+    prompt::ContentBlock,
+};
+
+use crate::{
+    Error, OpenMode, OpenedSession,
+    adapters::{codex, stdio},
+};
+use std::path::Path;
+
+/// Launch a selected executable using conservative defaults. The host must approve
+/// the executable, working directory and inherited environment.
+pub struct Launch<'a> {
+    /// Built-in selected by ID.
+    pub runtime: &'static Runtime,
+    /// Absolute path to the CLI executable.
+    pub program: &'a Path,
+    /// Setup, turn and output budgets.
+    pub limits: stdio::Limits,
+}
+
+impl<'a> Launch<'a> {
+    /// Prepare a launch without starting a subprocess.
+    pub fn new(runtime: &'static Runtime, program: &'a Path) -> Self {
+        Self {
+            runtime,
+            program,
+            limits: Default::default(),
+        }
+    }
+
+    /// Start one conversation. No automatic installation, login or protocol fallback.
+    pub async fn open(self, cwd: &Path, mode: OpenMode<'_>) -> Result<Session, Error> {
+        if !cwd.is_absolute() {
+            return Err(Error::RelativeDirectory);
+        }
+        if !self.program.is_absolute() {
+            return Err(Error::Configuration);
+        }
+        match self.runtime.protocol {
+            Protocol::Acp => {
+                let options = self.limits.into();
+                self.open_acp(cwd, mode, options, None).await
+            }
+            Protocol::Codex => {
+                let mut config = codex::Config::default();
+                config.limits = self.limits;
+                self.open_codex(cwd, mode, config).await
+            }
+            Protocol::Pi | Protocol::Claude => {
+                self.open_native(cwd, mode, Default::default()).await
+            }
+        }
+    }
+    /// Open Claude or Pi with explicit built-in tools. Only use trusted, isolated workspaces.
+    pub async fn open_native(
+        self,
+        cwd: &Path,
+        mode: OpenMode<'_>,
+        tools: super::NativeTools,
+    ) -> Result<Session, Error> {
+        if !cwd.is_absolute() {
+            return Err(Error::RelativeDirectory);
+        }
+        if !self.program.is_absolute()
+            || !matches!(self.runtime.protocol, Protocol::Pi | Protocol::Claude)
+            || (self.runtime.protocol == Protocol::Pi && tools.reviewer.is_some())
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(Session(Backend::Native(Box::new(
+            native::Chat::open(self, cwd, mode, tools).await?,
+        ))))
+    }
+    /// Pass trusted MCP descriptors, reviewers and limits. Options override launch limits.
+    pub async fn open_acp(
+        self,
+        cwd: &Path,
+        mode: OpenMode<'_>,
+        options: stdio::SessionOptions,
+        method: Option<&str>,
+    ) -> Result<Session, Error> {
+        self.open_acp_with_services(cwd, mode, options, method, Default::default())
+            .await
+    }
+    /// Open a standard ACP runtime with explicit host-side file or terminal handlers.
+    pub async fn open_acp_with_services(
+        self,
+        cwd: &Path,
+        mode: OpenMode<'_>,
+        options: stdio::SessionOptions,
+        method: Option<&str>,
+        services: stdio::ClientServices,
+    ) -> Result<Session, Error> {
+        let conn = self
+            .connect_acp(cwd, mode, options, method, services)
+            .await?;
+        Ok(Session(Backend::Acp(Box::new(conn))))
+    }
+
+    /// Keep the ACP connection for direct session operations or conversion to a
+    /// SessionGroup. Reject runtimes speaking a different native protocol.
+    pub async fn connect_acp(
+        self,
+        cwd: &Path,
+        mode: OpenMode<'_>,
+        options: stdio::SessionOptions,
+        method: Option<&str>,
+        services: stdio::ClientServices,
+    ) -> Result<stdio::Connection, Error> {
+        let dialect = self.runtime.dialect.ok_or(Error::Configuration)?;
+        stdio::Connection::open_with_services(
+            self.runtime.acp_config(self.program)?,
+            cwd,
+            mode,
+            options,
+            method,
+            services.dialect(dialect),
+        )
+        .await
+    }
+    /// Use the selected executable with explicit Codex sandbox, approval, MCP and limit settings.
+    pub async fn open_codex(
+        self,
+        cwd: &Path,
+        mode: OpenMode<'_>,
+        config: codex::Config,
+    ) -> Result<Session, Error> {
+        Ok(Session(Backend::Codex(Box::new(
+            self.connect_codex(cwd, mode, config).await?,
+        ))))
+    }
+    /// Keep the native connection to use Codex operations or convert it to a ThreadGroup.
+    pub async fn connect_codex(
+        self,
+        cwd: &Path,
+        mode: OpenMode<'_>,
+        mut config: codex::Config,
+    ) -> Result<codex::Conversation, Error> {
+        if self.runtime.protocol != Protocol::Codex || !self.program.is_absolute() {
+            return Err(Error::Configuration);
+        }
+        config.program = self.program.to_owned();
+        codex::Conversation::open(config, cwd, mode).await
+    }
+    /// Read one page without starting a conversation.
+    pub async fn list_sessions(
+        &self,
+        cwd: &Path,
+        archived: bool,
+        cursor: Option<&str>,
+    ) -> Result<SessionPage, Error> {
+        if !self.program.is_absolute() {
+            return Err(Error::Configuration);
+        }
+        match self.runtime.protocol {
+            Protocol::Acp => {
+                stdio::list_sessions(
+                    self.runtime.acp_config(self.program)?,
+                    cwd,
+                    archived,
+                    cursor,
+                    self.limits,
+                )
+                .await
+            }
+            Protocol::Codex => {
+                let mut config = codex::Config::default();
+                config.program = self.program.to_owned();
+                config.limits = self.limits;
+                codex::list_sessions(&config, cwd, archived, cursor).await
+            }
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+}
+
+enum Backend {
+    Acp(Box<stdio::Connection>),
+    Codex(Box<codex::Conversation>),
+    Native(Box<native::Chat>),
+}
+
+/// One live conversation with ACP-shaped prompts and updates.
+#[must_use = "await disconnect to release the agent process"]
+pub struct Session(Backend);
+
+/// Successful completion retains the original transport's stop information.
+#[derive(Debug)]
+pub enum Turn {
+    /// ACP stop reason.
+    Acp(stdio::StopReason),
+    /// Codex turn ID.
+    Codex(String),
+    /// Claude result or Pi settlement.
+    Complete,
+}
+
+impl Session {
+    /// Latest observed children for this parent. Empty when the protocol does not expose them.
+    pub fn children(&self) -> Vec<crate::adapters::events::ChildSession> {
+        match &self.0 {
+            Backend::Acp(c) => c.conversation().children(),
+            Backend::Codex(c) => c.children(),
+            Backend::Native(c) => c.events.children(),
+        }
+    }
+    /// Session identifier to persist together with the runtime and workspace.
+    pub fn opened(&self) -> &OpenedSession {
+        match &self.0 {
+            Backend::Acp(c) => c.opened(),
+            Backend::Codex(c) => c.opened(),
+            Backend::Native(c) => &c.opened,
+        }
+    }
+
+    /// Stream one text prompt in order.
+    pub async fn prompt(&mut self, text: &str, emit: impl FnMut(&str)) -> Result<Turn, Error> {
+        self.prompt_until(text, std::future::pending(), emit).await
+    }
+
+    /// A cancelled Claude or Pi prompt discards the process. Remote effects are uncertain.
+    pub async fn prompt_until(
+        &mut self,
+        text: &str,
+        cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<Turn, Error> {
+        self.prompt_blocks_until(vec![text.to_owned().into()], cancel, emit)
+            .await
+    }
+
+    /// Send typed content without discarding or reordering unsupported attachments.
+    pub async fn prompt_blocks_until(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<Turn, Error> {
+        match &mut self.0 {
+            Backend::Acp(c) => c
+                .run(async |chat| chat.prompt_blocks_until(blocks, cancel, emit).await)
+                .await
+                .map(Turn::Acp),
+            Backend::Codex(c) => c
+                .prompt_blocks_until(blocks, cancel, emit)
+                .await
+                .map(Turn::Codex),
+            Backend::Native(c) => c.prompt(blocks, None, cancel, emit).await.map(|_| {
+                if c.reason == StopReason::EndTurn {
+                    Turn::Complete
+                } else {
+                    Turn::Acp(c.reason)
+                }
+            }),
+        }
+    }
+
+    /// Steer one active Codex or Pi turn. Create a fresh channel with codex::steering.
+    pub async fn prompt_steerable(
+        &mut self,
+        text: &str,
+        receiver: codex::SteeringReceiver,
+        cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<Turn, Error> {
+        match &mut self.0 {
+            Backend::Codex(c) => c
+                .prompt_steerable(text, receiver, cancel, emit)
+                .await
+                .map(Turn::Codex),
+            Backend::Native(c) if c.pi => {
+                c.prompt(vec![text.to_owned().into()], Some(receiver), cancel, emit)
+                    .await?;
+                Ok(if c.reason == StopReason::EndTurn {
+                    Turn::Complete
+                } else {
+                    Turn::Acp(c.reason)
+                })
+            }
+            _ => Err(Error::MethodNotFound),
+        }
+    }
+    /// Observe activity without text or raw tool payloads.
+    pub fn subscribe(&self) -> Subscription {
+        match &self.0 {
+            Backend::Acp(c) => c.conversation().subscribe(),
+            Backend::Codex(c) => c.subscribe(),
+            Backend::Native(c) => c.events.subscribe(),
+        }
+    }
+    /// Replace the synchronous live ACP update sink. Do not block it or log private content.
+    pub fn on_update(&mut self, send: impl Fn(SessionNotification) + Send + Sync + 'static) {
+        let id = self.opened().id.clone();
+        let events = match &mut self.0 {
+            Backend::Acp(c) => c.conversation_mut().events_mut(),
+            Backend::Codex(c) => &mut c.events,
+            Backend::Native(c) => &mut c.events,
+        };
+        events.on_update(id, send);
+    }
+    /// Run an ACP-shaped turn locally. Attach on_update first for streamed content.
+    /// Only confirmed cancellation becomes a cancelled stop reason.
+    pub async fn prompt_acp(
+        &mut self,
+        request: PromptRequest,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<PromptResponse, Error> {
+        if request.session_id.0.as_ref() != self.opened().id {
+            return Err(Error::SessionMismatch);
+        }
+        if request.meta.is_some() {
+            return Err(Error::Configuration);
+        }
+        let reason = match self
+            .prompt_blocks_until(request.prompt, cancel, |_| {})
+            .await
+        {
+            Ok(Turn::Acp(reason)) => reason,
+            Ok(_) => StopReason::EndTurn,
+            Err(Error::Cancelled) => return Ok(PromptResponse::new(StopReason::Cancelled)),
+            Err(e) => return Err(e),
+        };
+        Ok(match &self.0 {
+            Backend::Acp(c) => c.conversation().prompt_response(reason),
+            Backend::Codex(c) => codex_response(c, reason),
+            Backend::Native(c) => PromptResponse::new(reason).usage(c.usage.clone()),
+        })
+    }
+    /// Borrow the connection for agent-specific operations using Connection::run.
+    pub fn acp_mut(&mut self) -> Option<&mut stdio::Connection> {
+        if let Backend::Acp(c) = &mut self.0 {
+            Some(c)
+        } else {
+            None
+        }
+    }
+    /// Access native history, steering, rollback, account and model settings.
+    pub fn codex_mut(&mut self) -> Option<&mut codex::Conversation> {
+        if let Backend::Codex(c) = &mut self.0 {
+            Some(c)
+        } else {
+            None
+        }
+    }
+    /// Finish the local process without requesting remote deletion.
+    pub async fn disconnect(self) -> Result<(), Error> {
+        match self.0 {
+            Backend::Acp(c) => c.disconnect().await,
+            Backend::Codex(c) => c.disconnect().await,
+            Backend::Native(c) => c.disconnect().await,
+        }
+    }
+}
+
+pub(super) fn codex_response(c: &codex::Conversation, reason: StopReason) -> PromptResponse {
+    PromptResponse::new(reason).usage(c.turn_usage().map(|t| {
+        Usage::new(t.total_tokens, t.input_tokens, t.output_tokens)
+            .thought_tokens(t.reasoning_output_tokens)
+            .cached_read_tokens(t.cached_input_tokens)
+            .cached_write_tokens(t.cache_write_input_tokens)
+    }))
+}
+
+#[path = "controls.rs"]
+mod controls;
+pub use controls::Controls;

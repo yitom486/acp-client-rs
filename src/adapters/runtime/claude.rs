@@ -1,0 +1,275 @@
+//! Direct Claude Code stream-json transport.
+use super::native::Output;
+use crate::{Error, adapters::jsonl::Process};
+use serde_json::{Value, json};
+use std::path::Path;
+use uuid::Uuid;
+
+pub(super) async fn open(
+    program: &Path,
+    cwd: &Path,
+    resume: Option<&str>,
+    settings: &mut super::native::Settings,
+) -> Result<(Process, String), Error> {
+    let id = resume
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let flag = if resume.is_some() {
+        "--resume"
+    } else {
+        "--session-id"
+    };
+    let mut process = Process::spawn(
+        program,
+        cwd,
+        &[
+            "--print",
+            "--output-format",
+            "stream-json",
+            "--input-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+            "--tools",
+            &settings.tools.names,
+            "--strict-mcp-config",
+            flag,
+            &id,
+        ],
+    )?;
+    let init = json!({
+        "type": "control_request", "request_id": "open",
+        "request": {"subtype": "initialize"}
+    });
+    process.send(init).await?;
+    loop {
+        let msg = process.read().await?;
+        check_session(&msg, &id)?;
+        match msg["type"].as_str() {
+            Some("control_response") if msg["response"]["request_id"] == "open" => {
+                if msg["response"]["subtype"] != "success" {
+                    return Err(Error::Configuration);
+                }
+                let data = &msg["response"]["response"];
+                if let Some(commands) = data["commands"].as_array() {
+                    settings.commands = commands
+                        .iter()
+                        .filter_map(|c| c["name"].as_str().or_else(|| c.as_str()))
+                        .map(str::to_owned)
+                        .collect();
+                }
+                settings.model = data["model"].as_str().map(str::to_owned);
+                if let Some(models) = data["models"].as_array() {
+                    settings.models = models
+                        .iter()
+                        .filter_map(|m| m["value"].as_str().or_else(|| m["id"].as_str()))
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                return Ok((process, id));
+            }
+            Some("control_request") => decline(&mut process, &msg).await?,
+            Some("system" | "rate_limit_event") => {}
+            _ => return Err(Error::InvalidResponse),
+        }
+    }
+}
+
+pub(super) fn check_session(msg: &Value, id: &str) -> Result<(), Error> {
+    if msg.get("session_id").is_some_and(|actual| actual != id) {
+        return Err(Error::SessionMismatch);
+    }
+    Ok(())
+}
+
+pub(super) async fn decline(process: &mut Process, msg: &Value) -> Result<(), Error> {
+    let id = msg["request_id"].as_str().ok_or(Error::InvalidResponse)?;
+
+    let response = match msg["request"]["subtype"].as_str() {
+        Some("can_use_tool") => json!({"behavior":"deny","message":"No host reviewer"}),
+        Some("elicitation") => json!({"action":"decline"}),
+        _ => {
+            let error = json!({"subtype":"error","request_id":id,"error":"unsupported request"});
+            return process
+                .send(json!({"type":"control_response","response":error}))
+                .await;
+        }
+    };
+    let reply = json!({"subtype":"success","request_id":id,"response":response});
+    process
+        .send(json!({"type":"control_response","response":reply}))
+        .await
+}
+
+pub(super) async fn turn(
+    process: &mut Process,
+    id: &str,
+    out: &mut Output<impl FnMut(&str)>,
+    tools: &super::NativeTools,
+) -> Result<(), Error> {
+    let mut streamed = false;
+    let mut emitted = false;
+    loop {
+        let msg = out.next(process).await?;
+        check_session(&msg, id)?;
+        if msg["type"] != "control_request" && !msg["parent_tool_use_id"].is_null() {
+            continue;
+        }
+        match msg["type"].as_str().ok_or(Error::InvalidResponse)? {
+            "control_request" => review(process, id, &msg, tools).await?,
+            "rate_limit_event"
+                if matches!(
+                    msg["rate_limit_info"]["status"].as_str(),
+                    Some("rejected" | "allowed_warning")
+                ) =>
+            {
+                out.notice(crate::adapters::events::Notice::Quota)
+            }
+            "system" if msg["subtype"] == "compact_boundary" => {
+                out.compacting(agent_client_protocol::v1::schema::CompactionStatus::Completed)
+            }
+            "system" if msg["status"] == "compacting" => {
+                out.compacting(agent_client_protocol::v1::schema::CompactionStatus::InProgress)
+            }
+            "stream_event" => {
+                let event = &msg["event"];
+                if event["type"] == "message_start" {
+                    streamed = false;
+                }
+                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
+                {
+                    out.text(
+                        event["delta"]["text"]
+                            .as_str()
+                            .ok_or(Error::InvalidResponse)?,
+                    )?;
+                    streamed = true;
+                    emitted = true;
+                }
+            }
+            "user" | "assistant" => {
+                if let Some(blocks) = msg["message"]["content"].as_array() {
+                    for b in blocks {
+                        use crate::adapters::events::ToolCallStatus as Status;
+                        if b["type"] == "tool_use"
+                            && msg["type"] == "assistant"
+                            && let Some(key) = b["id"].as_str()
+                        {
+                            out.events.tool(
+                                key.into(),
+                                b["name"].as_str(),
+                                tool_kind(b["name"].as_str()),
+                                true,
+                                Some(Status::InProgress),
+                            );
+                        }
+                        if b["type"] == "tool_result"
+                            && msg["type"] == "user"
+                            && let Some(key) = b["tool_use_id"].as_str()
+                        {
+                            out.events.tool(
+                                key.into(),
+                                None,
+                                None,
+                                false,
+                                Some(if b["is_error"] == true {
+                                    Status::Failed
+                                } else {
+                                    Status::Completed
+                                }),
+                            );
+                        }
+                    }
+                }
+                if msg["type"] == "user" {
+                    continue;
+                }
+                if !streamed {
+                    let blocks = msg["message"]["content"]
+                        .as_array()
+                        .ok_or(Error::InvalidResponse)?;
+                    for block in blocks.iter().filter(|b| b["type"] == "text") {
+                        out.text(block["text"].as_str().ok_or(Error::InvalidResponse)?)?;
+                        emitted = true;
+                    }
+                }
+                streamed = false;
+            }
+            "result" => {
+                if msg["session_id"] != id {
+                    return Err(Error::SessionMismatch);
+                }
+                if msg["subtype"] == "interrupted" || msg["interrupted"] == true {
+                    return Err(Error::Cancelled);
+                }
+                out.usage = super::native::tokens(&msg["usage"], false);
+                out.reason = match msg["subtype"].as_str() {
+                    Some("error_max_turns") => super::StopReason::MaxTurnRequests,
+                    Some("success") if msg["is_error"] != true => match msg["stop_reason"].as_str()
+                    {
+                        Some("max_tokens") => super::StopReason::MaxTokens,
+                        Some("refusal") => super::StopReason::Refusal,
+                        _ => super::StopReason::EndTurn,
+                    },
+                    _ => return Err(Error::TurnFailed),
+                };
+                if out.reason == super::StopReason::EndTurn
+                    && !emitted
+                    && let Some(text) = msg["result"].as_str()
+                {
+                    out.text(text)?;
+                }
+                return Ok(());
+            }
+            _ => continue,
+        }
+        out.progress();
+    }
+}
+
+async fn review(
+    process: &mut Process,
+    session: &str,
+    msg: &Value,
+    tools: &super::NativeTools,
+) -> Result<(), Error> {
+    let request = &msg["request"];
+    let request_id = msg["request_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::InvalidResponse)?;
+    if request["subtype"] == "can_use_tool"
+        && request["input"].is_object()
+        && let Some(name) = request["tool_name"].as_str().filter(|s| !s.is_empty())
+        && tools.names.split(',').any(|n| n == name)
+        && let Some(handler) = &tools.reviewer
+        && handler(super::ClaudeApproval {
+            session_id: session.into(),
+            request_id: request_id.into(),
+            tool: name.into(),
+            input: request["input"].clone(),
+        })
+        .await
+    {
+        return process.send(json!({"type":"control_response","response":{
+                "subtype":"success","request_id":request_id,"response":{"behavior":"allow","updatedInput":request["input"]}
+            }})).await;
+    }
+    decline(process, msg).await
+}
+
+fn tool_kind(name: Option<&str>) -> Option<crate::adapters::events::ToolKind> {
+    use crate::adapters::events::ToolKind;
+    match name? {
+        "Read" => Some(ToolKind::Read),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Some(ToolKind::Edit),
+        "Bash" | "PowerShell" => Some(ToolKind::Execute),
+        "Grep" | "Glob" | "WebSearch" => Some(ToolKind::Search),
+        "WebFetch" => Some(ToolKind::Fetch),
+        "EnterPlanMode" | "ExitPlanMode" => Some(ToolKind::SwitchMode),
+        _ => None,
+    }
+}

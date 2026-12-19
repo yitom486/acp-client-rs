@@ -4,7 +4,30 @@
 
 本地开发版本为 `0.1.0`，尚未发布。启用 `stdio` 后可启动本地 ACP Agent，在同一个会话中进行多轮流式文本对话。可单独启用 `codex` 连接原生 Codex App Server。当前没有 Node 或 Python 绑定。架构与后续工作见[设计说明](docs/architecture.md)和[迁移清单](docs/migration.md)。
 
-原生桌面应用 [ForgeDesk](https://github.com/yitom486/forge-desk) 已独立维护。它使用 [TurnForge](https://github.com/yitom486/turnforge) 管理会话和执行记录，通过本库连接 Codex App Server。桌面构建和下载见 [ForgeDesk Actions](https://github.com/yitom486/forge-desk/actions/workflows/forge-desk.yml)。
+原生桌面应用 [ForgeDesk](https://github.com/yitom486/forge-desk) 已独立维护。它使用 [TurnForge](https://github.com/yitom486/turnforge) 管理会话和执行记录，通过本库连接 Codex App Server 和标准 ACP 智能体。桌面构建和下载见 [ForgeDesk Actions](https://github.com/yitom486/forge-desk/actions/workflows/forge-desk.yml)。
+
+## 接入与替换
+
+[宿主、客户端与工具的绑定规范](docs/bindings.md)说明哪些接口属于 ACP 或 MCP，哪些直接依赖本库，以及换客户端时如何核对会话归属和工具授权。AgentPools 和 TurnForge 的核心可以使用其他客户端。ForgeDesk 的接入代码依赖本库，需单独升级。当前统一入口已覆盖八个 CLI 的基础会话操作，实际业务迁移和发布验收见[能力对照](docs/parity.md#下一批验收)。
+
+## 按智能体启动
+
+`acp-client` 在一个 crate 内管理 8 个 CLI 直连入口。启用 `runtimes` 后，五个入口使用 CLI 自带的 ACP，Codex、Claude Code 和 Pi 分别使用 App Server、stream-json 和 JSONL RPC。统一入口可新建或恢复会话、发送内容块、订阅更新、选择模型并查询会话操作。`Session::prompt_acp` 和 `Session::on_update` 使用官方 SDK 的 v1 类型。各版本实测范围和限制见[运行时支持矩阵](docs/runtimes.md)。
+
+```sh
+# 仅列出候选路径，不启动智能体
+cargo run --locked --features runtimes --example runtime
+# 指定已安装且可信的程序，发送提问可能产生费用
+printf '请介绍当前项目\n' | cargo run --locked --features runtimes --example runtime -- opencode /absolute/path/to/opencode
+```
+
+宿主指定已安装的 CLI 绝对路径，客户端直接启动该程序。`agy` 调用官方 `agy acp`，`claude` 直连 Claude Code。单独使用 ACP 或 Codex 可以继续只启用 `stdio` 或 `codex`。
+
+### 官方 SDK 的范围
+
+这里锁定 [agent-client-protocol 5.9.0](https://docs.rs/agent-client-protocol/5.9.0/agent_client_protocol/)，使用 ACP v1。SDK 负责消息类型、编解码、连接和请求路由。客户端实现[能力协商](https://agentclientprotocol.com/protocol/v1/initialization)、审批决策、错误处理及[厂商扩展](https://agentclientprotocol.com/protocol/v1/extensibility)。启用 Rust 功能开关只会提供相应类型和协议方法，仍需核对服务端声明、会话配置和当前游标。
+
+[统一调用示例](examples/runtime.rs)直接使用 `PromptRequest`、`SessionNotification` 和 `PromptResponse`。三个原生协议都在进程内映射。已有的 `prompt`、`prompt_until` 和专用接口可继续使用。详见[映射与限制](docs/runtimes.md)、[逐方法核对表](docs/protocol-matrix.md)和[TS 功能对照](docs/parity.md)。
 
 ## 运行
 
@@ -37,6 +60,12 @@ cargo run --locked --example in_process
 
 [AgentPools 与 TurnForge 联测](scripts/downstream.rs)展示了会话归属检查。工作区、用户、频道、专题和已绑定远端 ID 都一致时才复用，切换身份或配置时关闭旧连接。断线后只能按已保存 ID 严格恢复。取消未确认时保留未决记录，等待宿主核实执行结果，禁止自动重发。
 
+### 用同一套 ACP 类型管理多个会话
+
+八个入口都可以从 `Launch::new(runtime, program).sessions(cwd)?` 开始。使用官方 SDK 的 `NewSessionRequest`、`SessionId`、`PromptRequest`、`SessionNotification` 和 `CloseSessionRequest`。上层可以通过 `agent_capabilities()` 判断远端是否支持关闭。详见[统一调用与能力边界](docs/runtimes.md)和[双会话示例](examples/sessions.rs)。
+
+标准 ACP 和 Codex 分别复用一个 ACP 连接和一个 App Server。Claude Code 和 Pi 各会话使用独立原生进程。组内固定工作区和登录身份。使用跨会话操作前需要确认对应 CLI 版本允许并发提问。已有的 `stdio::SessionGroup` 和 `codex::ThreadGroup` 入口仍然可用。
+
 ### Codex 运行中追加文本与压缩
 
 在 `with_session` 内同时驱动对话和追加请求。每轮新建一对句柄，追加不会自动转为下一轮提问。
@@ -57,7 +86,7 @@ accepted?;
 
 `adapters::runtime::find_program("codex")` 仅查找 PATH 中绝对目录下的指定程序，不执行命令。宿主确认路径和启动参数后再调用探测接口。探测会启动本地进程，不会创建会话。
 
-- 标准 ACP 使用 `stdio::probe(agent, limits).await?` 校验 v1 握手。读取返回的 `agent_info`、`agent_capabilities` 和 `auth_methods`。版本和认证方法由 Agent 自报，后者无法证明当前已经登录。
+- 标准 ACP 使用 `stdio::probe(agent, limits).await?` 校验 v1 握手。读取返回的 `agent_info`、`agent_capabilities` 和 `auth_methods`。版本和认证方法由 Agent 自报，后者无法证明当前已经登录。`stdio::auth_status`、`quota_status`、`list_providers` 和 `session_options` 可按声明读取快照。`Connection::open_authenticated` 允许在同一连接上完成认证再开会话。`authenticate`、`logout` 和 `unarchive` 仅在宿主明确调用时执行。`logout` 可能影响共用该账户的其他进程。连接收到主动推送后，`chat.auth_snapshot()` 和 `chat.quota_snapshot()` 可分别读取该连接的最新状态。
 - Codex 使用 `codex::probe(&config, cwd).await?` 取得服务器身份字符串与默认账户状态。打开会话后也能用 `chat.account().await?` 查询默认账户。客户端不请求刷新凭据，也不保留邮箱、用户 ID 或工作区名称。没有账户时结合 `requires_openai_auth` 判断当前提供商是否要求 OpenAI 凭据。探测成功只说明已用的方法可用。
 - Codex 的 `chat.rate_limits().await?` 按当前线程的提供商显式查询账户用量窗口，可能访问提供商。优先按 `rate_limits_by_limit_id` 分组展示，避免把兼容视图 `rate_limits` 重复累加。缺失窗口表示未知。不要用会话 Token 用量推算账户余额。
 
@@ -209,7 +238,7 @@ let options = SessionOptions {
 
 两种适配器共用[字段校验](src/adapters/forms.rs)。提交时检查字段名、必填项、类型、Unicode 字符数、选项、数值范围、多选项数和 Rust 正则。格式提示和业务规则仍由宿主检查。
 
-[URL 交互](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)默认取消。启用后仅接收无内嵌用户名或密码的 HTTPS 链接。宿主应展示来源与实际目标，取得用户明确同意后再打开，避免记录敏感链接。客户端不会访问链接。`adapters::elicitation::UrlDecision::Accept` 只表示用户同意，不能据此判定登录成功。详见[宿主交互设计](docs/architecture.md)。
+[URL 交互](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)默认取消。启用后仅接收无内嵌用户名或密码的 HTTPS 链接。宿主应展示来源与实际目标，取得用户明确同意后再打开，避免记录敏感链接。客户端不会访问链接。`adapters::elicitation::UrlDecision::Accept` 只表示用户同意。标准 ACP 的 `SessionEvent::ElicitationComplete` 仅表明交互结束，登录结果仍需查询。详见[宿主交互设计](docs/architecture.md)。
 
 命令行示例可在 Agent 路径之前重复传入 `--mcp-stdio 名称 可执行路径`。另加 `--auto` 才启用全自动。示例只处理文本批次，不提供交互审批界面。
 

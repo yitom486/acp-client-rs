@@ -43,6 +43,8 @@ fn main() {
         .open(dir.join("events"))
         .unwrap();
     let mut pending = None;
+    let mut created = 0;
+    let mut turns = std::collections::HashMap::<String, Value>::new();
     let session = "fixture-1";
     for line in io::stdin().lock().lines() {
         let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -50,6 +52,88 @@ fn main() {
         let params = &msg["params"];
         let method = msg["method"].as_str().unwrap_or("answer");
         writeln!(log, "{method}").unwrap();
+        if mode == "group" {
+            let key = params["sessionId"].as_str().unwrap_or_default();
+            match method {
+                "initialize" => respond(
+                    id,
+                    json!({"protocolVersion":1,"agentCapabilities":{"loadSession": true,"quota":{},"sessionCapabilities":{"close":{}}}}),
+                ),
+                "session/new" => {
+                    assert_eq!(params["cwd"], json!(dir));
+                    created += 1;
+                    if dir.join("duplicate").exists() {
+                        created = 1;
+                    }
+                    respond(id, json!({"sessionId":format!("s{created}")}));
+                }
+                "session/load" if key == "missing" => send(
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":"missing"}}),
+                ),
+                "session/load" if key == "stall" => (),
+                "session/load" => {
+                    chunk(key, "agent_message_chunk", "history");
+                    respond(id, json!({}));
+                }
+                "session/close" => respond(id, json!({})),
+                "session/prompt" => match params["prompt"][0]["text"].as_str().unwrap() {
+                    "exit" => return,
+                    "hold" => {
+                        turns.insert(key.into(), id.clone());
+                        chunk(key, "agent_message_chunk", "ready");
+                    }
+                    "check" => {
+                        turns.insert(key.into(), id.clone());
+                        if turns.len() == 2 {
+                            send(
+                                json!({"jsonrpc":"2.0","method":"quota/status_update","params":{"pools":[]}}),
+                            );
+                            for s in ["s2", "s1"] {
+                                chunk(s, "agent_message_chunk", s);
+                                send(
+                                    json!({"jsonrpc":"2.0","method":"opencode/session/child_update","params":{"rootSessionId":s,"childSessionId":format!("child-{s}"),"type":"status","status":"running"}}),
+                                );
+                                send(
+                                    json!({"jsonrpc":"2.0","id":s,"method":"session/request_permission","params":{
+                                        "sessionId":s, "toolCall":{"toolCallId":"same","title":"test"},
+                                        "options":[{"optionId":"yes","name":"Permit","kind":"allow_once"}]
+                                    }}),
+                                );
+                            }
+                        }
+                    }
+                    "unscoped" => {
+                        turns.insert(key.into(), id.clone());
+                        send(
+                            json!({"jsonrpc":"2.0","id":key,"method":"cursor/create_plan","params":{"plan":"unscoped"}}),
+                        );
+                    }
+                    _ => {
+                        chunk(key, "agent_message_chunk", key);
+                        respond(id, json!({"stopReason":"end_turn"}));
+                    }
+                },
+                "answer" => {
+                    let s = id.as_str().unwrap();
+                    let answer = if msg.get("error").is_some() {
+                        "rejected"
+                    } else {
+                        msg["result"]["outcome"]["optionId"]
+                            .as_str()
+                            .unwrap_or("cancelled")
+                    };
+                    chunk(s, "agent_message_chunk", answer);
+                    respond(&turns.remove(s).unwrap(), json!({"stopReason":"end_turn"}));
+                }
+                "session/cancel" => respond(
+                    &turns.remove(key).unwrap(),
+                    json!({"stopReason":"cancelled"}),
+                ),
+                "$/cancel_request" => (),
+                _ => panic!("unexpected method {method}"),
+            }
+            continue;
+        }
         match method {
             "$/cancel_request" if mode == "stall-open" => continue,
             "initialize" if mode == "stall-open" => continue,
@@ -318,6 +402,11 @@ fn main() {
             }
             "answer" => {
                 if id == "url" {
+                    for key in ["unknown", "url-1", "url-1"] {
+                        send(
+                            json!({"jsonrpc":"2.0","method":"elicitation/complete","params":{"elicitationId":key}}),
+                        );
+                    }
                     assert!(msg["result"]["content"].is_null());
                     chunk(
                         session,

@@ -7,10 +7,25 @@ publish = false
 
 [features]
 default = []
-stdio = ["dep:regex", "dep:url", "dep:which", "agent-client-protocol/unstable_session_fork", "agent-client-protocol/unstable_session_archive", "agent-client-protocol/unstable_end_turn_token_usage", "tokio/sync", "dep:base64", "dep:mime", "agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
+stdio = ["dep:regex", "dep:url", "dep:which", "agent-client-protocol/unstable_session_fork", "agent-client-protocol/unstable_session_archive", "agent-client-protocol/unstable_end_turn_token_usage", "agent-client-protocol/unstable_quota", "agent-client-protocol/unstable_session_options", "agent-client-protocol/unstable_session_status", "agent-client-protocol/unstable_session_rewind", "agent-client-protocol/unstable_llm_providers", "agent-client-protocol/unstable_prompt_suggestions", "tokio/sync", "dep:base64", "dep:mime", "agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
 codex = ["dep:regex", "dep:url", "dep:which", "tokio/sync", "dep:base64", "dep:mime", "dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
 structured-forms = ["codex", "dep:jsonschema"]
 test-agent = ["stdio"]
+runtimes = ["stdio", "codex", "dep:uuid"]
+
+[[example]]
+name = "runtime"
+required-features = ["runtimes"]
+
+[[example]]
+name = "sessions"
+required-features = ["runtimes"]
+
+[[bin]]
+name = "runtime-test-agent"
+path = "tests/fixtures/runtime.rs"
+required-features = ["test-agent", "runtimes"]
+test = false
 
 [[bin]]
 name = "acp-test-agent"
@@ -29,6 +44,7 @@ name = "codex"
 required-features = ["codex"]
 
 [dependencies]
+uuid = { version = "1", features = ["v4"], optional = true }
 jsonschema = { version = "0.66.1", optional = true, default-features = false }
 regex = { version = "1", optional = true }
 url = { version = "2.5", optional = true }

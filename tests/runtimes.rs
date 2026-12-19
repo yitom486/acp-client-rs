@@ -1,0 +1,827 @@
+#![cfg(all(feature = "test-agent", feature = "runtimes"))]
+use acp_client::{
+    Error, OpenMode,
+    adapters::runtime::{BUILTINS, Launch, Protocol, Turn, lookup},
+};
+use std::{path::Path, time::Duration};
+use tempfile::tempdir;
+
+fn launch(name: &str) -> Launch<'static> {
+    Launch::new(
+        lookup(name).unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_runtime-test-agent")),
+    )
+}
+
+#[test]
+fn registry_only_selects_direct_cli_protocols() {
+    let ids: Vec<_> = BUILTINS.iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids,
+        [
+            "codex-native",
+            "claude-native",
+            "pi-native",
+            "antigravity-cli",
+            "copilot",
+            "opencode",
+            "cursor-cli",
+            "deepseek"
+        ]
+    );
+    for (alias, id) in [
+        ("codex", "codex-native"),
+        ("codex-app-server", "codex-native"),
+        ("claude", "claude-native"),
+        ("claude-stream-json", "claude-native"),
+        ("agy", "antigravity-cli"),
+        ("cursor", "cursor-cli"),
+        ("pi", "pi-native"),
+    ] {
+        assert_eq!(lookup(alias).unwrap().id, id);
+    }
+    for id in [
+        "codex-acp",
+        "claude-sdk",
+        "claude-agent-acp",
+        "agy-acp",
+        "gemini",
+        "opencode-v2",
+        "untrusted-cli",
+    ] {
+        assert!(lookup(id).is_none(), "{id}");
+    }
+    for (program, protocol) in [
+        ("codex", Protocol::Codex),
+        ("claude", Protocol::Claude),
+        ("pi", Protocol::Pi),
+    ] {
+        let r = lookup(program).unwrap();
+        assert_eq!(r.program, Some(program));
+        assert_eq!(r.protocol, protocol);
+    }
+}
+
+#[test]
+fn cli_programs_and_lookup_names_are_unique() {
+    let mut programs = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    for runtime in BUILTINS {
+        assert_eq!(runtime.dialect.is_some(), runtime.protocol == Protocol::Acp);
+        let program = runtime.program.expect("each built-in targets a local CLI");
+        assert!(programs.insert(program), "duplicate CLI: {program}");
+        for name in std::iter::once(runtime.id).chain(runtime.aliases.iter().copied()) {
+            assert!(!name.is_empty() && name.trim() == name);
+            assert!(names.insert(name), "duplicate ID or alias: {name}");
+            assert_eq!(lookup(name).unwrap().id, runtime.id);
+        }
+    }
+}
+
+#[test]
+fn acp_recipes_use_cli_subcommands_directly() {
+    let exe = std::env::current_exe().unwrap();
+    for (id, program, args) in [
+        ("copilot", Some("copilot"), vec!["--acp", "--stdio"]),
+        ("opencode", Some("opencode"), vec!["acp"]),
+        ("cursor-cli", Some("agent"), vec!["acp"]),
+        ("deepseek", Some("dsh"), vec!["--profile", "acp"]),
+        ("antigravity-cli", Some("agy"), vec!["acp"]),
+        ("agy", Some("agy"), vec!["acp"]),
+    ] {
+        let r = lookup(id).unwrap();
+        assert_eq!(r.program, program);
+        let cfg = r.acp_config(&exe).unwrap();
+        assert_eq!(cfg.command(), exe);
+        assert_eq!(cfg.arguments(), args);
+    }
+    assert!(lookup("pi").unwrap().acp_config(&exe).is_err());
+    assert!(
+        lookup("agy")
+            .unwrap()
+            .acp_config(Path::new("./agent"))
+            .is_err()
+    );
+}
+
+async fn exercise(id: &str, exe: &Path) {
+    let dir = tempdir().unwrap();
+    let mut saved = None;
+    for _ in 0..2 {
+        let launch = Launch::new(lookup(id).unwrap(), exe);
+        let mode = saved
+            .as_deref()
+            .map_or(OpenMode::New, OpenMode::RestoreOnly);
+        let mut chat = launch.open(dir.path(), mode).await.unwrap();
+        if let Some(previous) = saved {
+            assert_eq!(chat.opened().id, previous);
+        }
+        saved = Some(chat.opened().id.clone());
+        for text in ["first", "fallback"] {
+            let mut out = String::new();
+            chat.prompt(text, |s| out.push_str(s)).await.unwrap();
+            assert_eq!(out, text, "{id}");
+        }
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn standard_acp_recipes_open_stream_and_restore() {
+    for r in BUILTINS.iter().filter(|r| r.protocol == Protocol::Acp) {
+        exercise(r.id, launch(r.id).program).await;
+    }
+}
+
+#[tokio::test]
+async fn pi_settles_and_claude_declines_tools_without_duplicate_text() {
+    for id in ["pi", "claude"] {
+        exercise(id, launch(id).program).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_keeps_native_turn_id() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("mode"), "normal").unwrap();
+    let launch = Launch::new(
+        lookup("codex-native").unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_codex-test-server")),
+    );
+    let mut chat = launch.open(dir.path(), OpenMode::New).await.unwrap();
+    assert_eq!(chat.opened().id, "saved");
+    assert!(matches!(chat.prompt("hi",|_|{}).await.unwrap(),Turn::Codex(id) if id=="t1"));
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn reject_untrusted_or_ambiguous_launch_inputs() {
+    let dir = tempdir().unwrap();
+    for (id, mode, err) in [
+        ("pi", OpenMode::RestoreOnly("../file"), Error::Configuration),
+        (
+            "pi",
+            OpenMode::RestoreOrCreate("00000000-0000-0000-0000-000000000000"),
+            Error::SessionMismatch,
+        ),
+    ] {
+        assert_eq!(launch(id).open(dir.path(), mode).await.err(), Some(err));
+    }
+}
+
+#[tokio::test]
+async fn mismatches_limits_and_idle_close_the_native_session() {
+    let dir = tempdir().unwrap();
+    for (agent, text, err) in [
+        ("pi", "wrong", Error::InvalidResponse),
+        ("claude-native", "wrong", Error::SessionMismatch),
+        ("pi", "stall", Error::IdleTimedOut),
+        ("claude-native", "large", Error::OutputLimit),
+    ] {
+        let mut l = launch(agent);
+        if text == "stall" {
+            l.limits.idle = Some(Duration::from_millis(100));
+        }
+        if text == "large" {
+            l.limits.text_bytes = 3;
+        }
+        let mut chat = l.open(dir.path(), OpenMode::New).await.unwrap();
+        assert_eq!(chat.prompt(text, |_| panic!()).await.err(), Some(err));
+        assert_eq!(
+            chat.prompt("retry", |_| panic!()).await.err(),
+            Some(Error::SessionClosed)
+        );
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn cancellation_before_write_is_safe_and_after_write_is_uncertain() {
+    let dir = tempdir().unwrap();
+    let mut l = launch("pi");
+    l.limits.cancel_grace = Duration::from_millis(75);
+    let mut chat = l.open(dir.path(), OpenMode::New).await.unwrap();
+    assert_eq!(
+        chat.prompt_until("unused", async {}, |_| panic!())
+            .await
+            .err(),
+        Some(Error::Cancelled)
+    );
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut tx = Some(tx);
+    let turn = chat.prompt_until("hold", async { rx.await.unwrap() }, |_| {
+        tx.take().unwrap().send(()).unwrap()
+    });
+    assert_eq!(turn.await.err(), Some(Error::CancelUnconfirmed));
+    assert_eq!(
+        chat.prompt("retry", |_| panic!()).await.err(),
+        Some(Error::SessionClosed)
+    );
+}
+
+use acp_client::{
+    adapters::{
+        events::{Notice, SessionEvent},
+        runtime::{PromptRequest, SessionUpdate, StopReason},
+        stdio,
+    },
+    prompt::{ContentBlock, ImageContent},
+};
+use std::{
+    future::pending,
+    sync::{Arc, Mutex},
+};
+
+#[tokio::test]
+async fn typed_prompts_are_session_bound_and_stream_once() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("mode"), "normal").unwrap();
+    for name in ["opencode", "pi", "claude", "codex"] {
+        let mut l = launch(name);
+        if name == "codex" {
+            l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+        }
+        let mut chat = l.open(dir.path(), OpenMode::New).await.unwrap();
+        let id = chat.opened().id.clone();
+        let mut meta = chat.subscribe();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        chat.on_update(move |e| sink.lock().unwrap().push(e));
+        let req = PromptRequest::new("wrong", vec!["x".into()]);
+        assert_eq!(
+            chat.prompt_acp(req, pending()).await.err(),
+            Some(Error::SessionMismatch)
+        );
+        let native = matches!(name, "pi" | "claude");
+        let mut blocks = vec![
+            if native {
+                "image"
+            } else if name == "codex" {
+                "mapped-plan"
+            } else {
+                "hi"
+            }
+            .into(),
+        ];
+        if native {
+            blocks.push(ContentBlock::Image(ImageContent::new("eA==", "image/png")));
+        }
+        let result = chat
+            .prompt_acp(PromptRequest::new(id.clone(), blocks), pending())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.stop_reason,
+            if native {
+                StopReason::MaxTokens
+            } else {
+                StopReason::EndTurn
+            }
+        );
+        let updates = std::mem::take(&mut *events.lock().unwrap());
+        assert!(updates.iter().all(|u| u.session_id.to_string() == id));
+        let count = updates
+            .iter()
+            .filter(|u| matches!(u.update, SessionUpdate::AgentMessageChunk(_)))
+            .count();
+        assert!(count > 0, "{name}");
+        use acp_client::adapters::events::ToolKind;
+        let kind = if name == "codex" {
+            ToolKind::Execute
+        } else {
+            ToolKind::Read
+        };
+        assert!(
+            updates
+                .iter()
+                .any(|u| matches!(&u.update,SessionUpdate::ToolCall(call) if call.kind==kind)),
+            "{name}"
+        );
+        assert!(!serde_json::to_string(&updates).unwrap().contains("secret"));
+        if name == "codex" {
+            let mut exits = vec![];
+            while let Ok(event) = meta.try_recv() {
+                if let SessionEvent::ShellExit { id, code } = event {
+                    exits.push((id, code));
+                }
+            }
+            assert_eq!(exits, vec![("cmd".to_string(), 17)]);
+        }
+        if name == "opencode" {
+            assert!(updates.iter().any(|u|matches!(&u.update,SessionUpdate::UsageUpdate(v) if v.cost.as_ref().is_some_and(|c|c.amount==0.25 && c.currency=="USD"))));
+            assert!(updates.iter().any(|u|matches!(&u.update,SessionUpdate::AgentMessageChunk(chunk) if chunk.message_id.as_ref().is_some_and(|id|id.to_string()=="answer"))));
+        }
+        if name == "codex" {
+            assert!(updates.iter().any(|u|matches!(&u.update,SessionUpdate::Plan(plan) if plan.entries[0].content=="verify")));
+        }
+        if native {
+            assert_eq!(count, 1);
+            let usage = result.usage.unwrap();
+            assert_eq!(
+                (
+                    usage.total_tokens,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_read_tokens
+                ),
+                (9, 7, 2, Some(3))
+            );
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| matches!(u.update, SessionUpdate::ToolCall(_)))
+            );
+            assert!(
+                updates
+                    .iter()
+                    .any(|u| matches!(u.update, SessionUpdate::ToolCallUpdate(_)))
+            );
+        }
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn model_selection_and_controls_follow_the_active_protocol() {
+    let dir = tempdir().unwrap();
+    for (name, target) in [("pi", "org/b"), ("claude", "b"), ("copilot", "b")] {
+        let mut chat = launch(name).open(dir.path(), OpenMode::New).await.unwrap();
+        assert!(chat.model_ids().await.unwrap().iter().any(|s| s == target));
+        assert_eq!(
+            chat.select_model("unknown").await,
+            Err(Error::Configuration)
+        );
+        chat.select_model(target).await.unwrap();
+        assert_eq!(chat.model(), Some(target));
+        if name != "copilot" {
+            assert_eq!(chat.command_names().await.unwrap().unwrap(), ["fixture"]);
+            assert_eq!(
+                chat.set_thinking("invalid").await,
+                Err(Error::Configuration)
+            );
+            chat.set_thinking(if name == "pi" { "high" } else { "4096" })
+                .await
+                .unwrap();
+        }
+        assert_eq!(chat.controls().compact, name == "pi");
+        assert_eq!(chat.controls().archive, name == "copilot");
+        if name == "pi" {
+            assert_eq!(chat.compact().await.unwrap(), None);
+        } else {
+            assert_eq!(chat.compact().await, Err(Error::MethodNotFound));
+        }
+        assert_eq!(chat.fork().await, Err(Error::MethodNotFound));
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn explicit_account_and_session_operations_use_the_advertised_methods() {
+    let dir = tempdir().unwrap();
+    let l = launch("cursor");
+    let cfg = || l.runtime.acp_config(l.program).unwrap();
+    let limits = stdio::Limits {
+        setup: Duration::from_secs(3),
+        ..Default::default()
+    };
+    assert_eq!(
+        stdio::authenticate(cfg(), "unknown", limits).await,
+        Err(Error::Configuration)
+    );
+    stdio::authenticate(cfg(), "local", limits).await.unwrap();
+    assert_eq!(
+        stdio::auth_status(cfg(), limits).await.unwrap().state,
+        agent_client_protocol::v1::schema::AuthState::Authenticated
+    );
+    assert!(
+        stdio::quota_status(cfg(), limits)
+            .await
+            .unwrap()
+            .pools
+            .is_empty()
+    );
+    stdio::session_options(cfg(), dir.path(), limits)
+        .await
+        .unwrap();
+    stdio::unarchive(cfg(), "existing", limits).await.unwrap();
+    stdio::logout(cfg(), limits).await.unwrap();
+    let mut chat = l
+        .open_acp(dir.path(), OpenMode::New, limits.into(), Some("local"))
+        .await
+        .unwrap();
+    chat.acp_mut()
+        .unwrap()
+        .run(async |c| {
+            assert_eq!(
+                c.status().await?,
+                agent_client_protocol::v1::schema::SessionStatus::Open
+            );
+            assert_eq!(c.set_title(" ").await, Err(Error::Configuration));
+            assert_eq!(c.set_title("new").await?, "new");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn dialect_recognition_is_local_to_the_chosen_runtime() {
+    use serde_json::json;
+    assert_eq!(
+        stdio::Dialect::Copilot
+            .exit_code(&json!({"contents":[{"type":"shell_exit","exitCode":4}]})),
+        Some(4)
+    );
+    assert_eq!(
+        stdio::Dialect::OpenCode.exit_code(&json!({"metadata":{"exit":-1}})),
+        Some(-1)
+    );
+    assert_eq!(
+        stdio::Dialect::Antigravity.exit_code(&json!({"exit_code":123456789123_i64})),
+        None
+    );
+    let dir = tempdir().unwrap();
+    let text = "Upgrade your plan to continue";
+    for name in ["cursor", "copilot"] {
+        let mut chat = launch(name).open(dir.path(), OpenMode::New).await.unwrap();
+        let mut sub = chat.subscribe();
+        let mut out = String::new();
+        chat.prompt(text, |s| out.push_str(s)).await.unwrap();
+        if name == "cursor" {
+            assert_eq!(sub.try_recv().unwrap(), SessionEvent::Notice(Notice::Quota));
+            assert!(out.is_empty());
+        } else {
+            assert_eq!(out, text);
+        }
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn native_cancel_requires_both_ack_and_interrupted_terminal() {
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("confirm"), "").unwrap();
+    for name in ["pi", "claude"] {
+        let mut chat = launch(name).open(dir.path(), OpenMode::New).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut tx = Some(tx);
+        assert_eq!(
+            chat.prompt_until("hold", async { rx.await.unwrap() }, |_| tx
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap())
+                .await
+                .err(),
+            Some(Error::Cancelled)
+        );
+        assert_eq!(
+            chat.prompt("retry", |_| panic!()).await.err(),
+            Some(Error::SessionClosed)
+        );
+    }
+}
+#[tokio::test]
+async fn pi_steer_is_bound_to_one_turn_even_when_settlement_precedes_ack() {
+    let dir = tempdir().unwrap();
+    let mut chat = launch("pi").open(dir.path(), OpenMode::New).await.unwrap();
+    let (tx, rx) = acp_client::adapters::codex::steering();
+    let (turn, steer) = tokio::join!(
+        chat.prompt_steerable("hold", rx, pending(), |_| {}),
+        tx.steer("append")
+    );
+    turn.unwrap();
+    steer.unwrap();
+    assert_eq!(tx.steer("too late").await, Err(Error::SessionClosed));
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn filesystem_and_terminal_are_explicit_scoped_host_callbacks() {
+    use agent_client_protocol::v1::schema::{
+        CreateTerminalResponse, KillTerminalResponse, ReadTextFileResponse,
+        ReleaseTerminalResponse, TerminalExitStatus, TerminalOutputResponse,
+        WaitForTerminalExitResponse, WriteTextFileResponse,
+    };
+    let dir = tempdir().unwrap();
+    let services = stdio::ClientServices::default()
+        .create_terminal(|_| async { Ok(CreateTerminalResponse::new("owned")) });
+    assert_eq!(
+        launch("cursor")
+            .open_acp_with_services(
+                dir.path(),
+                OpenMode::New,
+                Default::default(),
+                None,
+                services
+            )
+            .await
+            .err(),
+        Some(Error::Configuration)
+    );
+    std::fs::write(dir.path().join("services"), "").unwrap();
+    let services = stdio::ClientServices::default()
+        .read_text_file(|req| async move {
+            assert_eq!(req.path, Path::new("/virtual"));
+            Ok(ReadTextFileResponse::new("in-memory"))
+        })
+        .write_text_file(|req| async move {
+            assert_eq!(req.content, "value");
+            Ok(WriteTextFileResponse::new())
+        })
+        .create_terminal(|req| async move {
+            assert_eq!(req.command, "virtual");
+            Ok(CreateTerminalResponse::new("owned"))
+        })
+        .terminal_output(|req| async move {
+            assert_eq!(req.terminal_id.to_string(), "owned");
+            Ok(TerminalOutputResponse::new("mock", false))
+        })
+        .kill_terminal(|_| async { Ok(KillTerminalResponse::new()) })
+        .wait_for_terminal_exit(|_| async {
+            Ok(WaitForTerminalExitResponse::new(TerminalExitStatus::new()))
+        })
+        .release_terminal(|_| async { Ok(ReleaseTerminalResponse::new()) });
+    let mut chat = launch("cursor")
+        .open_acp_with_services(
+            dir.path(),
+            OpenMode::New,
+            Default::default(),
+            None,
+            services,
+        )
+        .await
+        .unwrap();
+    chat.prompt("host-calls", |_| panic!()).await.unwrap();
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_setup_and_cursor_operations_require_current_authority() {
+    use agent_client_protocol::v1::schema::{LlmProtocol, SetProviderRequest};
+    let dir = tempdir().unwrap();
+    let services = stdio::ClientServices::default().disable_provider("main");
+    assert_eq!(
+        launch("opencode")
+            .open_acp_with_services(
+                dir.path(),
+                OpenMode::New,
+                Default::default(),
+                None,
+                services
+            )
+            .await
+            .err(),
+        Some(Error::Configuration)
+    );
+    for target in ["live", "no-ack"] {
+        let services = stdio::ClientServices::default().with_provider(SetProviderRequest::new(
+            "main",
+            LlmProtocol::OpenAi,
+            "http://127.0.0.1:1",
+        ));
+        let mut chat = launch("opencode")
+            .open_acp_with_services(
+                dir.path(),
+                OpenMode::New,
+                Default::default(),
+                None,
+                services,
+            )
+            .await
+            .unwrap();
+        assert!(!chat.controls().rewind);
+        chat.prompt("positions", |_| {}).await.unwrap();
+        assert!(chat.controls().rewind);
+        assert_eq!(chat.rewind("removed").await, Err(Error::Configuration));
+        assert_eq!(chat.fork_at("live").await.unwrap(), "branch");
+        if target == "live" {
+            chat.rewind(target).await.unwrap();
+            assert!(!chat.controls().rewind);
+            assert_eq!(chat.fork_at(target).await, Err(Error::Configuration));
+        } else {
+            assert_eq!(chat.rewind(target).await, Err(Error::InvalidResponse));
+            assert_eq!(
+                chat.prompt("unsafe", |_| panic!()).await.err(),
+                Some(Error::SessionClosed)
+            );
+        }
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn sessionless_dialect_messages_only_reach_the_live_session() {
+    let dir = tempdir().unwrap();
+    let services = stdio::ClientServices::default().cursor_questions(|questions| async move {
+        assert_eq!(questions[0].prompt, "Pick");
+        assert!(questions[0].multiple);
+        Some(vec![vec!["a".into(), "b".into()]])
+    });
+    let mut opts = stdio::SessionOptions::default();
+    opts.limits.turn = Duration::from_secs(3);
+    let mut chat = launch("cursor")
+        .open_acp_with_services(dir.path(), OpenMode::New, opts, None, services)
+        .await
+        .unwrap();
+    chat.prompt("question", |_| panic!()).await.unwrap();
+    chat.disconnect().await.unwrap();
+    let mut chat = launch("opencode")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let mut events = chat.subscribe();
+    chat.prompt("child", |s| assert_eq!(s, "child"))
+        .await
+        .unwrap();
+    let children = chat.children();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, "worker");
+    assert_eq!(children[0].status.as_deref(), Some("working"));
+    assert_eq!(
+        events.try_recv().unwrap(),
+        SessionEvent::Child {
+            id: "worker".into(),
+            status: Some("working".into())
+        }
+    );
+    assert_eq!(
+        events.try_recv().unwrap(),
+        SessionEvent::Notice(Notice::Retry)
+    );
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_tools_are_opt_in_and_claude_approves_only_the_original_input() {
+    use acp_client::adapters::runtime::NativeTools;
+    let dir = tempdir().unwrap();
+    for name in ["*", "default", "read,bash", "--tools", "+codemode", ""] {
+        assert!(NativeTools::new(&[name]).is_err());
+    }
+    let tools = NativeTools::new(&["Read"])
+        .unwrap()
+        .with_claude_reviewer(|r| async move {
+            assert_eq!(r.tool, "Read");
+            r.input["file_path"] == "/virtual"
+        });
+    let mut chat = launch("claude")
+        .open_native(dir.path(), OpenMode::New, tools)
+        .await
+        .unwrap();
+    let mut text = String::new();
+    chat.prompt("read", |s| text.push_str(s)).await.unwrap();
+    assert_eq!(text, "approved");
+    chat.disconnect().await.unwrap();
+    let tools = NativeTools::new(&["read", "grep"]).unwrap();
+    launch("pi")
+        .open_native(dir.path(), OpenMode::New, tools)
+        .await
+        .unwrap()
+        .disconnect()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_native_blocks_are_rejected_before_sending() {
+    let dir = tempdir().unwrap();
+    let mut chat = launch("pi").open(dir.path(), OpenMode::New).await.unwrap();
+    let blocks = vec![
+        ContentBlock::Image(ImageContent::new("eA==", "image/png")),
+        "extra".into(),
+    ];
+    assert_eq!(
+        chat.prompt_blocks_until(blocks, pending(), |_| panic!())
+            .await
+            .err(),
+        Some(Error::UnsupportedBlock("text after Pi image"))
+    );
+    let req = PromptRequest::new(chat.opened().id.clone(), vec!["skip".into()]);
+    assert_eq!(
+        chat.prompt_acp(req, async {}).await.unwrap().stop_reason,
+        StopReason::Cancelled
+    );
+    chat.prompt("safe", |s| assert_eq!(s, "safe"))
+        .await
+        .unwrap();
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn connection_pushes_replace_deduplicate_and_never_cross_connections() {
+    use agent_client_protocol::v1::schema::AuthState;
+    let dir = tempdir().unwrap();
+    let mut chat = launch("copilot")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let mut other = launch("copilot")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let mut rx = chat.subscribe();
+    chat.prompt("auth-push", |_| {}).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), SessionEvent::AccountChanged);
+    assert_eq!(rx.try_recv().unwrap(), SessionEvent::RateLimitsChanged);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        SessionEvent::Output { .. }
+    ));
+    assert!(rx.try_recv().is_err());
+    let c = chat.acp_mut().unwrap().conversation();
+    assert_eq!(c.auth_snapshot().unwrap().state, AuthState::Authenticated);
+    assert_eq!(c.quota_snapshot().unwrap().pools.len(), 1);
+    chat.prompt("clear-quota", |_| {}).await.unwrap();
+    assert_eq!(rx.try_recv().unwrap(), SessionEvent::RateLimitsChanged);
+    assert!(
+        chat.acp_mut()
+            .unwrap()
+            .conversation()
+            .quota_snapshot()
+            .unwrap()
+            .pools
+            .is_empty()
+    );
+    assert!(
+        other
+            .acp_mut()
+            .unwrap()
+            .conversation()
+            .auth_snapshot()
+            .is_none()
+    );
+    chat.disconnect().await.unwrap();
+    other.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn cursor_plans_require_a_host_decision_and_are_dialect_scoped() {
+    let dir = tempdir().unwrap();
+    for (name, review, commands) in [
+        ("cursor", true, vec!["yes", "no", "bad"]),
+        ("cursor", false, vec!["no"]),
+        ("opencode", true, vec!["foreign"]),
+    ] {
+        let mut services = stdio::ClientServices::default();
+        if review {
+            services = services.cursor_plan(move |plan| async move {
+                assert_eq!(name, "cursor");
+                plan == "proceed"
+            });
+        }
+        let mut opts = stdio::SessionOptions {
+            permissions: stdio::Permissions::new(stdio::PermissionMode::Auto),
+            ..Default::default()
+        };
+        opts.limits.turn = Duration::from_secs(2);
+        let mut chat = launch(name)
+            .open_acp_with_services(dir.path(), OpenMode::New, opts, None, services)
+            .await
+            .unwrap();
+        for cmd in commands {
+            chat.prompt(&format!("cursor-plan-{cmd}"), |_| panic!())
+                .await
+                .unwrap();
+        }
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn notices_are_negotiated_separately_from_assistant_text() {
+    let dir = tempdir().unwrap();
+    for enabled in [true, false] {
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let capture = shown.clone();
+        let mut services = stdio::ClientServices::default();
+        if enabled {
+            services = services
+                .on_notice(move |notice| capture.lock().unwrap().push(notice.title.clone()));
+        }
+        let mut chat = launch("copilot")
+            .open_acp_with_services(
+                dir.path(),
+                OpenMode::New,
+                Default::default(),
+                None,
+                services,
+            )
+            .await
+            .unwrap();
+        let message = if enabled { "notice-on" } else { "notice-off" };
+        let mut answer = String::new();
+        chat.prompt(message, |text| answer.push_str(text))
+            .await
+            .unwrap();
+        assert_eq!(message, answer);
+        let expected = if enabled {
+            vec!["warning text"]
+        } else {
+            vec![]
+        };
+        assert_eq!(*shown.lock().unwrap(), expected);
+        chat.disconnect().await.unwrap();
+    }
+}

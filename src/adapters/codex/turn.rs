@@ -11,7 +11,7 @@ use tokio::time::{Instant, timeout_at};
 
 impl Conversation {
     /// Stream assistant text in order. Returns the completed native turn ID.
-    /// Keep the sink nonblocking. An abandoned future closes the process.
+    /// Keep the sink nonblocking. An abandoned turn invalidates its thread.
     pub async fn prompt(&mut self, text: &str, emit: impl FnMut(&str)) -> Result<String, Error> {
         self.prompt_until(text, pending(), emit).await
     }
@@ -229,26 +229,56 @@ impl Conversation {
                 {
                     idle.reset();
                 }
+                if method == "turn/plan/updated"
+                    && let Some(plan) = plan_update(params)
+                {
+                    self.events
+                        .update(|| agent_client_protocol::v1::schema::SessionUpdate::Plan(plan));
+                }
                 if method == "thread/tokenUsage/updated" {
                     self.usage.update(&params["tokenUsage"]);
                     if let Some((used, capacity)) = self.context_usage() {
                         self.events
-                            .publish(SessionEvent::Context { used, capacity });
+                            .usage(agent_client_protocol::v1::schema::UsageUpdate::new(
+                                used, capacity,
+                            ));
                     }
                 }
                 if let Some(event) = ToolEvent::parse(method, params)? {
-                    self.events.publish(SessionEvent::Tool {
-                        id: event.item_id.clone(),
-                        status: event.status(),
-                    });
+                    super::events::observe_children(thread, method, &params["item"], &self.events);
+                    let (name, kind, start) = match &event.activity {
+                        super::ToolActivity::Started(info) => (
+                            Some(info.tool.as_deref().unwrap_or(&info.kind)),
+                            info.acp_kind(),
+                            true,
+                        ),
+                        super::ToolActivity::Completed(info) => (
+                            Some(info.tool.as_deref().unwrap_or(&info.kind)),
+                            info.acp_kind(),
+                            false,
+                        ),
+                        _ => (None, None, false),
+                    };
+                    self.events
+                        .tool(event.item_id.clone(), name, kind, start, event.status());
+                    if method == "item/completed"
+                        && params["item"]["type"] == "commandExecution"
+                        && let Some(code) = params["item"]["exitCode"]
+                            .as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                    {
+                        self.events.publish(SessionEvent::ShellExit {
+                            id: event.item_id.clone(),
+                            code,
+                        });
+                    }
                     if let Some(sink) = &self.config.events {
                         sink(event);
                     }
                 }
                 match output.push(method, params, &mut |text: &str| {
                     emit(text);
-                    self.events
-                        .publish(SessionEvent::Output { bytes: text.len() });
+                    self.events.text(text);
                 }) {
                     Ok(()) => (),
                     Err(Error::OutputLimit) => stop = Some(stopping(Error::OutputLimit)),
@@ -389,4 +419,26 @@ impl Output {
         }
         Ok(())
     }
+}
+
+fn plan_update(params: &serde_json::Value) -> Option<agent_client_protocol::v1::schema::Plan> {
+    use agent_client_protocol::v1::schema::{Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus};
+    let entries = params["plan"]
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            let status = match entry["status"].as_str()? {
+                "pending" => PlanEntryStatus::Pending,
+                "inProgress" | "in_progress" => PlanEntryStatus::InProgress,
+                "completed" => PlanEntryStatus::Completed,
+                _ => return None,
+            };
+            Some(PlanEntry::new(
+                entry["step"].as_str()?,
+                PlanEntryPriority::Medium,
+                status,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Plan::new(entries))
 }
