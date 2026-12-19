@@ -303,6 +303,13 @@ impl Session {
             Backend::Native(c) => c.events.children(),
         }
     }
+    /// Last 256 observed Claude tasks. No background reader or remote query.
+    pub fn tasks(&self) -> Vec<crate::adapters::events::TaskActivity> {
+        match &self.0 {
+            Backend::Native(c) => c.events.tasks(),
+            _ => Vec::new(),
+        }
+    }
     /// Session identifier to persist together with the runtime and workspace.
     pub fn opened(&self) -> &OpenedSession {
         match &self.0 {

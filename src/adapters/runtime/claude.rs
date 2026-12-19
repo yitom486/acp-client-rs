@@ -120,6 +120,47 @@ fn command_list(data: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
+fn task_activity(msg: &Value) -> Option<crate::adapters::events::TaskActivity> {
+    let field = |key: &str| {
+        msg[key]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 1024)
+            .map(str::to_owned)
+    };
+    let run_id = field("run_id");
+    if !msg["run_id"].is_null() && run_id.is_none() {
+        return None;
+    }
+    let subtype = msg["subtype"].as_str()?;
+    let source = if subtype == "task_updated" {
+        &msg["patch"]
+    } else {
+        msg
+    };
+    let status = match (subtype, source["status"].as_str()) {
+        (
+            "task_updated",
+            Some(s @ ("pending" | "running" | "completed" | "failed" | "killed" | "paused")),
+        )
+        | ("task_notification", Some(s @ ("completed" | "failed" | "stopped"))) => {
+            Some(s.to_owned())
+        }
+        ("task_started" | "task_progress", _) => None,
+        ("task_updated", None) if source["is_backgrounded"].is_boolean() => None,
+        _ => return None,
+    };
+    Some(crate::adapters::events::TaskActivity {
+        task_id: field("task_id")?,
+        run_id,
+        tool_use_id: field("tool_use_id"),
+        parent_task_id: field("parent_task_id"),
+        task_type: field("task_type"),
+        status,
+        background: source["is_backgrounded"].as_bool(),
+        progress: u64::from(subtype == "task_progress"),
+    })
+}
+
 // Session notifications can arrive between a result and a control response.
 pub(super) fn notification(
     msg: &Value,
@@ -131,6 +172,11 @@ pub(super) fn notification(
         return false;
     }
     match msg["subtype"].as_str() {
+        Some("task_started" | "task_progress" | "task_updated" | "task_notification") => {
+            if let Some(task) = task_activity(msg) {
+                events.task(task);
+            }
+        }
         Some("commands_changed") => {
             if let Some(list) = command_list(&msg["commands"]) {
                 super::native::replace_commands(commands, list, events);

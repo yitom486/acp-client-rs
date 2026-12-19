@@ -565,6 +565,57 @@ async fn submit_during_an_existing_turn_then_release_just_one_route() {
 }
 
 #[tokio::test]
+async fn claude_tasks_are_scoped_by_session_and_run_even_after_result() {
+    use acp_client::adapters::events::SessionEvent;
+    let tmp = tempdir().unwrap();
+    let mut g = group("claude", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let mut events = g.subscribe(&a).unwrap();
+    let (mut handle, run) = g.start_turn(prompt(&a, "hold-tasks")).unwrap();
+    let (result, ()) = tokio::join!(run, async {
+        wait_for_activity(&mut handle).await;
+        assert!(g.tasks(&b).unwrap().is_empty());
+        let (_, next) = g.start_turn(prompt(&b, "tasks")).unwrap();
+        next.await.unwrap();
+        g.set_thinking(&b, "4096").await.unwrap();
+        assert_eq!(g.tasks(&b).unwrap()[0].status.as_deref(), Some("completed"));
+        let tasks = g.tasks(&a).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].run_id.as_deref(), Some("002"));
+        assert_eq!(tasks[0].tool_use_id.as_deref(), Some("tool"));
+        assert_eq!(tasks[0].parent_task_id.as_deref(), Some("parent"));
+        assert_eq!(tasks[0].task_type.as_deref(), Some("local_agent"));
+        assert_eq!(tasks[0].status.as_deref(), Some("running"));
+        assert_eq!(tasks[0].background, Some(true));
+        assert_eq!(tasks[0].progress, 1);
+        assert!(g.children(&a).unwrap().is_empty());
+        let mut count = 0;
+        while let Ok(event) = events.try_recv() {
+            assert!(!format!("{event:?}").contains("secret"));
+            if let SessionEvent::Task(task) = event {
+                assert_eq!(task.task_id, "same-task");
+                count += 1;
+            }
+        }
+        assert_eq!(count, 4);
+        handle.cancel();
+    });
+    assert_eq!(result.err(), Some(Error::Cancelled));
+    g.release(&a).await.unwrap();
+    assert_eq!(g.tasks(&a), Err(Error::ResourceNotFound));
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn repeated_group_shutdown_signals_are_turn_local_and_never_replayed() {
     let tmp = tempdir().unwrap();
     let mut g = group("codex", tmp.path());

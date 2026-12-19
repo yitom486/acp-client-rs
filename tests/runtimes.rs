@@ -342,6 +342,42 @@ async fn typed_prompts_are_session_bound_and_stream_once() {
 }
 
 #[tokio::test]
+async fn long_lived_claude_task_snapshot_is_bounded_after_subscriber_lag() {
+    let tmp = tempdir().unwrap();
+    let mut chat = launch("claude")
+        .open(tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let mut events = chat.subscribe();
+    let id = chat.opened().id.clone();
+    for i in 0..300 {
+        chat.prompt(&format!("task-{i}"), |_| panic!())
+            .await
+            .unwrap();
+    }
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ));
+    let snapshot = chat.tasks();
+    assert_eq!(snapshot.len(), 256);
+    assert_eq!(snapshot.first().unwrap().task_id, "44");
+    assert_eq!(snapshot.last().unwrap().task_id, "299");
+    assert!(
+        snapshot
+            .iter()
+            .all(|t| t.run_id.is_none() && t.status.as_deref() == Some("completed"))
+    );
+    let mut text = String::new();
+    chat.prompt("after", |chunk| text.push_str(chunk))
+        .await
+        .unwrap();
+    assert_eq!(chat.opened().id, id);
+    assert_eq!(text, "after");
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_tool_progress_is_scoped_redacted_and_keeps_failure_visible() {
     use acp_client::adapters::events::{ToolCallStatus as Status, ToolKind};
     for name in ["pi", "claude"] {

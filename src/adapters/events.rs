@@ -27,6 +27,9 @@ pub enum Notice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SessionEvent {
+    /// Latest Claude task metadata, scoped to this session. Not a session handle.
+    #[cfg(feature = "runtimes")]
+    Task(TaskActivity),
     /// Child session activity scoped to its parent, without nested content.
     Child {
         /// Child session ID.
@@ -102,6 +105,36 @@ pub struct ChildSession {
     pub updates: u64,
 }
 
+/// Most recent status of a Claude task. Task IDs are not resumable session IDs.
+/// Prompt text, descriptions, paths, summaries and tool payloads are excluded.
+#[cfg(feature = "runtimes")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskActivity {
+    /// Native task ID, unique only in this session.
+    pub task_id: String,
+    /// Native run ID if the CLI distinguishes repeated runs of this task.
+    pub run_id: Option<String>,
+    /// Tool use that started this task, when reported.
+    pub tool_use_id: Option<String>,
+    /// Parent task within this session, when supplied.
+    pub parent_task_id: Option<String>,
+    /// Native task category, for example local_agent or local_bash.
+    pub task_type: Option<String>,
+    /// Last explicit status. A start or progress notification alone sets no status.
+    pub status: Option<String>,
+    /// Latest reported background flag, independent of completion.
+    pub background: Option<bool>,
+    /// Number of progress notifications seen for this run.
+    pub progress: u64,
+}
+
+#[derive(Default)]
+struct Activity {
+    children: Vec<ChildSession>,
+    #[cfg(feature = "runtimes")]
+    tasks: Vec<TaskActivity>,
+}
+
 /// Evidence for the initial prompt only. Setup RPCs are separate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
@@ -165,7 +198,7 @@ pub struct Execution {
 pub(super) struct Events(
     broadcast::Sender<SessionEvent>,
     Option<UpdateSink>,
-    Arc<std::sync::Mutex<Vec<ChildSession>>>,
+    Arc<std::sync::Mutex<Activity>>,
     pub(super) Option<std::sync::Weak<tokio::sync::watch::Sender<Execution>>>,
 );
 #[derive(Clone)]
@@ -208,13 +241,54 @@ impl Events {
     }
 
     pub fn children(&self) -> Vec<ChildSession> {
-        self.2.lock().unwrap().clone()
+        self.2.lock().unwrap().children.clone()
+    }
+    #[cfg(feature = "runtimes")]
+    pub fn tasks(&self) -> Vec<TaskActivity> {
+        self.2.lock().unwrap().tasks.clone()
+    }
+    #[cfg(feature = "runtimes")]
+    pub fn task(&self, mut task: TaskActivity) {
+        let mut activity = self.2.lock().unwrap();
+        let tasks = &mut activity.tasks;
+        if let Some(index) = tasks.iter().position(|t| t.task_id == task.task_id) {
+            let old = &tasks[index];
+            // Claude run IDs sort in launch order within one task. An unscoped
+            // late frame cannot safely update a run with an explicit ID.
+            if task.run_id < old.run_id {
+                return;
+            }
+            if task.run_id == old.run_id {
+                if matches!(
+                    old.status.as_deref(),
+                    Some("completed" | "failed" | "stopped" | "killed")
+                ) {
+                    return;
+                }
+                task.status = task.status.or_else(|| old.status.clone());
+                task.tool_use_id = task.tool_use_id.or_else(|| old.tool_use_id.clone());
+                task.parent_task_id = task.parent_task_id.or_else(|| old.parent_task_id.clone());
+                task.task_type = task.task_type.or_else(|| old.task_type.clone());
+                task.background = task.background.or(old.background);
+                task.progress = task.progress.saturating_add(old.progress);
+                if task == *old {
+                    return;
+                }
+            }
+            tasks.remove(index);
+        } else if tasks.len() == 256 {
+            tasks.remove(0);
+        }
+        tasks.push(task.clone());
+        drop(activity);
+        self.publish(SessionEvent::Task(task));
     }
     pub fn child(&self, id: &str, status: Option<&str>, allow_new: bool) {
         if id.trim().is_empty() || id.len() > 1024 {
             return;
         }
-        let mut children = self.2.lock().unwrap();
+        let mut activity = self.2.lock().unwrap();
+        let children = &mut activity.children;
         let mut child = if let Some(index) = children.iter().position(|c| c.id == id) {
             children.remove(index)
         } else if allow_new {
@@ -235,7 +309,7 @@ impl Events {
             child.updates = child.updates.saturating_add(1);
         }
         children.push(child);
-        drop(children);
+        drop(activity);
         self.publish(SessionEvent::Child {
             id: id.into(),
             status: status.map(str::to_owned),

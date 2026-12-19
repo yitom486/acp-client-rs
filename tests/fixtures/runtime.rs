@@ -531,6 +531,38 @@ fn claude(msg: &Value, id: &str) {
                     json!({"type":"result","session_id":id,"subtype":"success","result":"withdrawn"}),
                 );
             }
+            if let Some(task) = text.as_str().and_then(|s| s.strip_prefix("task-")) {
+                send(
+                    json!({"type":"system","session_id":id,"subtype":"task_notification",
+                    "task_id":task,"status":"completed","summary":"secret"}),
+                );
+                return send(json!({"type":"result","session_id":id,"subtype":"success"}));
+            }
+            if matches!(text.as_str(), Some("tasks" | "hold-tasks")) {
+                for event in [
+                    json!({"subtype":"task_started","run_id":"001","tool_use_id":"old"}),
+                    json!({"subtype":"task_started","run_id":"002","task_type":"local_agent","parent_task_id":"parent","tool_use_id":"tool","prompt":"secret"}),
+                    json!({"subtype":"task_progress","run_id":"002","summary":"secret"}),
+                    json!({"subtype":"task_updated","run_id":"002","patch":{"status":"running","is_backgrounded":true,"description":"secret"}}),
+                    json!({"subtype":"task_notification","run_id":"001","status":"failed"}),
+                    json!({"subtype":"task_notification","status":"stopped"}),
+                ] {
+                    let mut msg = event;
+                    msg["type"] = json!("system");
+                    msg["task_id"] = json!("same-task");
+                    msg["session_id"] = json!(id);
+                    send(msg);
+                }
+                if text == "hold-tasks" {
+                    return send(
+                        json!({"type":"stream_event","session_id":id,"event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"hold"}}}),
+                    );
+                }
+                send(json!({"type":"result","session_id":id,"subtype":"success","result":"done"}));
+                return send(
+                    json!({"type":"system","session_id":id,"subtype":"task_notification","run_id":"002","status":"completed","task_id":"same-task","output_file":"secret"}),
+                );
+            }
             if text == "activity" {
                 send(
                     json!({"type":"system","session_id":id,"subtype":"api_retry","attempt":1,"error":"secret"}),

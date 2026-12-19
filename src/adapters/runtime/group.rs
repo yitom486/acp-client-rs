@@ -466,6 +466,20 @@ impl SessionGroup<'_> {
             _ => Err(Error::ResourceNotFound),
         }
     }
+    /// Last 256 observed Claude tasks on an idle or busy route.
+    pub fn tasks(
+        &self,
+        id: &SessionId,
+    ) -> Result<Vec<crate::adapters::events::TaskActivity>, Error> {
+        if let Some(slot) = self.busy.get(id) {
+            return Ok(slot.events.tasks());
+        }
+        if let Sessions::Native(chats) = &self.sessions {
+            return Ok(chats[index(chats, id.0.as_ref())?].events.tasks());
+        }
+        self.controls(id)?;
+        Ok(Vec::new())
+    }
     /// Request protocol close and detach after confirmation. Codex unsubscribes.
     /// Claude and Pi only offer local release, so return MethodNotFound.
     pub async fn close_session(
