@@ -15,8 +15,9 @@ thiserror = "2"
 directories = "6"
 uuid = { version = "1", features = ["v4"] }
 anyhow = "1"
-
-[dev-dependencies]
+ignore = "0.4"
+portable-pty = "=0.9.0"
+vt100 = "=0.18.1"
 tempfile = "3"
 
 [profile.dev]

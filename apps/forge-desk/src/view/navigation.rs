@@ -54,10 +54,26 @@ impl Desk {
                             .on_click(cx.listener(|s, _, w, cx| s.select(fresh_id(), w, cx))),
                     ),
             )
+            .child(self.parallel(cx))
+            .child(
+                div().px_3().child(
+                    Button::new("terminal")
+                        .ghost()
+                        .w_full()
+                        .disabled(ws.is_none())
+                        .icon(icon(I::SquareTerminal, PEACH, 16.))
+                        .child(div().flex_1().child("本机终端"))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            if let Some(ws) = &s.workspace {
+                                terminal::Terminal::open(ws.root.clone(), cx)
+                            }
+                        })),
+                ),
+            )
             .child(
                 h_flex()
                     .px_5()
-                    .mt_6()
+                    .mt_3()
                     .mb_2()
                     .justify_between()
                     .text_size(px(12.))

@@ -1,5 +1,9 @@
+mod project;
 mod review;
+mod tasks;
+mod terminal;
 pub(crate) use review::Review;
+pub(crate) use tasks::Tasks;
 mod activity;
 mod controls;
 mod conversation;
@@ -78,29 +82,49 @@ impl Render for Desk {
                             .child(div().truncate().child(title))
                             .child(div().flex_1())
                             .when_some(self.workspace.as_ref(), |el, ws| {
-                                el.child(icon(I::Folder, DIM, 15.))
-                                    .child(div().truncate().text_color(rgb(DIM)).child(ws.name()))
-                                    .child(
-                                        Button::new("changes")
-                                            .outline()
-                                            .small()
-                                            .disabled(
-                                                self.job.is_some()
-                                                    || self.loading_changes
-                                                    || self.catalog.is_some(),
-                                            )
-                                            .icon(if self.changes.is_some() {
-                                                I::RefreshCw
-                                            } else {
-                                                I::FileText
-                                            })
-                                            .label(if self.changes.is_some() {
-                                                "刷新"
-                                            } else {
-                                                "查看变更"
-                                            })
-                                            .on_click(cx.listener(|s, _, _, cx| s.preview(cx))),
-                                    )
+                                el.child(
+                                    Button::new("files")
+                                        .outline()
+                                        .small()
+                                        .icon(I::FolderOpen)
+                                        .label("文件")
+                                        .tooltip(if self.write {
+                                            "打开项目编辑器"
+                                        } else {
+                                            "只读浏览文件。切换工作区可写后可打开编辑器"
+                                        })
+                                        .on_click(cx.listener(|s, _, _, cx| {
+                                            if let Some(ws) = &s.workspace {
+                                                project::Project::open(
+                                                    ws.root.clone(),
+                                                    s.write,
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                                .child(div().truncate().text_color(rgb(DIM)).child(ws.name()))
+                                .child(
+                                    Button::new("changes")
+                                        .outline()
+                                        .small()
+                                        .disabled(
+                                            self.job.is_some()
+                                                || self.loading_changes
+                                                || self.catalog.is_some(),
+                                        )
+                                        .icon(if self.changes.is_some() {
+                                            I::RefreshCw
+                                        } else {
+                                            I::FileText
+                                        })
+                                        .label(if self.changes.is_some() {
+                                            "刷新"
+                                        } else {
+                                            "查看变更"
+                                        })
+                                        .on_click(cx.listener(|s, _, _, cx| s.preview(cx))),
+                                )
                             }),
                     )
                     .when_some(self.changes.as_ref(), |el, diff| {

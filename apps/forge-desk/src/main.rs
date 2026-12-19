@@ -2,6 +2,7 @@
 extern crate gpui_kit as gpui;
 mod agent;
 mod changes;
+mod files;
 mod report;
 mod store;
 #[cfg(test)]
@@ -54,6 +55,20 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe_global::<view::Tasks>(|s, cx| {
+            if s.job.is_none() && !s.loading && s.data.pending {
+                s.reload(false, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.on_release(|s, cx| {
+            if let Some(job) = s.job.take() {
+                drop(job);
+                view::Tasks::stop_tracking(&s.report_id, cx);
+            }
+        })
+        .detach();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("描述任务、粘贴报错或提出代码问题…")
@@ -233,6 +248,14 @@ impl Desk {
             cx.notify();
             return;
         };
+        if let Err(message) = cx
+            .global::<view::Tasks>()
+            .check(&ws.root, &self.selected, self.write)
+        {
+            self.notice = Some(message.to_owned());
+            cx.notify();
+            return;
+        }
         let request = Request {
             db: self.db.clone(),
             cwd: ws.root.clone(),
@@ -257,6 +280,7 @@ impl Desk {
         self.reply = cx.new(|cx| TextViewState::markdown("", cx));
         self.notice = None;
         self.question = input;
+        self.track(window, cx);
         self.report = report::Report::default();
         self.expanded = false;
         self.partial.clear();
@@ -345,6 +369,7 @@ impl Desk {
         self.report.finish();
         self.status.clear();
         let result = job.finish();
+        view::Tasks::stop_tracking(&self.report_id, cx);
         let completed = result.is_ok();
         self.notice = result.err();
         self.reload(completed, cx);
@@ -366,23 +391,30 @@ fn main() -> anyhow::Result<()> {
                 }
             })
             .detach();
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1152.), px(768.)),
-                    cx,
-                ))),
-                window_min_size: Some(size(px(870.), px(630.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("ForgeDesk".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |w, cx| {
-                cx.new(|cx| Desk::new(db, path, w, cx))
-            })
-            .detach_and_log_err(cx);
+            cx.set_global(view::Tasks::default());
+            open_desk(db, path, cx);
         });
     Ok(())
+}
+fn window_options(title: &'static str, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1152.), px(768.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(870.), px(630.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+fn open_desk(db: PathBuf, path: Option<PathBuf>, cx: &mut App) {
+    let options = window_options("ForgeDesk", cx);
+    gpui_kit::open_window(options, cx, move |w, cx| {
+        cx.new(|cx| Desk::new(db, path, w, cx))
+    })
+    .detach_and_log_err(cx);
 }
