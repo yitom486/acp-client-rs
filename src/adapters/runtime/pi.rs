@@ -186,16 +186,23 @@ pub(super) async fn turn(
                 }
                 settled = true;
             }
-            "tool_execution_start" | "tool_execution_end" => {
-                let id = msg["toolCallId"].as_str().ok_or(Error::InvalidResponse)?;
+            "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
+                let id = msg["toolCallId"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())
+                    .ok_or(Error::InvalidResponse)?;
                 let start = msg["type"] == "tool_execution_start";
                 use crate::adapters::events::ToolCallStatus as Status;
-                let status = if start {
-                    Status::InProgress
-                } else if msg["isError"] == true {
-                    Status::Failed
+                let status = if msg["type"] == "tool_execution_end" {
+                    msg["isError"].as_bool().map(|failed| {
+                        if failed {
+                            Status::Failed
+                        } else {
+                            Status::Completed
+                        }
+                    })
                 } else {
-                    Status::Completed
+                    Some(Status::InProgress)
                 };
                 use crate::adapters::events::ToolKind;
                 let name = msg["toolName"].as_str();
@@ -206,7 +213,7 @@ pub(super) async fn turn(
                     Some("grep" | "find") => Some(ToolKind::Search),
                     _ => None,
                 };
-                out.events.tool(id.into(), name, kind, start, Some(status));
+                out.events.tool(id.into(), name, kind, start, status);
             }
             "extension_ui_request" => {
                 let id = msg["id"].as_str().ok_or(Error::InvalidResponse)?;

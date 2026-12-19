@@ -342,6 +342,74 @@ async fn typed_prompts_are_session_bound_and_stream_once() {
 }
 
 #[tokio::test]
+async fn native_tool_progress_is_scoped_redacted_and_keeps_failure_visible() {
+    use acp_client::adapters::events::{ToolCallStatus as Status, ToolKind};
+    for name in ["pi", "claude"] {
+        let tmp = tempdir().unwrap();
+        let mut chat = launch(name).open(tmp.path(), OpenMode::New).await.unwrap();
+        let mut events = chat.subscribe();
+        let (send, mut updates) = tokio::sync::mpsc::unbounded_channel();
+        chat.on_update(move |note| send.send(note).unwrap());
+        let mut text = String::new();
+        chat.prompt("activity", |s| text.push_str(s)).await.unwrap();
+        assert_eq!(text, "activity");
+        let mut statuses = vec![];
+        while let Ok(note) = updates.try_recv() {
+            assert_eq!(note.session_id.to_string(), chat.opened().id);
+            assert!(!serde_json::to_string(&note).unwrap().contains("secret"));
+            match note.update {
+                SessionUpdate::ToolCall(t) => {
+                    assert_eq!(t.tool_call_id.to_string(), "t");
+                    statuses.push(t.status);
+                }
+                SessionUpdate::ToolCallUpdate(t) => {
+                    assert_eq!(t.tool_call_id.to_string(), "t");
+                    if t.fields.status == Some(Status::InProgress) {
+                        assert_eq!(t.fields.kind, Some(ToolKind::Read));
+                    }
+                    statuses.push(t.fields.status.unwrap());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            statuses,
+            [Status::InProgress, Status::InProgress, Status::Failed],
+            "{name}"
+        );
+        let mut notices = vec![];
+        while let Ok(event) = events.try_recv() {
+            assert!(!format!("{event:?}").contains("secret"));
+            if matches!(
+                event,
+                SessionEvent::Notice(_) | SessionEvent::CommandsChanged { .. }
+            ) {
+                notices.push(event);
+            }
+        }
+        if name == "claude" {
+            assert_eq!(
+                notices,
+                [
+                    SessionEvent::Notice(Notice::Retry),
+                    SessionEvent::CommandsChanged { count: 1 }
+                ]
+            );
+            assert_eq!(chat.command_names().await.unwrap().unwrap(), ["compact"]);
+            assert!(chat.controls().compact);
+            chat.prompt("clear-commands", |_| panic!()).await.unwrap();
+            assert_eq!(
+                events.try_recv().unwrap(),
+                SessionEvent::CommandsChanged { count: 0 }
+            );
+            assert_eq!(chat.capabilities().commands, Some(vec![]));
+            assert!(!chat.controls().compact);
+        }
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn model_selection_and_controls_follow_the_active_protocol() {
     let dir = tempdir().unwrap();
     for (name, target) in [("pi", "org/b"), ("claude", "b"), ("copilot", "b")] {

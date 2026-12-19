@@ -20,12 +20,23 @@ use uuid::Uuid;
 pub(super) struct Settings {
     pub tools: super::NativeTools,
     pub fork_parent: Option<String>,
-    pub commands: Vec<String>,
-    pub commands_known: bool,
+    pub commands: Option<Vec<String>>,
     pub thinking: Option<String>,
     pub image: Option<bool>,
     pub model: Option<String>,
     pub models: Option<Vec<String>>,
+}
+
+pub(super) fn replace_commands(
+    current: &mut Option<Vec<String>>,
+    commands: Vec<String>,
+    events: &Events,
+) {
+    if current.as_ref() != Some(&commands) {
+        let count = commands.len();
+        *current = Some(commands);
+        events.publish(crate::adapters::events::SessionEvent::CommandsChanged { count });
+    }
 }
 
 struct Opening<'a> {
@@ -66,8 +77,7 @@ impl SessionBackend for Opening<'_> {
 
 pub(super) struct Chat {
     pub opened: OpenedSession,
-    pub commands: Vec<String>,
-    pub commands_known: bool,
+    pub commands: Option<Vec<String>>,
     pub thinking: Option<String>,
     pub image: Option<bool>,
     pub(super) tools: super::NativeTools,
@@ -125,7 +135,6 @@ impl Chat {
             reason: StopReason::EndTurn,
             tools: backend.settings.tools,
             commands: backend.settings.commands,
-            commands_known: backend.settings.commands_known,
             thinking: backend.settings.thinking,
             image: backend.settings.image,
             model: backend.settings.model,
@@ -207,7 +216,14 @@ impl Chat {
             if self.pi {
                 pi::turn(&mut process, &request, &mut output, steering).await
             } else {
-                claude::turn(&mut process, &self.opened.id, &mut output, &self.tools).await
+                claude::turn(
+                    &mut process,
+                    &self.opened.id,
+                    &mut output,
+                    &self.tools,
+                    &mut self.commands,
+                )
+                .await
             }
         };
         let completed = tokio::select! {
@@ -419,6 +435,9 @@ impl Chat {
                     return pi::pi_response(&msg, &id, action).cloned();
                 }
                 claude::check_session(&msg, &self.opened.id)?;
+                if claude::notification(&msg, &self.opened.id, &mut self.commands, &self.events) {
+                    continue;
+                }
                 match msg["type"].as_str() {
                     // Claude can finish a command after its result and before the next control reply.
                     Some("system" | "rate_limit_event" | "command_lifecycle") => continue,
@@ -462,7 +481,10 @@ impl Chat {
             .publish(crate::adapters::events::SessionEvent::ConfigChanged);
         Ok(())
     }
-    pub async fn command_names(&mut self) -> Result<Vec<String>, Error> {
+    pub fn can_compact(&self) -> bool {
+        self.pi || self.commands.iter().flatten().any(|name| name == "compact")
+    }
+    pub async fn command_names(&mut self) -> Result<Option<Vec<String>>, Error> {
         if self.pi {
             let data = self.control("get_commands", json!({})).await?;
             let commands: Vec<_> = data["commands"]
@@ -477,14 +499,7 @@ impl Chat {
                         .ok_or(Error::InvalidResponse)
                 })
                 .collect::<Result<_, _>>()?;
-            if !self.commands_known || self.commands != commands {
-                self.commands = commands;
-                self.commands_known = true;
-                self.events
-                    .publish(crate::adapters::events::SessionEvent::CommandsChanged {
-                        count: self.commands.len(),
-                    });
-            }
+            replace_commands(&mut self.commands, commands, &self.events);
         }
         Ok(self.commands.clone())
     }
@@ -540,7 +555,7 @@ impl Chat {
         Ok(())
     }
     pub async fn compact(&mut self, instructions: Option<&str>) -> Result<(), Error> {
-        if !self.pi && !self.commands.iter().any(|name| name == "compact") {
+        if !self.can_compact() {
             return Err(Error::MethodNotFound);
         }
         if self.process.is_none() {

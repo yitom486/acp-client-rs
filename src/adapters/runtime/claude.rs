@@ -60,15 +60,7 @@ pub(super) async fn open(
                     return Err(Error::Configuration);
                 }
                 let data = &msg["response"]["response"];
-                if let Some(commands) = data["commands"].as_array() {
-                    settings.commands = commands
-                        .iter()
-                        .filter_map(|c| c["name"].as_str().or_else(|| c.as_str()))
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_owned)
-                        .collect();
-                    settings.commands_known = commands.is_empty() || !settings.commands.is_empty();
-                }
+                settings.commands = command_list(&data["commands"]);
                 settings.model = data["model"].as_str().map(str::to_owned);
                 if let Some(models) = data["models"].as_array() {
                     let ids: Vec<_> = models
@@ -115,11 +107,46 @@ pub(super) async fn decline(process: &mut Process, msg: &Value) -> Result<(), Er
         .await
 }
 
+fn command_list(data: &Value) -> Option<Vec<String>> {
+    data.as_array()?
+        .iter()
+        .map(|entry| {
+            entry["name"]
+                .as_str()
+                .or_else(|| entry.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+// Session notifications can arrive between a result and a control response.
+pub(super) fn notification(
+    msg: &Value,
+    id: &str,
+    commands: &mut Option<Vec<String>>,
+    events: &crate::adapters::events::Events,
+) -> bool {
+    if msg["type"] != "system" || msg["session_id"] != id || !msg["parent_tool_use_id"].is_null() {
+        return false;
+    }
+    match msg["subtype"].as_str() {
+        Some("commands_changed") => {
+            if let Some(list) = command_list(&msg["commands"]) {
+                super::native::replace_commands(commands, list, events);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 pub(super) async fn turn(
     process: &mut Process,
     id: &str,
     out: &mut Output<impl FnMut(&str)>,
     tools: &super::NativeTools,
+    commands: &mut Option<Vec<String>>,
 ) -> Result<(), Error> {
     let mut streamed = false;
     let mut emitted = false;
@@ -149,6 +176,9 @@ pub(super) async fn turn(
             }
         };
         check_session(&msg, id)?;
+        if notification(&msg, id, commands, &out.events) {
+            continue;
+        }
         if !matches!(
             msg["type"].as_str(),
             Some("control_request" | "control_cancel_request")
@@ -183,6 +213,22 @@ pub(super) async fn turn(
                 ) =>
             {
                 out.notice(crate::adapters::events::Notice::Quota)
+            }
+            "system" if msg["subtype"] == "api_retry" && msg["session_id"] == id => {
+                out.notice(crate::adapters::events::Notice::Retry)
+            }
+            "tool_progress" if msg["session_id"] == id => {
+                let Some(key) = msg["tool_use_id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    continue;
+                };
+                let name = msg["tool_name"].as_str();
+                out.events.tool(
+                    key.into(),
+                    name,
+                    tool_kind(name),
+                    false,
+                    Some(crate::adapters::events::ToolCallStatus::InProgress),
+                );
             }
             "system" if msg["subtype"] == "compact_boundary" => {
                 out.compacting(agent_client_protocol::v1::schema::CompactionStatus::Completed)

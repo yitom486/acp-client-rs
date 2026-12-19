@@ -124,8 +124,7 @@ impl Target<'_> {
                 .available_commands()
                 .map(|list| list.iter().map(|cmd| cmd.name.clone()).collect())),
             Self::Codex(_) => Err(Error::MethodNotFound),
-            Self::Native(c) if !c.pi && !c.commands_known => Ok(None),
-            Self::Native(c) => c.command_names().await.map(Some),
+            Self::Native(c) => c.command_names().await,
         }
     }
 }
@@ -350,7 +349,7 @@ impl Controls {
     }
     pub(in crate::adapters::runtime) fn native(c: &super::native::Chat) -> Self {
         Self {
-            compact: c.pi || c.commands.iter().any(|name| name == "compact"),
+            compact: c.can_compact(),
             steer: c.pi,
             ..Default::default()
         }

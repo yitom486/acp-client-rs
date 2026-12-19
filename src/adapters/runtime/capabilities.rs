@@ -377,8 +377,8 @@ impl CapabilitySnapshot {
         s.model = c.model.clone();
         s.model_choices = c.models.clone();
         s.thinking = c.thinking.clone();
-        if c.commands_known {
-            s.commands = Some(c.commands.clone());
+        if let Some(commands) = &c.commands {
+            s.commands = Some(commands.clone());
             s.local(Commands, true);
             if !c.pi {
                 s.advertised(Compact, Controls::native(c).compact);

@@ -416,7 +416,15 @@ fn pi(msg: &Value) {
     send(
         json!({"type":"tool_execution_start","toolCallId":"t","toolName":"read","args":{"private":"secret"}}),
     );
-    send(json!({"type":"tool_execution_end","toolCallId":"t","toolName":"read","isError":false}));
+    if text == "activity" {
+        send(
+            json!({"type":"tool_execution_update","toolCallId":"t","toolName":"read",
+            "partialResult":{"text":"secret"},"args":{"token":"secret"}}),
+        );
+    }
+    send(
+        json!({"type":"tool_execution_end","toolCallId":"t","toolName":"read","isError":text=="activity"}),
+    );
     send(
         json!({"type":"message_end","message":{"role":"assistant","usage":{"input":4,"output":2,"cacheRead":3},"stopReason":"length"}}),
     );
@@ -522,6 +530,37 @@ fn claude(msg: &Value, id: &str) {
                 return send(
                     json!({"type":"result","session_id":id,"subtype":"success","result":"withdrawn"}),
                 );
+            }
+            if text == "activity" {
+                send(
+                    json!({"type":"system","session_id":id,"subtype":"api_retry","attempt":1,"error":"secret"}),
+                );
+                for _ in 0..2 {
+                    send(
+                        json!({"type":"system","session_id":id,"subtype":"commands_changed",
+                        "commands":[{"name":"compact","description":"secret"}]}),
+                    );
+                }
+                send(
+                    json!({"type":"assistant","session_id":id,"message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{"secret":true}}]}}),
+                );
+                for parent in [json!("other"), Value::Null] {
+                    send(
+                        json!({"type":"tool_progress","session_id":id,"tool_use_id":"t","tool_name":"Read","parent_tool_use_id":parent,"elapsed_time_seconds":1}),
+                    );
+                }
+                send(
+                    json!({"type":"user","session_id":id,"message":{"content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":"secret"}]}}),
+                );
+                return send(
+                    json!({"type":"result","session_id":id,"subtype":"success","result":"activity"}),
+                );
+            }
+            if text == "clear-commands" {
+                send(
+                    json!({"type":"system","session_id":id,"subtype":"commands_changed","commands":[]}),
+                );
+                return send(json!({"type":"result","session_id":id,"subtype":"success"}));
             }
             if text == "read" {
                 return send(
