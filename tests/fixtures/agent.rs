@@ -28,6 +28,10 @@ fn options(big: bool) -> Vec<Value> {
     }
     out
 }
+fn mode_options(current: &str) -> Value {
+    json!([{"id":"work-style","name":"Mode","category":"mode","type":"select","currentValue":current,
+          "options":[{"value":"read","name":"Read"},{"value":"plan","name":"Plan"}]}])
+}
 fn main() {
     let dir = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let mode = std::env::args().nth(2).unwrap();
@@ -113,6 +117,33 @@ fn main() {
                 id,
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
             ),
+            "session/new" | "session/load" if matches!(mode.as_str(), "legacy" | "dual") => {
+                let mut result = json!({"modes":{"currentModeId":"read","availableModes":[{"id":"read","name":"Read"},{"id":"plan","name":"Plan"}]}});
+                if method == "session/new" {
+                    result["sessionId"] = json!(session);
+                }
+                if mode == "dual" {
+                    result["configOptions"] = mode_options("read");
+                }
+                respond(id, result);
+            }
+            "session/set_mode" if mode == "legacy" => {
+                assert_eq!(params["sessionId"], session);
+                assert_eq!(params["modeId"], "plan");
+                respond(id, json!({}));
+            }
+            "session/set_config_option" if mode == "dual" => {
+                assert_eq!(params["configId"], "work-style");
+                assert_eq!(params["value"], "plan");
+                respond(id, json!({"configOptions":mode_options("plan")}));
+            }
+            "session/prompt" if mode == "legacy" => {
+                send(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,
+                    "update":{"sessionUpdate":"current_mode_update","currentModeId":"read"}}}),
+                );
+                respond(id, json!({"stopReason":"end_turn"}));
+            }
             "session/new" if mode == "controls" => respond(
                 id,
                 json!({"sessionId":session,"configOptions":options(false)}),
@@ -206,10 +237,14 @@ fn main() {
                 }
                 if mode == "forms" || mode == "no-forms" {
                     pending = Some(id.clone());
+                    let mut field = json!({"type":"string"});
+                    if text == "unmapped" {
+                        field["const"] = json!("en");
+                    }
                     send(
                         json!({"jsonrpc":"2.0","id":"form","method":"elicitation/create","params":{
                             "sessionId":session,"mode":"form","message":text,
-                            "requestedSchema":{"type":"object","properties":{"language":{"type":"string"}},"required":["language"]}
+                            "requestedSchema":{"type":"object","properties":{"language":field},"required":["language"]}
                         }}),
                     );
                     continue;

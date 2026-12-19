@@ -79,6 +79,8 @@ accepted?;
 
 **标准 ACP** 在打开会话后调用 `chat.config_options()` 取得当前选项。按类别和实际 ID 找到模型，再调用 `chat.set_config_option(id, value).await?`。支持普通或分组选择器和布尔值。每次成功都会替换整个选项集，切换模型后需要重新读取推理强度列表。未公布的值在本地拒绝。修改请求发出后如果响应与请求不符或超时，连接失效，宿主应重新连接并核对设置。
 
+用 `chat.set_mode(id).await?` 在两轮之间切换模式。优先使用唯一的 `Mode` 类配置项。旧式 Agent 可从 `chat.session_modes()` 读取目录，客户端只对已声明的模式调用 `session/set_mode`。请求失败后不会再试另一种协议。模式切换与宿主授权策略相互独立。
+
 **Codex** 可通过 `chat.models().await?` 读取当前提供商的完整目录，包含隐藏模型。使用返回的 `model` 和该模型的 `efforts` 调用 `chat.select_model(model, effort).await?`。新选项从下一轮起生效。该调用只改变本连接的选择。成功完成下一轮后，调用 `chat.verify_selection().await?` 核对线程记录。验证失败时不能据此重发已经执行的提问。目录和线程查询遵循 [App Server 协议](https://developers.openai.com/codex/app-server/)。
 
 | 读取方法 | 标准 ACP | Codex |
@@ -139,7 +141,8 @@ printf '延续上次讨论\n' | CODEX_THREAD_ID="<上次的线程 ID>" cargo run
 | 打开计划模式 | 显式设置 `config.collaboration_mode = Some(CollaborationMode::Plan)`。仅设置模式时开启实验 API，指定 `Default` 可切回普通模式。未设置时服从服务端配置 |
 | 逐次审批 MCP 工具 | `with_mcp_approval` 仅在 `OnRequest` 下处理显式配置的服务。回调收到活动线程、轮次、服务名、工具名和可选参数，返回 true 只同意本次请求。需要逐次审批的工具不要同时设为固定信任 |
 | 处理标准 MCP 表单 | `with_mcp_form` 接收服务名、问题和字段定义，返回 `FormAnswer` |
-| 处理 Codex 扩展表单 | `with_openai_form` 单独接收能完整映射到 ACP 字段的 `openaiForm`。嵌套对象或转换会丢失约束的请求取消 |
+| 处理 Codex 扩展表单 | `with_openai_form` 单独接收能完整映射到 ACP 字段的 `openaiForm`。无法完整映射时取消 |
+| 处理嵌套对象和数组 | 启用 `structured-forms` 特性并注册 `with_structured_form`，接收 `McpForm<serde_json::Value>`，返回 `StructuredAnswer`。与 `with_openai_form` 二选一 |
 | 确认外部链接 | `with_mcp_url` 仅对已配置服务启用，宿主向用户确认后返回 `UrlDecision` |
 | 在两轮之间调整审批 | `chat.set_approval_policy(ApprovalPolicy::OnRequest)?` 从下一次 `turn/start` 生效。沙箱和固定 MCP 授权保持不变，修改这些配置需重新打开连接 |
 | 显示工具活动 | `with_tool_events` 接收开始、进度、命令或文件操作输出、补丁变更数量和结束事件。按线程、轮次与条目 ID 关联，勿阻塞回调或直接记录原始输出 |
@@ -188,9 +191,19 @@ let options = SessionOptions {
 
 `trust_tool` 接受已配置的服务名与精确工具名，适合仅放行指定工具。自动决策遇到风险提示、未知扩展、交互提问或缺少唯一一次性选项时会交给宿主。全自动模式不会代答用户表单。两轮之间可用 `chat.set_permissions(Permissions::default())?` 替换当前宿主策略。成功后清除旧会话授权，规则无效时保留原策略。
 
+### 使用 TurnForge 保存工具授权
+
+[双协议联测](scripts/approvals.rs)展示了如何通过标准 ACP 的 `Permissions::with_mcp_approval` 和原生 Codex 的 `Config::with_mcp_approval` 接入同一份授权记录。TurnForge 由宿主引入，客户端无需访问数据库。
+
+- 宿主确认工作区、用户、频道和专题后，用 `set_tool_access` 明确授权或撤销指定服务的指定工具。每次收到审批请求都查询 `tool_allowed`，查询失败则拒绝。不要根据一次性批准自动写入持久规则。
+- 标准 ACP 仅对可唯一分解的已登记 MCP 工具名调用该回调。回调优先于 Auto、静态信任和会话记忆，仅选择本次唯一的 `allow_once`。其他普通工具仍遵循原有策略。
+- Codex 采用 `OnRequest`，需要动态撤权的工具不要同时配置 `trust_tool`，否则服务端可能不发起询问。两种协议都只能处理收到的请求。执行工具的宿主仍须核实实际来源、参数和执行当时的权限。
+
 ### 表单与外部链接
 
 标准 ACP 通过 `SessionOptions.forms` 注册 `FormHandler::new(handle_form)`。只处理链接时用 `FormHandler::default().with_url(handle_url)`，两者都需要时用 `FormHandler::new(handle_form).with_url(handle_url)`。只声明已注册的能力。
+
+可选的 [Codex 嵌套表单](src/adapters/codex/structured.rs)仅处理已配置服务的 `openaiForm`。支持带类型的对象、数组、字符串、布尔值和数字。使用本地 JSON Schema 校验，拒绝外部引用、未支持的关键字及未声明字段。根对象计为第一层，最多 8 层、128 个模式节点，表单定义和答案分别限制在 64 KiB。仅启用 `codex` 或 `stdio` 时不会引入该校验库。
 
 两种适配器共用[字段校验](src/adapters/forms.rs)。提交时检查字段名、必填项、类型、Unicode 字符数、选项、数值范围、多选项数和 Rust 正则。格式提示和业务规则仍由宿主检查。
 

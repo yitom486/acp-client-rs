@@ -309,14 +309,14 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
         ),
         None => (None, None, None),
     };
-    let forms = match &dispatch {
+    let (forms, schema) = match &dispatch {
         agent_client_protocol::Dispatch::Request(req, _)
             if req.method() == "elicitation/create"
-                && crate::adapters::elicitation::mixed(req.params()) =>
+                && !crate::adapters::elicitation::mixed(req.params()) =>
         {
-            None
+            (forms, req.params().get("requestedSchema").cloned())
         }
-        _ => forms,
+        _ => (None, None),
     };
     let params = match &dispatch {
         agent_client_protocol::Dispatch::Request(req, _)
@@ -351,7 +351,7 @@ async fn decode(message: SessionMessage, host: Option<&mut Host>) -> Result<Even
         .await
         .if_request(async |request: CreateElicitationRequest, reply| {
             event = Event::Activity;
-            host::form(forms, request, reply).await
+            host::form(forms, request, schema.as_ref(), reply).await
         })
         .await
         .otherwise_ignore()

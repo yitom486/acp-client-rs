@@ -104,6 +104,10 @@ impl Conversation {
             )
             .await?;
             self.host.state.restored(self.backend.config_options())?;
+            self.host
+                .state
+                .modes
+                .refresh(self.backend.session_modes())?;
             let mut restored = Route {
                 stream: self.backend.take_session().ok_or(Error::SessionClosed)?,
                 monitors,

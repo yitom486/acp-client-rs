@@ -27,11 +27,22 @@ publish = false
 name = "downstream"
 path = {json.dumps(str(root / 'scripts/downstream.rs'))}
 
+[[bin]]
+name = "policy-peer"
+path = {json.dumps(str(root / 'tests/fixtures/agent.rs'))}
+
+[[bin]]
+name = "native-peer"
+path = {json.dumps(str(root / 'tests/fixtures/codex.rs'))}
+
+[dependencies]
+serde_json = "1"
+
 [dev-dependencies]
-acp-client = {{ path = {json.dumps(str(root))}, features = ["stdio"] }}
+acp-client = {{ path = {json.dumps(str(root))}, features = ["stdio", "codex"] }}
 turnforge = {{ path = {json.dumps(str(turnforge))}, version = "=0.1.4" }}
 agentpools = "=0.2.0"
-tokio = {{ version = "1", features = ["rt", "sync", "time"] }}
+tokio = {{ version = "1", features = ["rt", "sync", "time", "macros"] }}
 tempfile = "3"
 """, encoding="utf-8")
     subprocess.run(

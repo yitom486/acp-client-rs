@@ -71,6 +71,8 @@ pub struct Config {
     pub(super) questions: Option<Callback<UserInput, Answers>>,
     pub(super) tool_approval: Option<Callback<super::McpToolApproval, bool>>,
     pub(super) forms: Option<Callback<McpForm, FormAnswer>>,
+    #[cfg(feature = "structured-forms")]
+    pub(super) structured_forms: Option<super::structured::Handler>,
     pub(super) openai_forms: Option<Callback<McpForm, FormAnswer>>,
     pub(super) urls: Option<crate::adapters::elicitation::Handler>,
     pub(super) events: Option<Box<dyn Fn(ToolEvent) + Send + Sync>>,
@@ -92,6 +94,8 @@ impl Default for Config {
             questions: None,
             tool_approval: None,
             forms: None,
+            #[cfg(feature = "structured-forms")]
+            structured_forms: None,
             openai_forms: None,
             urls: None,
             events: None,
@@ -125,6 +129,10 @@ impl Config {
     }
 
     pub(super) fn thread_params(&self, cwd: &Path) -> Result<Value, Error> {
+        #[cfg(feature = "structured-forms")]
+        if self.structured_forms.is_some() && self.openai_forms.is_some() {
+            return Err(Error::Configuration);
+        }
         if cwd.to_str().is_none()
             || [&self.model, &self.effort]
                 .into_iter()

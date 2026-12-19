@@ -67,7 +67,7 @@ pub type Answers = BTreeMap<String, Vec<String>>;
 /// An MCP server requesting user input during the current conversation.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct McpForm {
+pub struct McpForm<S = ElicitationSchema> {
     /// Current thread.
     pub thread_id: String,
     /// Optional originating turn.
@@ -77,7 +77,7 @@ pub struct McpForm {
     /// Message for the user.
     pub message: String,
     /// Schema to render. The host enforces format hints and business rules.
-    pub requested_schema: ElicitationSchema,
+    pub requested_schema: S,
 }
 
 pub(super) type Callback<I, O> =
@@ -198,14 +198,9 @@ async fn approve_tool(config: &Config, p: &Value) -> Option<Value> {
     {
         return None;
     }
-    let server_name = string(&p["serverName"]).ok()?;
+    let server_name = configured_server(config, p)?;
     let tool_name = string(&meta["tool_name"]).ok()?;
-    if !config
-        .mcp_servers
-        .iter()
-        .any(|s| mcp::name(s).ok() == Some(server_name))
-        || !mcp::valid_tool_name(tool_name)
-    {
+    if !mcp::valid_tool_name(tool_name) {
         return None;
     }
     let environment_id = match &p["environmentId"] {
@@ -225,6 +220,15 @@ async fn approve_tool(config: &Config, p: &Value) -> Option<Value> {
         .then(|| json!({"action":"accept","content":{}}))
 }
 
+fn configured_server<'a>(config: &Config, p: &'a Value) -> Option<&'a str> {
+    let name = string(&p["serverName"]).ok()?;
+    config
+        .mcp_servers
+        .iter()
+        .any(|s| crate::adapters::mcp::name(s).ok() == Some(name))
+        .then_some(name)
+}
+
 async fn form(config: &Config, p: &Value) -> Option<Value> {
     if crate::adapters::elicitation::mixed(p) {
         return None;
@@ -237,16 +241,16 @@ async fn form(config: &Config, p: &Value) -> Option<Value> {
     }
     let handler = match p["mode"].as_str()? {
         "form" => config.forms.as_ref()?,
-        "openaiForm" => config.openai_forms.as_ref()?,
-        "url" => {
-            let name = string(&p["serverName"]).ok()?;
-            if !config
-                .mcp_servers
-                .iter()
-                .any(|s| crate::adapters::mcp::name(s).ok() == Some(name))
-            {
-                return None;
+        "openaiForm" => {
+            #[cfg(feature = "structured-forms")]
+            if let Some(handler) = &config.structured_forms {
+                configured_server(config, p)?;
+                return super::structured::answer(handler, p).await;
             }
+            config.openai_forms.as_ref()?
+        }
+        "url" => {
+            let name = configured_server(config, p)?;
             let request = UrlRequest::parse(
                 p["threadId"].as_str()?,
                 Some(name),
@@ -269,16 +273,7 @@ async fn form(config: &Config, p: &Value) -> Option<Value> {
     if request.server_name.trim().is_empty() {
         return None;
     }
-    // openaiForm permits richer schemas. Never present a lossy conversion as a supported form.
-    if p["mode"] == "openaiForm"
-        && (serde_json::to_value(&request.requested_schema).ok()? != p["requestedSchema"]
-            || request.requested_schema.properties.values().any(|prop| {
-                matches!(
-                    prop,
-                    agent_client_protocol::v1::schema::ElicitationPropertySchema::Other(_)
-                )
-            }))
-    {
+    if !forms::representable(&request.requested_schema, &p["requestedSchema"]) {
         return None;
     }
     let schema = request.requested_schema.clone();

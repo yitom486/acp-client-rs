@@ -96,6 +96,35 @@ pub fn start(text: &str, turn: &str) {
             }
             send(json!({"method":"mcpServer/elicitation/request","id":tool,"params":p}));
         }
+        s if s.starts_with("nested-") => {
+            let mut p = json!({"threadId":"saved","turnId":turn,"mode":"openaiForm","serverName":"math","message":text,
+                "requestedSchema":{"type":"object","required":["lessons"],"properties":{
+                    "lessons":{"type":"array","minItems":1,"maxItems":3,"items":{
+                        "type":"object","required":["lang","count"],"properties":{
+                            "lang":{"type":"string","enum":["ja","en"]},
+                            "count":{"type":"integer","multipleOf":2,"maximum":10}
+                        }
+                    }}
+                }}
+            });
+            let item = &mut p["requestedSchema"]["properties"]["lessons"]["items"];
+            match text {
+                "nested-ref" => item["$ref"] = json!("https://example.test/remote"),
+                "nested-extension" => item["x-unknown"] = json!(true),
+                "nested-schema" => item["required"] = json!(["missing"]),
+                "nested-deep" => {
+                    for _ in 0..8 {
+                        *item = json!({"type":"array","items":item.take()});
+                    }
+                }
+                "nested-large" => item["description"] = json!("x".repeat(65536)),
+                "nested-server" => p["serverName"] = json!("other"),
+                "nested-turn" => p["turnId"] = json!("wrong"),
+                "nested-approval" => p["_meta"] = json!({"codex_approval_kind":"mcp_tool_call"}),
+                _ => {}
+            }
+            send(json!({"method":"mcpServer/elicitation/request","id":text,"params":p}));
+        }
         "multi" => {
             ask(turn, 91, "pending");
             ask(turn, 92, "valid");

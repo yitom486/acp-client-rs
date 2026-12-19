@@ -370,3 +370,90 @@ async fn a_late_discovery_cannot_revive_an_ended_session() {
         assert!(!monitor.is_ready());
     }
 }
+
+#[tokio::test]
+async fn mode_switch_uses_one_advertised_route_and_tracks_live_changes() {
+    for mode in ["legacy", "dual", "normal"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        stdio::with_session(
+            agent(dir, mode),
+            dir,
+            OpenMode::New,
+            stdio::Limits::default(),
+            async |chat| {
+                if mode == "normal" {
+                    assert_eq!(chat.set_mode("plan").await, Err(Error::MethodNotFound));
+                    return Ok(());
+                }
+                assert_eq!(chat.set_mode("missing").await, Err(Error::Configuration));
+                let mut events = chat.subscribe();
+                chat.set_mode("plan").await?;
+                assert_eq!(
+                    events.try_recv().unwrap(),
+                    acp_client::adapters::events::SessionEvent::ConfigChanged
+                );
+                if mode == "legacy" {
+                    assert_eq!(
+                        chat.session_modes().unwrap().current_mode_id.to_string(),
+                        "plan"
+                    );
+                    chat.prompt("change", |_| panic!()).await?;
+                    assert_eq!(
+                        chat.session_modes().unwrap().current_mode_id.to_string(),
+                        "read"
+                    );
+                } else {
+                    assert!(chat.session_modes().is_none());
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let log = fs::read_to_string(dir.join("events")).unwrap();
+        assert_eq!(
+            log.matches("session/set_mode").count(),
+            usize::from(mode == "legacy")
+        );
+        assert_eq!(
+            log.matches("session/set_config_option").count(),
+            usize::from(mode == "dual")
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_legacy_mode_blocks_recovered_prompt() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let opts = stdio::SessionOptions {
+        mcp_servers: vec![math()],
+        ..Default::default()
+    };
+    stdio::with_session(
+        agent(dir, "legacy"),
+        dir,
+        OpenMode::New,
+        opts,
+        async |chat| {
+            chat.set_mode("plan").await?;
+            let monitor = chat.monitor_mcp("math")?;
+            drop(monitor.discovered());
+            assert_eq!(
+                chat.prompt("unsent", |_| {}).await,
+                Err(Error::Configuration)
+            );
+            assert_eq!(
+                chat.prompt("unsent", |_| {}).await,
+                Err(Error::SessionClosed)
+            );
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let log = fs::read_to_string(dir.join("events")).unwrap();
+    assert!(log.contains("session/load"));
+    assert!(!log.contains("session/prompt"));
+}

@@ -17,7 +17,11 @@ pub use input::InputModalities;
 pub use models::Model;
 pub use usage::{TokenUsage, Tokens};
 mod requests;
+#[cfg(feature = "structured-forms")]
+mod structured;
 pub use requests::{Answers, Choice, McpForm, McpToolApproval, Question, UserInput};
+#[cfg(feature = "structured-forms")]
+pub use structured::StructuredAnswer;
 mod steer;
 mod turn;
 pub use steer::{Steering, SteeringReceiver, steering};

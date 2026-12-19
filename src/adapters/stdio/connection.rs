@@ -61,6 +61,7 @@ impl Connection {
             let opened = open_session(&mut backend, cwd, mode).await?;
             let stream = backend.take_session().ok_or(Error::SessionClosed)?;
             host.state.options = backend.config_options().to_vec();
+            host.state.modes.refresh(backend.session_modes())?;
             Ok::<_, Error>(Conversation {
                 opened,
                 host,

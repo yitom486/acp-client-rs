@@ -24,6 +24,7 @@ pub struct ToolEvent {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub modes: super::modes::Modes,
     pub options: Vec<SessionConfigOption>,
     pub usage: Option<Usage>,
     pub events: Events,
@@ -60,6 +61,11 @@ impl State {
     }
     pub fn update(&mut self, update: SessionUpdate) {
         let event = match update {
+            SessionUpdate::CurrentModeUpdate(change) => {
+                self.modes.changed(change.current_mode_id);
+                self.events.publish(SessionEvent::ConfigChanged);
+                return;
+            }
             SessionUpdate::ConfigOptionUpdate(c) => {
                 self.options = c.config_options;
                 self.events.publish(SessionEvent::ConfigChanged);

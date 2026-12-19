@@ -11,6 +11,40 @@ pub enum FormAnswer {
     Cancel,
 }
 
+// The SDK intentionally skips unknown keys and malformed optional fields.
+// Do not submit a partial representation of the peer's constraints.
+pub(super) fn representable(schema: &ElicitationSchema, raw: &serde_json::Value) -> bool {
+    if schema
+        .properties
+        .values()
+        .any(|p| matches!(p, Property::Other(_)))
+    {
+        return false;
+    }
+    let Ok(mut typed) = serde_json::to_value(schema) else {
+        return false;
+    };
+    // The field validator already rejects additional keys.
+    if raw.get("additionalProperties").is_some_and(|v| v == false) {
+        typed["additionalProperties"] = false.into();
+    }
+    // ACP number bounds are f64 even if the peer used integer JSON literals.
+    for (key, property) in &schema.properties {
+        if matches!(property, Property::Number(_)) {
+            for bound in ["minimum", "maximum", "default"] {
+                let source = &raw["properties"][key][bound];
+                if let Some(n) = source.as_i64()
+                    && n.unsigned_abs() <= 1 << 53
+                    && typed["properties"][key][bound].as_f64() == Some(n as f64)
+                {
+                    typed["properties"][key][bound] = source.clone();
+                }
+            }
+        }
+    }
+    typed == *raw
+}
+
 pub(super) fn valid(
     schema: &ElicitationSchema,
     fields: &std::collections::BTreeMap<String, Field>,
@@ -101,6 +135,18 @@ mod tests {
         .unwrap();
         valid(&schema, &[("field".to_owned(), value)].into())
     }
+    #[test]
+    fn numeric_literals_round_trip_without_dropping_constraints() {
+        let mut raw = json!({"type":"object","properties":{"score":{"type":"number","minimum":1,"maximum":3.5}},"additionalProperties":false});
+        let schema = serde_json::from_value(raw.clone()).unwrap();
+        assert!(representable(&schema, &raw));
+        raw["properties"]["score"]["multipleOf"] = json!(2);
+        assert!(!representable(&schema, &raw));
+        raw["properties"]["score"] = json!({"type":"number","minimum":9007199254740993_i64});
+        let schema = serde_json::from_value(raw.clone()).unwrap();
+        assert!(!representable(&schema, &raw));
+    }
+
     #[test]
     fn constraints_cover_unicode_bounds_and_choices() {
         let p = json!({"type":"string","minLength":2,"maxLength":2,"enum":["日本","中文"]});

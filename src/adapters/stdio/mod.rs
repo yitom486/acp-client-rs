@@ -6,6 +6,8 @@ pub use connection::Connection;
 mod host;
 mod lifecycle;
 pub use lifecycle::{list_sessions, probe};
+mod modes;
+pub use modes::{SessionMode, SessionModeId, SessionModeState};
 mod state;
 pub use state::*;
 mod recovery;
@@ -23,7 +25,9 @@ use agent_client_protocol::{Agent, v1::ActiveSession};
 use host::Host;
 pub use host::{CreateElicitationRequest, Field, FormAnswer, FormHandler};
 use permissions::Approvals;
-pub use permissions::{PermissionMode, Permissions, RequestPermissionRequest, Review};
+pub use permissions::{
+    McpToolApproval, PermissionMode, Permissions, RequestPermissionRequest, Review,
+};
 use std::path::Path;
 
 /// Explicit per-session settings. Passing only Limits uses the defaults below.

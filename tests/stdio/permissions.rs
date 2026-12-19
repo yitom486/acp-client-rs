@@ -251,7 +251,9 @@ async fn forms_are_independent_of_auto_permissions_and_validate_reply_shape() {
             forms: (mode == "forms").then(|| {
                 FormHandler::new(|req| async move {
                     match req.message.as_str() {
-                        "valid" => FormAnswer::Submit([("language".into(), "ja".into())].into()),
+                        "valid" | "unmapped" => {
+                            FormAnswer::Submit([("language".into(), "ja".into())].into())
+                        }
                         "decline" => FormAnswer::Decline,
                         "missing" => FormAnswer::Submit(Default::default()),
                         "extra" => FormAnswer::Submit(
@@ -284,6 +286,7 @@ async fn forms_are_independent_of_auto_permissions_and_validate_reply_shape() {
                     ("extra", "cancel"),
                     ("wrong", "cancel"),
                     ("dismiss", "cancel"),
+                    ("unmapped", "cancel"),
                 ] {
                     let mut answer = String::new();
                     chat.prompt(input, |s| answer.push_str(s)).await?;
@@ -377,4 +380,39 @@ async fn url_consent_is_separate_from_automatic_permissions_and_form_submission(
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn per_call_mcp_checks_override_auto_and_never_upgrade_to_permanent_access() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let policy = Permissions::new(PermissionMode::Auto)
+        .trust_tool("math", "add")
+        .with_mcp_approval(move |r| {
+            assert_eq!(r.server_name, "math");
+            assert_eq!(r.tool_name, "add");
+            assert_eq!(r.review.request.session_id.to_string(), "fixture-1");
+            assert_eq!(r.review.params["toolCall"]["rawInput"]["n"], 1);
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            async move { n == 0 }
+        });
+    let mut warned = ask("mcp_math_add", "6", 1);
+    warned["securityWarning"] = json!("review");
+    let mut permanent = ask("mcp_math_add", "7", 1);
+    permanent["options"].as_array_mut().unwrap().pop();
+    let requests = [
+        ask("mcp__math__add", "1", 1),
+        ask("mcp_math_add", "2", 1),
+        ask("mcp_math_more_add", "3", 1),
+        ask("mcp_missing_add", "4", 1),
+        ask("mcp_math_*", "5", 1),
+        warned,
+        permanent,
+    ];
+    let answers = run(policy, vec![local("math"), local("math_more")], &requests)
+        .await
+        .unwrap();
+    assert_eq!(answers[0], "yes");
+    assert!(answers[1..].iter().all(|a| a == "cancelled"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

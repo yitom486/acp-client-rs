@@ -12,9 +12,9 @@ Rust 宿主可用独立连接并发运行会话，并试用附件、审批与恢
 | listSessions、close、delete | [标准 ACP](../src/adapters/stdio/lifecycle.rs) 与 [Codex](../src/adapters/codex/lifecycle.rs) 均支持按工作目录分页列出、关闭、归档和删除 | 标准 ACP 依赖声明的能力。TS 0.4.11 的 Codex 删除实际调用归档，迁移时应对应 Rust archive。Rust delete 调用 thread/delete。取消归档待补 |
 | prompt、cancel | [标准 ACP](../src/adapters/stdio/turn.rs)及 [Codex](../src/adapters/codex/turn.rs)均有顺序输出、总时限、取消确认、输出限额 | [可选空闲时限](../tests/idle.rs)在宿主审批期间暂停，整轮时限继续生效。断线后不自动重发 |
 | images、blocks、audioFallbackText | [输入测试](../tests/prompts.rs)覆盖五类 ACP 内容及 Codex 图文音频 | 只接受一份有序输入。转写文本由宿主明确另行提交。能力未知或无法无损映射时拒绝该轮 |
-| capabilities、setConfigOption、setMode | [标准 ACP 配置和回读](../src/adapters/stdio/state.rs)、[Codex 模型和推理强度选择](../src/adapters/codex/models.rs) | 标准配置按实际 ID，Codex 由下一轮应用并可单独回读。独立旧式 setMode 和各厂商扩展待补 |
+| capabilities、setConfigOption、setMode | [标准 ACP 配置和回读](../src/adapters/stdio/state.rs)、[Codex 模型和推理强度选择](../src/adapters/codex/models.rs) | 标准配置按实际 ID，Codex 由下一轮应用并可单独回读。[模式切换](../src/adapters/stdio/modes.rs)支持 Mode 配置和旧式 session/set_mode，厂商私有扩展仍需单独验证 |
 | subscribe、availableCommands、usage、quota | 两个适配器支持实时工具活动、上下文占用和用量快照。[Codex 单轮差额](../src/adapters/codex/usage.rs)仅在基线已知时提供 | [统一订阅](../src/adapters/events.rs)只传活动元数据。标准 ACP 接收命令快照，Codex 可显式读账户配额与接收变更提示。尚无跨厂商统一账户接口 |
-| 权限、信任规则、交互 | [ACP 策略](../src/adapters/stdio/permissions.rs)、[Codex 审批与表单](../src/adapters/codex/requests.rs) | 支持逐次审批、精确工具授权、轮间切换策略、标准表单、HTTPS 确认、Codex 提问与基础 openaiForm。尚未跟踪 URL 完成通知或支持任意嵌套表单 |
+| 权限、信任规则、交互 | [ACP 策略](../src/adapters/stdio/permissions.rs)、[Codex 审批与表单](../src/adapters/codex/requests.rs) | 支持逐次审批、精确工具授权、轮间切换策略、标准表单、HTTPS 确认、Codex 提问、基础及可选嵌套 openaiForm。双协议可逐次查询宿主持久授权。尚未跟踪 URL 完成通知或支持任意 JSON Schema |
 | MCP 注册、连接健康、会话恢复 | [服务配置](../src/adapters/mcp.rs)支持 ACP stdio、HTTP、SSE，Codex stdio、HTTP | [标准宿主发现信号](../src/adapters/stdio/recovery.rs)与 [Codex 线程工具检查](../src/adapters/codex/recovery.rs)可触发严格恢复。[回环测试](../tests/mcp_transport.rs)覆盖 HTTP 和 SSE 断线与 HTTP 授权撤销。宿主仍负责实际 MCP 传输和作用域绑定 |
 | steer、fork、rewind、compact | 标准 ACP 可从末尾分支。Codex 可指定包含的最后一轮，支持[当前轮追加文本](../src/adapters/codex/steer.rs)、确认压缩完成和分页持久线程撤销 | 标准 ACP 适配器尚未接入厂商的追加、撤销、压缩扩展。Codex 尚未支持追加媒体、指定轮之前分支和旧式历史。撤销不会撤销外部操作 |
 | authenticate、logout、运行时查找、插件、厂商扩展 | [按名查找路径](../src/adapters/runtime.rs)、标准 ACP v1 握手和认证方式发现、[Codex 身份与账户查询](../src/adapters/codex/account.rs) | 登录、退出仍由 CLI 负责。握手未覆盖所有厂商扩展，尚无统一版本兼容表。其他运行时见[迁移清单](migration.md) |

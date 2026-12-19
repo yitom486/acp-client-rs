@@ -409,3 +409,74 @@ async fn url_and_openai_form_require_their_own_handlers_and_valid_scope() {
         .unwrap();
     }
 }
+
+#[cfg(feature = "structured-forms")]
+#[tokio::test]
+async fn nested_forms_reject_lossy_schemas_out_of_scope_requests_and_invalid_answers() {
+    use acp_client::adapters::mcp::{McpServer, McpServerStdio};
+    let tmp = tempdir().unwrap();
+    let mut config = plan(tmp.path()).with_structured_form(|r| async move {
+        assert_eq!(r.server_name, "math");
+        assert_eq!(
+            r.requested_schema["properties"]["lessons"]["items"]["additionalProperties"],
+            false
+        );
+        let mut value = json!({"lessons":[{"lang":"ja","count":4}]});
+        match r.message.as_str() {
+            "nested-ok" => {}
+            "nested-wrong" => value["lessons"][0]["count"] = json!(3),
+            "nested-field" => value["lessons"][0]["secret"] = json!("unexpected"),
+            "nested-empty" => value["lessons"] = json!([]),
+            "nested-decline" => return StructuredAnswer::Decline,
+            "nested-dismiss" => return StructuredAnswer::Cancel,
+            _ => panic!("unsupported request reached form handler"),
+        }
+        StructuredAnswer::Submit(value)
+    });
+    config
+        .mcp_servers
+        .push(McpServer::Stdio(McpServerStdio::new("math", "fake")));
+    with_session(config, tmp.path(), OpenMode::New, async |chat| {
+        assert_eq!(
+            reply(chat, "nested-ok").await,
+            json!({"action":"accept","content":{"lessons":[{"lang":"ja","count":4}]}})
+        );
+        assert_eq!(
+            reply(chat, "nested-decline").await,
+            json!({"action":"decline"})
+        );
+        for q in [
+            "nested-wrong",
+            "nested-field",
+            "nested-empty",
+            "nested-dismiss",
+            "nested-ref",
+            "nested-extension",
+            "nested-schema",
+            "nested-deep",
+            "nested-large",
+            "nested-server",
+            "nested-turn",
+            "nested-approval",
+        ] {
+            assert_eq!(reply(chat, q).await, json!({"action":"cancel"}), "{q}");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(feature = "structured-forms")]
+#[tokio::test]
+async fn conflicting_openai_form_handlers_fail_before_launch() {
+    let tmp = tempdir().unwrap();
+    let config = plan(tmp.path())
+        .with_openai_form(|_| async { FormAnswer::Cancel })
+        .with_structured_form(|_| async { StructuredAnswer::Cancel });
+    assert!(matches!(
+        Conversation::open(config, tmp.path(), OpenMode::New).await,
+        Err(Error::Configuration)
+    ));
+    assert!(!tmp.path().join("log").exists());
+}

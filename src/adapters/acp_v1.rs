@@ -6,7 +6,7 @@ use agent_client_protocol::{
         schema::{
             ClientCapabilities, InitializeRequest, LoadSessionRequest, McpCapabilities, McpServer,
             NewSessionRequest, PromptCapabilities, ResumeSessionRequest, SessionCapabilities,
-            SessionConfigOption,
+            SessionConfigOption, SessionModeState,
         },
     },
 };
@@ -27,6 +27,7 @@ pub struct AcpV1 {
     pub(super) servers: Vec<McpServer>,
     session_caps: SessionCapabilities,
     options: Vec<SessionConfigOption>,
+    modes: Option<SessionModeState>,
     active: Option<ActiveSession<'static, Agent>>,
 }
 
@@ -34,6 +35,11 @@ impl AcpV1 {
     /// Session methods negotiated at initialization.
     pub fn session_capabilities(&self) -> &SessionCapabilities {
         &self.session_caps
+    }
+
+    /// Original session-mode catalog returned on the latest open.
+    pub fn session_modes(&self) -> Option<&SessionModeState> {
+        self.modes.as_ref()
     }
 
     /// Agent settings returned by the most recent open on this connection.
@@ -84,6 +90,7 @@ impl AcpV1 {
             prompt_caps: caps.prompt_capabilities,
             servers: Vec::new(),
             options: Vec::new(),
+            modes: None,
             capabilities: Capabilities {
                 resume: caps.session_capabilities.resume.is_some(),
                 load: caps.load_session,
@@ -119,6 +126,7 @@ impl SessionBackend for AcpV1 {
         // replay history before its RPC completes.
         self.active = None;
         self.options.clear();
+        self.modes = None;
         let cx = &self.connection;
         let servers = self.servers.clone();
         let session = match request {
@@ -129,6 +137,7 @@ impl SessionBackend for AcpV1 {
                     .start_session()
                     .await
                     .map_err(classify)?;
+                self.modes = setup.response.modes;
                 self.options = setup.response.config_options.unwrap_or_default();
                 setup.session
             }
@@ -141,6 +150,7 @@ impl SessionBackend for AcpV1 {
                     .start_session()
                     .await
                     .map_err(classify)?;
+                self.modes = setup.response.modes;
                 self.options = setup.response.config_options.unwrap_or_default();
                 setup.session
             }
@@ -153,6 +163,7 @@ impl SessionBackend for AcpV1 {
                     .start_session()
                     .await
                     .map_err(classify)?;
+                self.modes = setup.response.modes;
                 self.options = setup.response.config_options.unwrap_or_default();
                 setup.session
             }

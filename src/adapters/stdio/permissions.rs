@@ -35,12 +35,26 @@ pub struct Review {
     pub params: Value,
 }
 
+/// A registered, unambiguous MCP request. Only the host knows the authenticated
+/// account, workspace, tool registration and durable conversation identity.
+pub struct McpToolApproval {
+    /// Configured service name.
+    pub server_name: String,
+    /// Exact tool name without the namespace.
+    pub tool_name: String,
+    /// Full one-shot request, including untrusted input and the live session ID.
+    pub review: Review,
+}
+
+type ToolCheck =
+    Box<dyn Fn(McpToolApproval) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 type Decision = Pin<Box<dyn Future<Output = Option<String>> + Send>>;
 
 /// Host policy. By default, unanswered permission requests are cancelled.
 #[derive(Default)]
 pub struct Permissions {
     mode: PermissionMode,
+    tool_approval: Option<ToolCheck>,
     trusted: HashSet<(String, String)>,
     reviewer: Option<Box<dyn Fn(Review) -> Decision + Send + Sync>>,
 }
@@ -52,6 +66,18 @@ impl Permissions {
             mode,
             ..Self::default()
         }
+    }
+
+    /// Check an ordinary namespaced MCP request with the host on every call.
+    /// The result overrides Auto, tool trust and session memory for this call.
+    /// Return false on lookup failure. True selects only a unique allow_once.
+    pub fn with_mcp_approval<F, Fut>(mut self, check: F) -> Self
+    where
+        F: Fn(McpToolApproval) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        self.tool_approval = Some(Box::new(move |request| Box::pin(check(request))));
+        self
     }
 
     /// Trust one exact tool on a server supplied to this session.
@@ -94,22 +120,19 @@ impl Approvals {
 
     // Both common MCP prefixes may collide when server names contain underscores.
     // Reject every ambiguous match, even if only one of the servers is trusted.
-    fn trusted(&self, name: &str) -> bool {
-        if self.policy.trusted.is_empty() {
-            return false;
-        }
+    fn resolve_tool(&self, name: &str) -> Option<(String, String)> {
         let mut matched = None;
         for server in &self.servers {
             for prefix in [format!("mcp_{server}_"), format!("mcp__{server}__")] {
                 if let Some(tool) = name.strip_prefix(&prefix) {
-                    if matched.is_some() || tool.is_empty() {
-                        return false;
+                    if matched.is_some() || !mcp::valid_tool_name(tool) {
+                        return None;
                     }
                     matched = Some((server.clone(), tool.to_owned()));
                 }
             }
         }
-        matched.is_some_and(|pair| self.policy.trusted.contains(&pair))
+        matched
     }
 
     async fn choose(&self, review: Review) -> Option<(String, Option<String>)> {
@@ -136,7 +159,24 @@ impl Approvals {
         if let Some(id) = &once {
             let call = &request.tool_call.fields;
             let name = call.name.as_deref().unwrap_or_default();
-            if self.policy.mode == PermissionMode::Auto || self.trusted(name) {
+            if let Some(check) = &self.policy.tool_approval
+                && name.starts_with("mcp_")
+            {
+                let (server_name, tool_name) = self.resolve_tool(name)?;
+                return check(McpToolApproval {
+                    server_name,
+                    tool_name,
+                    review,
+                })
+                .await
+                .then(|| (id.clone(), None));
+            }
+            if self.policy.mode == PermissionMode::Auto
+                || (!self.policy.trusted.is_empty()
+                    && self
+                        .resolve_tool(name)
+                        .is_some_and(|t| self.policy.trusted.contains(&t)))
+            {
                 return Some((id.clone(), None));
             }
             if self.policy.mode == PermissionMode::Session

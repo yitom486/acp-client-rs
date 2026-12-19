@@ -106,12 +106,18 @@ pub(super) async fn answer<T: JsonRpcResponse, R>(
 pub(super) async fn form(
     handler: Option<&FormHandler>,
     req: CreateElicitationRequest,
+    schema: Option<&serde_json::Value>,
     reply: Responder<CreateElicitationResponse>,
 ) -> Result<(), agent_client_protocol::Error> {
     answer(
         reply,
         CreateElicitationResponse::new(ElicitationAction::Cancel),
         async {
+            if let ElicitationMode::Form(form) = &req.mode
+                && !crate::adapters::forms::representable(&form.requested_schema, schema?)
+            {
+                return None;
+            }
             let action = resolve_form(handler?, req).await?;
             Some((CreateElicitationResponse::new(action), ()))
         },

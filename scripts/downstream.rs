@@ -1,4 +1,5 @@
 //! Integration probe only. One ACP connection per worker and identity, no production bindings.
+mod approvals;
 use acp_client::{Error, OpenMode, adapters::stdio};
 use agentpools::{
     AgentBackend, AgentPool, AgentSession, CancellationToken, PoolConfig, ShutdownMode, TaskError,
