@@ -378,6 +378,12 @@ fn main() {
                 }
                 n += 1;
                 turn = format!("t{n}");
+                if mode == "steer-media" && p["input"].as_array().unwrap().len() > 1 {
+                    assert_eq!(
+                        p["input"],
+                        json!([{"type":"text","text":"hold"},{"type":"image","url":"data:image/png;base64,eA=="},{"type":"audio","url":"data:audio/wav;base64,UklGRg=="}])
+                    );
+                }
                 if mode == "policy-switch" {
                     assert_eq!(
                         p["approvalPolicy"],

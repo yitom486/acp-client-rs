@@ -98,11 +98,71 @@ pub struct ChildSession {
     pub updates: u64,
 }
 
+/// Evidence for the initial prompt only. Setup RPCs are separate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// No attempt to submit the prompt.
+    NotSent,
+    /// A write was started. Partial delivery cannot be excluded.
+    Attempted,
+    /// The ACP SDK accepted a submission. Pipe flush is not observable.
+    Submitted,
+    /// Native transport completed its write.
+    Written,
+}
+
+/// Engine outcome, independent of whether a local deadline expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// Still live.
+    Pending,
+    /// Ended before prompt submission.
+    NotSent,
+    /// Received normal completion, including non-default stop reasons.
+    Completed,
+    /// Received a correlated refusal of the initial prompt.
+    Rejected,
+    /// Explicit terminal failure.
+    Failed,
+    /// Confirmed interruption. Effects may already have occurred.
+    Cancelled,
+    /// No conclusive acknowledgement of interruption.
+    CancelUnconfirmed,
+    /// A write was possible and no definitive result is available.
+    Unknown,
+}
+
+/// Monotonic evidence for one request. IDs are scoped to their connection.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Execution {
+    /// Session selected by the caller.
+    pub session_id: agent_client_protocol::v1::schema::SessionId,
+    /// Native wire request ID, not an idempotency key.
+    pub request_id: Option<String>,
+    /// Server-assigned turn ID, if available.
+    pub turn_id: Option<String>,
+    /// Most recent public message or item ID, when supplied.
+    pub message_id: Option<String>,
+    /// Initial prompt transport evidence.
+    pub delivery: Delivery,
+    /// Positive native start acknowledgement.
+    pub accepted: bool,
+    /// Explicit queue evidence, without promising a subsequent receipt.
+    pub queued: bool,
+    /// Execution or content activity observed.
+    pub running: bool,
+    /// Terminal evidence. Never retry on the basis of an error code alone.
+    pub outcome: Outcome,
+}
+
 #[derive(Clone)]
 pub(super) struct Events(
     broadcast::Sender<SessionEvent>,
     Option<UpdateSink>,
     Arc<std::sync::Mutex<Vec<ChildSession>>>,
+    pub(super) Option<std::sync::Weak<tokio::sync::watch::Sender<Execution>>>,
 );
 #[derive(Clone)]
 struct UpdateSink {
@@ -111,10 +171,16 @@ struct UpdateSink {
 }
 impl Default for Events {
     fn default() -> Self {
-        Self(broadcast::channel(64).0, None, Default::default())
+        Self(broadcast::channel(64).0, None, Default::default(), None)
     }
 }
 impl Events {
+    pub fn record(&self, f: impl FnOnce(&mut Execution)) {
+        if let Some(tx) = self.3.as_ref().and_then(std::sync::Weak::upgrade) {
+            tx.send_modify(f);
+        }
+    }
+
     #[cfg(feature = "stdio")]
     pub fn compaction(
         &self,
@@ -211,6 +277,7 @@ impl Events {
         start: bool,
         status: Option<ToolCallStatus>,
     ) {
+        self.record(|s| s.running = true);
         self.update(|| {
             if start {
                 SessionUpdate::ToolCall(

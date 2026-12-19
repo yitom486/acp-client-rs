@@ -37,7 +37,7 @@ pub(super) struct Wire {
 }
 
 pub(super) struct Request {
-    id: u64,
+    pub(super) id: u64,
     line: Vec<u8>,
 }
 

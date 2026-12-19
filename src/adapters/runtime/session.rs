@@ -289,6 +289,30 @@ impl Session {
         }
     }
 
+    /// Prepare one invocation. Poll the returned future to start it. Stream text
+    /// and structured output via on_update. Dropping the future never resubmits.
+    pub fn start_turn(
+        &mut self,
+        req: PromptRequest,
+    ) -> Result<(super::TurnHandle, super::TurnFuture<'_>), Error> {
+        use super::execution::{Control, Target};
+        if req.session_id.0.as_ref() != self.opened().id {
+            return Err(Error::SessionMismatch);
+        }
+        let (handle, control) = Control::new(&req, self.controls().steer)?;
+        let run = async move {
+            match &mut self.0 {
+                Backend::Acp(c) => {
+                    c.run(async move |chat| control.run(Target::Acp(chat), req).await)
+                        .await
+                }
+                Backend::Codex(c) => control.run(Target::Codex(c), req).await,
+                Backend::Native(c) => control.run(Target::Native(c), req).await,
+            }
+        };
+        Ok((handle, Box::pin(run)))
+    }
+
     /// Stream one text prompt in order.
     pub async fn prompt(&mut self, text: &str, emit: impl FnMut(&str)) -> Result<Turn, Error> {
         self.prompt_until(text, std::future::pending(), emit).await

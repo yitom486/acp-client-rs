@@ -118,10 +118,28 @@ pub(super) async fn turn(
                 if accepted {
                     return Err(Error::InvalidResponse);
                 }
-                let data = pi_response(&msg, request, "prompt")?;
+                let data = pi_response(&msg, request, "prompt").inspect_err(|err| {
+                    if *err == Error::TurnFailed {
+                        out.events
+                            .record(|s| s.outcome = crate::adapters::events::Outcome::Rejected);
+                    }
+                })?;
                 match data["disposition"].as_str() {
-                    Some("handled") => return Ok(()),
-                    Some("started") => accepted = true,
+                    Some("handled") => {
+                        out.events.record(|s| s.accepted = true);
+                        return Ok(());
+                    }
+                    Some("started") => {
+                        out.events.record(|s| {
+                            s.accepted = true;
+                            s.running = true;
+                        });
+                        accepted = true;
+                    }
+                    Some("queued") => {
+                        out.events.record(|s| s.queued = true);
+                        return Err(Error::InvalidResponse);
+                    }
                     _ => return Err(Error::InvalidResponse),
                 }
             }
@@ -132,6 +150,9 @@ pub(super) async fn turn(
                 }
             }
             "message_end" if msg["message"]["role"] == "assistant" => {
+                if let Some(id) = msg["message"]["id"].as_str() {
+                    out.events.record(|s| s.message_id = Some(id.into()));
+                }
                 let step = super::native::tokens(&msg["message"]["usage"], true);
                 if complete_usage {
                     out.usage = match (out.usage.take(), step) {

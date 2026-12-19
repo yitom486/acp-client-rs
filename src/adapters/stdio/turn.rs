@@ -158,7 +158,15 @@ impl Conversation {
         // timeout without acknowledgement or transport error cannot leak into another turn.
         let mut route = self.route.take().ok_or(Error::SessionClosed)?;
         let stream = &mut route.stream;
+        self.host
+            .state
+            .events
+            .record(|s| s.delivery = crate::adapters::events::Delivery::Attempted);
         stream.send_prompt_blocks(blocks).map_err(classify)?;
+        self.host
+            .state
+            .events
+            .record(|s| s.delivery = crate::adapters::events::Delivery::Submitted);
         self.host.state.begin_turn();
         let mut pending = CancelOnDrop {
             connection: stream.connection().clone(),
@@ -196,6 +204,12 @@ impl Conversation {
                         break Error::OutputLimit;
                     };
                     remaining = left;
+                    self.host.state.events.record(|s| {
+                        s.running = true;
+                        if let Some(id) = &chunk.message_id {
+                            s.message_id = Some(id.to_string());
+                        }
+                    });
                     emit(&text.text);
                     self.host
                         .state
@@ -226,6 +240,10 @@ impl Conversation {
         drop(extensions);
         pending.cancel()?;
         await_cancel(stream, limits.cancel_grace).await?;
+        self.host
+            .state
+            .events
+            .record(|s| s.outcome = crate::adapters::events::Outcome::Cancelled);
         self.route = Some(route);
         Err(interrupt)
     }

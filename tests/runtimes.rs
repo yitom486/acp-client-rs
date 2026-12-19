@@ -1275,3 +1275,83 @@ async fn usage_intervals_do_not_mix_cost_context_and_token_totals() {
         chat.disconnect().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn tracked_turns_preserve_media_steering_and_delivery_boundaries() {
+    use acp_client::adapters::runtime::{Delivery, Outcome};
+    let tmp = tempdir().unwrap();
+    let mut chat = launch("pi").open(tmp.path(), OpenMode::New).await.unwrap();
+    let id = chat.opened().id.clone();
+    let request = || {
+        PromptRequest::new(
+            id.clone(),
+            vec![
+                "hold".into(),
+                ContentBlock::Image(ImageContent::new("eA==", "image/png")),
+            ],
+        )
+    };
+    let (old, run) = chat.start_turn(request()).unwrap();
+    assert_eq!(old.snapshot().delivery, Delivery::NotSent);
+    assert!(old.cancel());
+    assert_eq!(run.await.err(), Some(Error::Cancelled));
+    assert_eq!(old.snapshot().outcome, Outcome::NotSent);
+    let (live, run) = chat.start_turn(request()).unwrap();
+    let (result, append) = tokio::join!(run, live.steer("append"));
+    append.unwrap();
+    let report = result.unwrap();
+    assert_eq!(report.execution.outcome, Outcome::Completed);
+    assert!(report.execution.accepted && report.execution.running);
+    assert_eq!(report.execution.delivery, Delivery::Written);
+    assert!(!live.cancel());
+    assert_eq!(live.steer("late").await, Err(Error::SessionClosed));
+    let (lost, run) = chat
+        .start_turn(PromptRequest::new(id, vec!["wrong".into()]))
+        .unwrap();
+    assert_eq!(run.await.err(), Some(Error::InvalidResponse));
+    assert_eq!(lost.snapshot().outcome, Outcome::Unknown);
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn tracked_codex_and_acp_keep_native_ids_and_reject_unavailable_steer() {
+    use acp_client::adapters::runtime::{Delivery, Outcome};
+    use agent_client_protocol::v1::schema::AudioContent;
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("mode"), "steer-media").unwrap();
+    let mut l = launch("codex");
+    l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+    let mut c = l.open(tmp.path(), OpenMode::New).await.unwrap();
+    let blocks = |text: &str| {
+        vec![
+            text.to_owned().into(),
+            ContentBlock::Image(ImageContent::new("eA==", "image/png")),
+            ContentBlock::Audio(AudioContent::new("UklGRg==", "audio/wav")),
+        ]
+    };
+    let (handle, run) = c
+        .start_turn(PromptRequest::new("saved", blocks("hold")))
+        .unwrap();
+    let (result, steer) = tokio::join!(run, handle.steer_blocks(blocks("clarify")));
+    steer.unwrap();
+    let info = result.unwrap().execution;
+    assert_eq!(info.turn_id.as_deref(), Some("t1"));
+    assert_eq!(info.message_id.as_deref(), Some("i"));
+    assert_eq!(info.delivery, Delivery::Written);
+    assert_eq!(info.outcome, Outcome::Completed);
+    c.disconnect().await.unwrap();
+
+    let mut c = launch("opencode")
+        .open(tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let (handle, run) = c
+        .start_turn(PromptRequest::new(c.opened().id.clone(), vec!["hi".into()]))
+        .unwrap();
+    assert_eq!(handle.steer("no").await, Err(Error::MethodNotFound));
+    let info = run.await.unwrap().execution;
+    assert_eq!(info.message_id.as_deref(), Some("answer"));
+    assert_eq!(info.delivery, Delivery::Submitted);
+    assert!(!info.accepted);
+    c.disconnect().await.unwrap();
+}

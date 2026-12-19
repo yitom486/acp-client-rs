@@ -1,5 +1,5 @@
 use super::{Conversation, ToolEvent, Wire, requests::Requests, string, wire};
-use crate::adapters::events::SessionEvent;
+use crate::adapters::events::{Delivery, Events, Outcome, SessionEvent};
 use crate::{Error, adapters::limits::Idle, prompt::ContentBlock};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
@@ -57,6 +57,16 @@ impl Conversation {
     ) -> Result<String, Error> {
         self.run_turn(vec![text.to_owned().into()], Some(receiver), cancel, emit)
             .await
+    }
+    /// Start ordered multimodal input with a turn-local steering receiver.
+    pub async fn prompt_blocks_steerable(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        receiver: super::SteeringReceiver,
+        cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<String, Error> {
+        self.run_turn(blocks, Some(receiver), cancel, emit).await
     }
     async fn run_turn(
         &mut self,
@@ -137,7 +147,7 @@ impl Conversation {
         let mut early = VecDeque::new();
         let mut stop = None;
         let turn = {
-            let start = begin(&mut wire, request, thread, &mut early);
+            let start = begin(&mut wire, request, thread, &mut early, &self.events);
             tokio::pin!(start);
             let stop_before_id = async {
                 tokio::select! {
@@ -159,6 +169,10 @@ impl Conversation {
             }
         };
         idle.reset();
+        self.events.record(|s| {
+            s.turn_id = Some(turn.clone());
+            s.accepted = true;
+        });
         self.usage.begin();
         let mut output = Output {
             remaining: limits.text_bytes,
@@ -208,6 +222,14 @@ impl Conversation {
                     idle.reset();
                 }
             } else if let Some(status) = terminal(&msg, thread, &turn) {
+                self.events.record(|s| {
+                    s.outcome = match status {
+                        "completed" => Outcome::Completed,
+                        "interrupted" => Outcome::Cancelled,
+                        "failed" => Outcome::Failed,
+                        _ => Outcome::Unknown,
+                    }
+                });
                 drop(requests);
                 let until = deadline.min(Instant::now() + limits.cancel_grace);
                 timeout_at(until, inbox.drain(&mut wire, &turn))
@@ -233,6 +255,14 @@ impl Conversation {
                         "thread/tokenUsage/updated" | "turn/plan/updated" | "turn/diff/updated"
                     )
                 {
+                    self.events.record(|s| {
+                        s.running = true;
+                        if method == "item/agentMessage/delta"
+                            && let Some(id) = params["itemId"].as_str()
+                        {
+                            s.message_id = Some(id.to_owned());
+                        }
+                    });
                     idle.reset();
                 }
                 if method == "turn/plan/updated"
@@ -296,6 +326,7 @@ impl Conversation {
             return Err(Error::CancelUnconfirmed);
         }
         self.usage = super::usage::Meter::default();
+        self.events.record(|s| s.outcome = Outcome::Cancelled);
         self.wire = Some(wire);
         Err(reason)
     }
@@ -306,13 +337,23 @@ async fn begin(
     request: wire::Request,
     thread: &str,
     early: &mut VecDeque<Value>,
+    events: &Events,
 ) -> Result<String, Error> {
+    events.record(|s| {
+        s.request_id = Some(request.id.to_string());
+        s.delivery = Delivery::Attempted;
+    });
     let id = wire.send_request(request).await?;
+    events.record(|s| s.delivery = Delivery::Written);
     let mut budget = wire::MAX_FRAME;
     loop {
         let msg = wire.read().await?;
         if msg.get("method").is_none() {
-            let result = wire::result(msg, id)?;
+            let result = wire::result(msg, id).inspect_err(|e| {
+                if matches!(e, Error::MethodNotFound | Error::Rpc(-32600 | -32602)) {
+                    events.record(|s| s.outcome = Outcome::Rejected);
+                }
+            })?;
             return Ok(string(&result["turn"]["id"])?.to_owned());
         }
         if msg.get("id").is_some() {

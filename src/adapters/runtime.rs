@@ -8,7 +8,13 @@ pub use session::{FileCheckpoint, FileRewindResult};
 mod pi;
 pub use catalog::{BUILTINS, Dialect, Protocol, Runtime, lookup};
 #[cfg(feature = "runtimes")]
+mod execution;
+#[cfg(feature = "runtimes")]
 mod group;
+#[cfg(feature = "runtimes")]
+pub use super::events::{Delivery, Execution, Outcome};
+#[cfg(feature = "runtimes")]
+pub use execution::{TurnFuture, TurnHandle, TurnReport};
 #[cfg(feature = "runtimes")]
 mod native;
 #[cfg(feature = "runtimes")]

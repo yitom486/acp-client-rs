@@ -172,7 +172,15 @@ impl Chat {
         };
         let mut sent = false;
         let run = async {
+            self.events.record(|s| {
+                s.delivery = crate::adapters::events::Delivery::Attempted;
+                if self.pi {
+                    s.request_id = Some(request.clone());
+                }
+            });
             process.write(line).await?;
+            self.events
+                .record(|s| s.delivery = crate::adapters::events::Delivery::Written);
             sent = true;
             if self.pi {
                 pi::turn(&mut process, &request, &mut output, steering).await
@@ -245,6 +253,7 @@ impl<F: FnMut(&str)> Output<F> {
             .checked_sub(text.len())
             .ok_or(Error::OutputLimit)?;
         if !text.is_empty() {
+            self.events.record(|s| s.running = true);
             (self.emit)(text);
             self.events.text(text);
         }

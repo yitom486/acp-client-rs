@@ -194,6 +194,9 @@ pub(super) async fn turn(
                 if msg["type"] == "user" {
                     continue;
                 }
+                if let Some(id) = msg["message"]["id"].as_str() {
+                    out.events.record(|s| s.message_id = Some(id.into()));
+                }
                 if !streamed {
                     let blocks = msg["message"]["content"]
                         .as_array()
