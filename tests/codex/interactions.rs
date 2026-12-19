@@ -480,3 +480,60 @@ async fn conflicting_openai_form_handlers_fail_before_launch() {
     ));
     assert!(!tmp.path().join("log").exists());
 }
+
+#[tokio::test]
+async fn legacy_history_is_opt_in_scoped_and_paged_locally() {
+    for mode in ["legacy-wrapped", "legacy-bare"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        with_session(
+            fixture(dir, mode),
+            dir,
+            OpenMode::RestoreOnly("saved"),
+            async |chat| {
+                let mut turns = chat.turns(1)?.with_legacy_fallback();
+                assert_eq!(turns.next_page().await?.unwrap()[0].id, "b");
+                assert_eq!(turns.next_page().await?.unwrap()[0].id, "a");
+                assert!(turns.next_page().await?.is_none());
+                let mut items = chat.items(Some("a"), 1)?.with_legacy_fallback();
+                assert!(
+                    items.next_page().await?.unwrap()[0].content
+                        == HistoryContent::User(vec!["ask".into()])
+                );
+                assert!(items.next_page().await?.unwrap().is_empty());
+                assert!(
+                    items.next_page().await?.unwrap()[0].content
+                        == HistoryContent::Assistant("answer".into())
+                );
+                assert!(items.next_page().await?.is_none());
+                chat.prompt("fresh", |s| assert_eq!(s, "fresh")).await?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn legacy_history_stops_on_foreign_data_bad_params_or_late_refusal() {
+    for (mode, expected) in [
+        ("legacy-foreign", Error::SessionMismatch),
+        ("legacy-params", Error::Rpc(-32602)),
+        ("legacy-late", Error::MethodNotFound),
+    ] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        with_session(fixture(dir, mode), dir, OpenMode::New, async |chat| {
+            let mut turns = chat.turns(1)?.with_legacy_fallback();
+            if mode == "legacy-late" {
+                turns.next_page().await?;
+            }
+            assert_eq!(turns.next_page().await, Err(expected));
+            assert!(turns.next_page().await?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+}

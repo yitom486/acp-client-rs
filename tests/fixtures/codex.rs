@@ -298,6 +298,27 @@ fn main() {
                     {"model":"big","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}
                 ]}),
             ),
+            "thread/read" if mode.starts_with("legacy-") => {
+                assert_eq!(*p, json!({"threadId":"saved","includeTurns":true}));
+                let owner = if mode == "legacy-foreign" {
+                    "other"
+                } else {
+                    "saved"
+                };
+                let turns = json!([
+                    {"id":"a","status":"completed","items":[
+                        {"type":"userMessage","id":"q","text":"ask"},
+                        {"type":"reasoning","id":"hidden","text":"private"},
+                        {"type":"agentMessage","id":"r","text":"answer"}
+                    ]},
+                    {"id":"b","status":"interrupted","items":[{"type":"agentMessage","id":"z","text":"second"}]}
+                ]);
+                if mode == "legacy-bare" {
+                    ok(id, json!({"turns":turns}));
+                } else {
+                    ok(id, json!({"thread":{"id":owner,"turns":turns}}));
+                }
+            }
             "thread/read" if mode == "desk-read" => {
                 let model = if std::path::Path::new("wrong-selection").exists() {
                     "different"

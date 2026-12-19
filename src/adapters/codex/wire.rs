@@ -159,6 +159,20 @@ impl Wire {
                 }
                 continue;
             }
+            // Older servers expose the list method but refuse unpaginated threads.
+            if matches!(method, "thread/items/list" | "thread/turns/list")
+                && msg["id"] == id
+                && msg.get("result").is_none()
+                && matches!(msg["error"]["code"].as_i64(), Some(-32600 | -32602))
+                && msg["error"]["message"].as_str().is_some_and(|message| {
+                    let message = message.to_ascii_lowercase();
+                    message.contains("only supports paginated threads")
+                        || message.contains("unpaginated thread")
+                        || message.contains("legacy thread")
+                })
+            {
+                return Err(Error::MethodNotFound);
+            }
             return result(msg, id);
         }
     }

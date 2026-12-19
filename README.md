@@ -180,7 +180,7 @@ printf '延续上次讨论\n' | CODEX_THREAD_ID="<上次的线程 ID>" cargo run
 | 确认外部链接 | `with_mcp_url` 仅对已配置服务启用，宿主向用户确认后返回 `UrlDecision` |
 | 在两轮之间调整审批 | `chat.set_approval_policy(ApprovalPolicy::OnRequest)?` 从下一次 `turn/start` 生效。沙箱和固定 MCP 授权保持不变，修改这些配置需重新打开连接 |
 | 显示工具活动 | `with_tool_events` 接收开始、进度、命令或文件操作输出、补丁变更数量和结束事件。按线程、轮次与条目 ID 关联，勿阻塞回调或直接记录原始输出 |
-| 读持久化历史 | `chat.turns(20)?` 按新到旧分页。`chat.items(None, 50)?` 按旧到新分页，也可传 `Some(turn_id)` 限定一轮。调用 `next_page().await?` 直到返回 `None` |
+| 读持久化历史 | `chat.turns(20)?` 按新到旧分页。`chat.items(None, 50)?` 按旧到新分页，也可传 `Some(turn_id)` 限定一轮。调用 `next_page().await?` 直到返回 `None`。旧线程可选 `chat.items(None, 50)?.with_legacy_fallback()`，首次拒绝分页时会一次读取完整历史，`turns` 也支持此选项 |
 
 在 Linux 的 Codex CLI 0.178.0 实测中，默认模式拒绝 `request_user_input`，Plan 模式可交互。`ApprovalPolicy::Never` 会让 Codex 直接拒绝测试 MCP 表单。需要免询问调用指定工具并保留用户填表能力时，使用 `OnRequest` 并仅对指定工具调用 `trust_tool`。未经宿主处理的命令或文件变更请求仍然拒绝。
 

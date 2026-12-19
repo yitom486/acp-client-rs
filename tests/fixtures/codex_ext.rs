@@ -5,6 +5,15 @@ pub fn history(method: &str, id: &Value, p: &Value, mode: &str) {
     assert_eq!(p["threadId"], "saved");
     assert_eq!(p["limit"], 1);
     let cursor = p["cursor"].as_str();
+    if mode.starts_with("legacy-") && (mode != "legacy-late" || cursor.is_some()) {
+        let (code, message) = match mode {
+            "legacy-params" => (-32602, "invalid limit"),
+            "legacy-bare" => (-32602, "thread/items/list only supports paginated threads"),
+            _ => (-32601, "unsupported"),
+        };
+        send(json!({"id":id,"error":{"code":code,"message":message}}));
+        return;
+    }
     if mode == "wrong-thread" {
         ok(id, json!({"threadId":"other","data":[]}));
         return;

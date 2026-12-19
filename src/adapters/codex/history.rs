@@ -87,6 +87,9 @@ pub struct Pages<'a, T> {
     decode: fn(&Value) -> Result<Option<T>, Error>,
     seen: HashSet<String>,
     done: bool,
+    allow_legacy: bool,
+    snapshot: Option<Legacy>,
+    limit: usize,
 }
 
 impl Conversation {
@@ -138,7 +141,18 @@ impl<'a, T> Pages<'a, T> {
             decode,
             seen: HashSet::new(),
             done: false,
+            allow_legacy: false,
+            snapshot: None,
+            limit: limit as usize,
         })
+    }
+
+    /// Allow one full thread/read if the first list request rejects pagination.
+    /// The frame limit still applies. Further pages use the same in-memory snapshot.
+    #[must_use]
+    pub fn with_legacy_fallback(mut self) -> Self {
+        self.allow_legacy = true;
+        self
     }
 
     /// None ends pagination. A page containing only hidden items yields Some(empty).
@@ -148,7 +162,25 @@ impl<'a, T> Pages<'a, T> {
             return Ok(None);
         }
         self.done = true;
-        let response = self.chat.read_rpc(self.method, self.params.clone()).await?;
+        if self.snapshot.is_some() {
+            return self.snapshot_page();
+        }
+        let response = match self.chat.read_rpc(self.method, self.params.clone()).await {
+            Err(Error::MethodNotFound) if self.allow_legacy && self.seen.is_empty() => {
+                let data = self
+                    .chat
+                    .read_rpc(
+                        "thread/read",
+                        json!({
+                            "threadId":self.chat.opened.id, "includeTurns":true
+                        }),
+                    )
+                    .await?;
+                self.snapshot = Some(Legacy::new(data, self.chat, &self.params)?);
+                return self.snapshot_page();
+            }
+            result => result?,
+        };
         if response
             .get("threadId")
             .is_some_and(|id| *id != self.params["threadId"])
@@ -184,5 +216,121 @@ impl<'a, T> Pages<'a, T> {
             self.done = false;
         }
         Ok(Some(visible))
+    }
+
+    fn snapshot_page(&mut self) -> Result<Option<Vec<T>>, Error> {
+        let snapshot = self.snapshot.as_mut().ok_or(Error::InvalidResponse)?;
+        let mut page = Vec::new();
+        for i in 0..self.limit {
+            let Some(entry) = snapshot.next_entry()? else {
+                return Ok((i > 0).then_some(page));
+            };
+            if let Some(decoded) = (self.decode)(&entry)? {
+                page.push(decoded);
+            }
+        }
+        self.done = false;
+        Ok(Some(page))
+    }
+}
+
+// Keep a single snapshot and expand turn IDs only for the page being read.
+struct Legacy {
+    turns: std::vec::IntoIter<Value>,
+    summaries: bool,
+    turn_id: String,
+    items: std::vec::IntoIter<Value>,
+}
+
+impl Legacy {
+    fn new(mut data: Value, chat: &Conversation, params: &Value) -> Result<Self, Error> {
+        if data
+            .get("threadId")
+            .is_some_and(|id| *id != params["threadId"])
+        {
+            return Err(Error::SessionMismatch);
+        }
+        let thread = if data.get("thread").is_some() {
+            if data["thread"]["id"] != params["threadId"] {
+                return Err(Error::SessionMismatch);
+            }
+            &mut data["thread"]
+        } else {
+            &mut data
+        };
+        if ["id", "threadId"]
+            .iter()
+            .any(|key| thread.get(*key).is_some_and(|id| *id != params["threadId"]))
+            || thread
+                .get("cwd")
+                .is_some_and(|cwd| cwd.as_str().map(std::path::Path::new) != Some(&chat.cwd))
+        {
+            return Err(Error::SessionMismatch);
+        }
+        let Value::Array(mut turns) = thread
+            .get_mut("turns")
+            .ok_or(Error::InvalidResponse)?
+            .take()
+        else {
+            return Err(Error::InvalidResponse);
+        };
+        let mut ids = HashSet::new();
+        for t in &turns {
+            let id = string(&t["id"])?;
+            if !ids.insert(id) {
+                return Err(Error::InvalidResponse);
+            }
+            if t.get("threadId").is_some_and(|v| *v != params["threadId"]) {
+                return Err(Error::SessionMismatch);
+            }
+            if let Some(items) = t["items"].as_array() {
+                for item in items {
+                    if item
+                        .get("threadId")
+                        .is_some_and(|v| *v != params["threadId"])
+                        || item.get("turnId").is_some_and(|v| v != id)
+                    {
+                        return Err(Error::SessionMismatch);
+                    }
+                }
+            }
+        }
+        let summaries = params["sortDirection"] == "desc";
+        if summaries {
+            turns.reverse();
+        }
+        if let Some(id) = params.get("turnId") {
+            turns.retain(|t| t["id"] == *id);
+        }
+        Ok(Self {
+            turns: turns.into_iter(),
+            summaries,
+            turn_id: String::new(),
+            items: Vec::new().into_iter(),
+        })
+    }
+
+    fn next_entry(&mut self) -> Result<Option<Value>, Error> {
+        if self.summaries {
+            return Ok(self.turns.next());
+        }
+        loop {
+            if let Some(mut item) = self.items.next() {
+                if item["type"] == "userMessage" && item.get("content").is_none() {
+                    item["content"] = json!([{"type":"text","text":item["text"]}]);
+                }
+                let mut entry = json!({"turnId":self.turn_id});
+                entry["item"] = item;
+                return Ok(Some(entry));
+            }
+            let Some(mut turn) = self.turns.next() else {
+                return Ok(None);
+            };
+            self.turn_id = string(&turn["id"])?.into();
+            let Value::Array(items) = turn["items"].take() else {
+                return Err(Error::InvalidResponse);
+            };
+            self.items = items.into_iter();
+        }
     }
 }
