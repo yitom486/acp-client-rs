@@ -5,7 +5,8 @@ use agent_client_protocol::{
         ActiveSession, ConnectionTo,
         schema::{
             ClientCapabilities, InitializeRequest, LoadSessionRequest, McpCapabilities, McpServer,
-            NewSessionRequest, PromptCapabilities, ResumeSessionRequest, SessionConfigOption,
+            NewSessionRequest, PromptCapabilities, ResumeSessionRequest, SessionCapabilities,
+            SessionConfigOption,
         },
     },
 };
@@ -23,12 +24,18 @@ pub struct AcpV1 {
     capabilities: Capabilities,
     mcp_caps: McpCapabilities,
     prompt_caps: PromptCapabilities,
-    servers: Vec<McpServer>,
+    pub(super) servers: Vec<McpServer>,
+    session_caps: SessionCapabilities,
     options: Vec<SessionConfigOption>,
     active: Option<ActiveSession<'static, Agent>>,
 }
 
 impl AcpV1 {
+    /// Session methods negotiated at initialization.
+    pub fn session_capabilities(&self) -> &SessionCapabilities {
+        &self.session_caps
+    }
+
     /// Agent settings returned by the most recent open on this connection.
     pub fn config_options(&self) -> &[SessionConfigOption] {
         &self.options
@@ -90,6 +97,7 @@ impl AcpV1 {
                 resume: caps.session_capabilities.resume.is_some(),
                 load: caps.load_session,
             },
+            session_caps: caps.session_capabilities,
         })
     }
 }

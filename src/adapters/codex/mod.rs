@@ -3,7 +3,9 @@ mod config;
 mod events;
 mod history;
 mod input;
+mod lifecycle;
 mod models;
+pub use lifecycle::list_sessions;
 mod recovery;
 mod usage;
 pub use super::forms::{Field, FormAnswer};
@@ -14,7 +16,9 @@ pub use models::Model;
 pub use usage::{TokenUsage, Tokens};
 mod requests;
 pub use requests::{Answers, Choice, McpForm, McpToolApproval, Question, UserInput};
+mod steer;
 mod turn;
+pub use steer::{Steering, SteeringReceiver, steering};
 mod wire;
 
 pub use super::limits::Limits;
@@ -59,20 +63,7 @@ impl SessionBackend for Backend<'_> {
         };
         let result = self.wire.rpc(method, params).await?;
         let id = string(&result["thread"]["id"])?;
-        let sandbox = if self.params["sandbox"] == "read-only" {
-            "readOnly"
-        } else {
-            "workspaceWrite"
-        };
-        if result["sandbox"]["type"] != sandbox
-            || result["approvalPolicy"] != self.params["approvalPolicy"]
-            || self
-                .params
-                .get("model")
-                .is_some_and(|model| result["model"] != *model)
-        {
-            return Err(Error::Configuration);
-        }
+        verify_settings(&self.params, &result)?;
         self.model = Some(string(&result["model"])?.to_owned());
         self.provider = result
             .get("modelProvider")
@@ -196,19 +187,7 @@ async fn connect(
     let params = config.thread_params(cwd)?;
     let mut wire = Wire::spawn(&config.program, cwd)?;
     let setup = async {
-        let client = json!({
-            "name":"acp_client",
-            "title":"ACP Client",
-            "version":env!("CARGO_PKG_VERSION")
-        });
-        let mut params_init = json!({"clientInfo":client});
-        if config.collaboration_mode.is_some() {
-            params_init["capabilities"] = json!({"experimentalApi":true});
-        }
-        let init = wire.rpc("initialize", params_init).await?;
-        string(&init["userAgent"])?;
-        wire.send(json!({"method":"initialized","params":{}}))
-            .await?;
+        initialize(&mut wire, config).await?;
         let mut backend = Backend {
             wire: &mut wire,
             params,
@@ -226,4 +205,37 @@ async fn connect(
         .await
         .map_err(|_| Error::TimedOut)??;
     Ok((wire, opened, model, provider))
+}
+
+async fn initialize(wire: &mut Wire, config: &Config) -> Result<(), Error> {
+    let client = json!({
+        "name":"acp_client",
+        "title":"ACP Client",
+        "version":env!("CARGO_PKG_VERSION")
+    });
+    let mut params_init = json!({"clientInfo":client});
+    if config.collaboration_mode.is_some() {
+        params_init["capabilities"] = json!({"experimentalApi":true});
+    }
+    let init = wire.rpc("initialize", params_init).await?;
+    string(&init["userAgent"])?;
+    wire.send(json!({"method":"initialized","params":{}}))
+        .await?;
+    Ok(())
+}
+fn verify_settings(params: &Value, result: &Value) -> Result<(), Error> {
+    let sandbox = if params["sandbox"] == "read-only" {
+        "readOnly"
+    } else {
+        "workspaceWrite"
+    };
+    if result["sandbox"]["type"] != sandbox
+        || result["approvalPolicy"] != params["approvalPolicy"]
+        || params
+            .get("model")
+            .is_some_and(|model| result["model"] != *model)
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(())
 }

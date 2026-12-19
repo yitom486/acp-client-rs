@@ -12,7 +12,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 pub(super) const MAX_FRAME: usize = 8 * 1024 * 1024;
 
-/// Single-flight App Server transport. No background reader or detached tasks.
+/// Single-reader App Server transport. No background reader or detached tasks.
 pub(super) struct Wire {
     child: Option<Box<dyn ChildWrapper>>,
     input: Option<ChildStdin>,

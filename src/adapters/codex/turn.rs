@@ -41,6 +41,27 @@ impl Conversation {
         &mut self,
         blocks: Vec<ContentBlock>,
         cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<String, Error> {
+        self.run_turn(blocks, None, cancel, emit).await
+    }
+    /// Start a text turn accepting additional input via a fresh steering channel.
+    /// Poll the sender concurrently, for example with tokio::join!.
+    pub async fn prompt_steerable(
+        &mut self,
+        text: &str,
+        receiver: super::SteeringReceiver,
+        cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<String, Error> {
+        self.run_turn(vec![text.to_owned().into()], Some(receiver), cancel, emit)
+            .await
+    }
+    async fn run_turn(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        receiver: Option<super::SteeringReceiver>,
+        cancel: impl Future<Output = ()>,
         mut emit: impl FnMut(&str),
     ) -> Result<String, Error> {
         crate::prompt::validate(&blocks)?;
@@ -128,6 +149,7 @@ impl Conversation {
             items: HashMap::new(),
         };
         let mut requests = Requests::default();
+        let mut inbox = super::steer::Inbox::new(receiver);
         while stop.is_none() {
             let msg = tokio::select! {
                 biased;
@@ -141,11 +163,19 @@ impl Conversation {
                         None => wire.read().await,
                     }
                 } => event?,
+                instruction=inbox.next()=>{
+                    timeout_at(deadline,inbox.send(&mut wire,thread,&turn,instruction)).await.map_err(|_|Error::TimedOut)??;
+                    continue;
+                }
                 reply = requests.ready() => {
                     timeout_at(deadline,wire.send(reply)).await.map_err(|_|Error::TimedOut)??;
                     continue;
                 }
             };
+            if msg.get("method").is_none() {
+                inbox.reply(msg, &turn)?;
+                continue;
+            }
             let method = string(&msg["method"])?;
             let params = &msg["params"];
             let matches = params["threadId"] == *thread && params["turnId"] == turn;
@@ -154,6 +184,11 @@ impl Conversation {
             } else if method == "serverRequest/resolved" && params["threadId"] == *thread {
                 requests.resolve(&params["requestId"]);
             } else if let Some(status) = terminal(&msg, thread, &turn) {
+                drop(requests);
+                let until = deadline.min(Instant::now() + limits.cancel_grace);
+                timeout_at(until, inbox.drain(&mut wire, &turn))
+                    .await
+                    .map_err(|_| Error::TimedOut)??;
                 self.wire = Some(wire);
                 if status != "completed" {
                     self.usage = super::usage::Meter::default();
@@ -186,7 +221,7 @@ impl Conversation {
         drop(requests);
         let (reason, end) = stop.ok_or(Error::InvalidResponse)?;
         if !matches!(
-            timeout_at(end, interrupt(&mut wire, thread, &turn)).await,
+            timeout_at(end, interrupt(&mut wire, thread, &turn, &mut inbox)).await,
             Ok(Ok(()))
         ) {
             return Err(Error::CancelUnconfirmed);
@@ -246,16 +281,25 @@ fn terminal<'a>(msg: &'a Value, thread: &str, turn: &str) -> Option<&'a str> {
         .then(|| p["turn"]["status"].as_str().unwrap_or_default())
 }
 
-async fn interrupt(wire: &mut Wire, thread: &str, turn: &str) -> Result<(), Error> {
+async fn interrupt(
+    wire: &mut Wire,
+    thread: &str,
+    turn: &str,
+    inbox: &mut super::steer::Inbox,
+) -> Result<(), Error> {
     let id = wire
         .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
         .await?;
     let (mut ack, mut ended) = (false, false);
-    while !ack || !ended {
+    while !ack || !ended || inbox.waiting() {
         let msg = wire.read().await?;
         if msg.get("method").is_none() {
-            wire::result(msg, id)?;
-            ack = true;
+            if msg["id"] == id {
+                wire::result(msg, id)?;
+                ack = true;
+            } else {
+                inbox.reply(msg, turn)?;
+            }
         } else if msg.get("id").is_some() {
             wire.send(wire::declined(&msg)).await?;
         } else if let Some(status) = terminal(&msg, thread, turn) {

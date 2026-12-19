@@ -49,6 +49,36 @@ fn main() {
         match method {
             "$/cancel_request" if mode == "stall-open" => continue,
             "initialize" if mode == "stall-open" => continue,
+            "initialize" if mode == "life" => respond(
+                id,
+                json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{},"fork":{},"archive":{},"close":{},"delete":{}}}}),
+            ),
+            "session/list" if mode == "life" => {
+                assert_eq!(params["cwd"], json!(dir));
+                let first = params["cursor"].is_null();
+                respond(
+                    id,
+                    json!({"sessions":[{"cwd":dir,"sessionId":if first{"first"}else{"second"}}],"nextCursor":first.then_some("next")}),
+                );
+            }
+            "session/fork" if mode == "life" => {
+                if dir.join("empty").exists() {
+                    send(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"empty parent"}}),
+                    );
+                    continue;
+                }
+                assert_eq!(params["sessionId"], session);
+                assert_eq!(params["cwd"], json!(dir));
+                respond(id, json!({"sessionId":"branch"}));
+            }
+            "session/delete" if dir.join("referenced").exists() => send(
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"referenced parent"}}),
+            ),
+            "session/close" | "session/archive" | "session/delete" if mode == "life" => {
+                assert_eq!(params["sessionId"], session);
+                respond(id, json!({}));
+            }
             "initialize" if mode == "forms" || mode == "no-forms" => {
                 assert_eq!(
                     params["clientCapabilities"]["elicitation"]["form"].is_object(),

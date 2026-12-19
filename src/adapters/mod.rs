@@ -7,6 +7,8 @@ mod forms;
 #[cfg(any(feature = "stdio", feature = "codex"))]
 mod limits;
 pub mod mcp;
+#[cfg(any(feature = "codex", feature = "stdio"))]
+pub mod sessions;
 #[cfg(feature = "stdio")]
 pub mod stdio;
 pub use acp_v1::AcpV1;

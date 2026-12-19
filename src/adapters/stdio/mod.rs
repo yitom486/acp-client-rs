@@ -2,6 +2,8 @@
 //! The SDK owns the child and its pipes. Nothing is started at import time.
 
 mod host;
+mod lifecycle;
+pub use lifecycle::list_sessions;
 mod state;
 pub use state::*;
 mod recovery;

@@ -56,6 +56,92 @@ fn main() {
                 ok(id, json!({"userAgent":"codex-test"}));
             }
             "initialized" => assert!(id.is_null()),
+            "thread/list" => {
+                assert_eq!(p["cwd"], json!(std::env::current_dir().unwrap()));
+                let first = p["cursor"].is_null();
+                ok(
+                    id,
+                    json!({"data":[{"cwd":p["cwd"],"id":if first{"first"}else{"second"}}],"nextCursor":first.then_some("next")}),
+                );
+            }
+            "thread/fork" => {
+                assert_eq!(p["threadId"], "saved");
+                assert_eq!(p["lastTurnId"], "t1");
+                assert_eq!(p["sandbox"], "read-only");
+                ok(
+                    id,
+                    json!({"thread":{"id":"branch","forkedFromId":if mode=="wrong-parent"{"bad"}else{"saved"},"cwd":p["cwd"]},"model":p["model"],"sandbox":{"type":"readOnly"},"approvalPolicy":p["approvalPolicy"]}),
+                );
+            }
+            "thread/delete" if std::path::Path::new("referenced").exists() => {
+                send(json!({"id":id,"error":{"code":-32600,"message":"referenced parent"}}))
+            }
+            "thread/unsubscribe" | "thread/archive" | "thread/delete" if mode == "life" => {
+                assert_eq!(p["threadId"], "saved");
+                ok(
+                    id,
+                    if method == "thread/unsubscribe" {
+                        json!({"status":"unsubscribed"})
+                    } else {
+                        json!({})
+                    },
+                );
+            }
+            "thread/compact/start" => {
+                assert_eq!(p["threadId"], "saved");
+                if mode != "early-compact" {
+                    ok(id, json!({}));
+                }
+                if mode == "stalled-compact" {
+                    continue;
+                }
+                send(
+                    json!({"method":"turn/started","params":{"threadId":"saved","turn":{"id":"compact"}}}),
+                );
+                end("other", "completed");
+                let item_turn = if mode == "no-item" {
+                    "other"
+                } else {
+                    "compact"
+                };
+                send(
+                    json!({"method":"item/completed","params":{"threadId":"saved","turnId":item_turn,"item":{"type":"contextCompaction","id":"item"}}}),
+                );
+                end(
+                    "compact",
+                    if mode == "bad-compact" {
+                        "failed"
+                    } else {
+                        "completed"
+                    },
+                );
+                if mode == "early-compact" {
+                    ok(id, json!({}));
+                }
+            }
+            "turn/steer" => {
+                assert_eq!(p["expectedTurnId"], turn);
+                assert_eq!(p["threadId"], "saved");
+                assert_eq!(p["input"], json!([{"type":"text","text":"clarify"}]));
+                delta("saved", &turn, "continued");
+                if mode == "late-steer" {
+                    end(&turn, "completed");
+                }
+                if mode == "steer-rejected" {
+                    send(json!({"id":id,"error":{"code":-32602,"message":"closed"}}));
+                } else if mode == "cancel-steer" {
+                    fs::write("steer-id", id.to_string()).unwrap();
+                    continue;
+                } else {
+                    ok(
+                        id,
+                        json!({"turnId":if mode=="wrong-steer"{"other"}else{turn.as_str()}}),
+                    );
+                }
+                if mode != "late-steer" {
+                    end(&turn, "completed");
+                }
+            }
             "thread/start" | "thread/resume" => {
                 if method == "thread/start" {
                     assert_eq!(p["ephemeral"], false);
@@ -273,6 +359,16 @@ fn main() {
             "turn/interrupt" => {
                 assert_eq!(p, &json!({"threadId":"saved","turnId":turn}));
                 delta("saved", &turn, "too late");
+                if mode == "cancel-steer" {
+                    ok(id, json!({}));
+                    end(&turn, "interrupted");
+                    let steer = fs::read_to_string("steer-id")
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                    send(json!({"id":steer,"error":{"code":-32602,"message":"interrupted"}}));
+                    continue;
+                }
                 if mode == "reverse" {
                     end(&turn, "interrupted");
                 }

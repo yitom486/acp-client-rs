@@ -14,6 +14,30 @@ cargo run --locked --example in_process
 
 预期输出为 `New -> Load (demo)`。示例 Agent 只声明了 load 能力。完整调用见 [examples/in_process.rs](examples/in_process.rs)。
 
+## 会话管理
+
+用 `stdio::list_sessions(agent, cwd, false, cursor, limits)` 或 `codex::list_sessions(&config, cwd, false, cursor)` 异步读取当前工作目录的一页会话，无需先新建或恢复会话。把 `false` 改为 `true` 可只查归档。首次传 `None`，后续在同一查询下传 `page.next_cursor.as_deref()`，没有游标就结束。每项仅含 ID 和可选标题。宿主仍需核对用户和会话归属。
+
+- 标准 ACP 可读 `chat.session_capabilities()`。分支与归档使用官方 SDK 5.9.0 的实验功能，未声明的操作返回 `MethodNotFound`。即便声明支持，Agent 也可能拒绝某个请求。
+- 标准 ACP 用 `chat.fork().await?`，Codex 用 `chat.fork(None).await?` 从末尾分支。Codex 也可用 `chat.fork(Some(turn_id)).await?` 保留指定轮及之前的历史。父会话仍是当前会话。用返回的新 ID 在另一连接上按 `OpenMode::RestoreOnly(&id)` 恢复分支，需要 Agent 支持恢复。
+- `chat.close()` 请求释放会话，Codex 取消当前订阅。`chat.archive()` 请求归档。**`chat.delete()` 明确请求删除，可能不可恢复。** 三者均需 await，成功后当前句柄不能再发送消息。正常退出不会自动归档或删除。超时后先核对实际状态，避免重复操作。
+
+### Codex 运行中追加文本与压缩
+
+在 `with_session` 内同时驱动对话和追加请求。每轮新建一对句柄，追加不会自动转为下一轮提问。
+
+```rust
+let (handle, receiver) = codex::steering();
+let (turn, accepted) = tokio::join!(
+    chat.prompt_steerable("比较两个方案", receiver, std::future::pending(), |_| {}),
+    handle.steer("只比较内存占用")
+);
+let turn_id = turn?;
+accepted?;
+```
+
+`accepted` 只确认服务器接受追加指令。已经发出的指令无法通过丢弃 future 撤回。两轮之间可调用 `chat.compact().await?`，等到请求获确认、同一线程和轮次的压缩项完成、该轮成功结束后返回轮次 ID。超时会使连接失效，服务端可能仍在执行。标准 ACP 适配器未提供追加或压缩接口。
+
 ## 模型选择、用量与工具状态
 
 **标准 ACP** 在打开会话后调用 `chat.config_options()` 取得当前选项。按类别和实际 ID 找到模型，再调用 `chat.set_config_option(id, value).await?`。支持普通或分组选择器和布尔值。每次成功都会替换整个选项集，切换模型后需要重新读取推理强度列表。未公布的值在本地拒绝。修改请求发出后如果响应与请求不符或超时，连接失效，宿主应重新连接并核对设置。
