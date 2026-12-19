@@ -122,6 +122,10 @@ impl Conversation {
     pub fn has_reviewer(&self) -> bool {
         self.host.approvals.has_reviewer()
     }
+    /// Whether the host explicitly enabled private diff delivery.
+    pub fn has_tool_diffs(&self) -> bool {
+        self.host.services.diffs.is_some()
+    }
     /// Whether an explicit Cursor question handler is installed.
     pub fn accepts_questions(&self) -> bool {
         self.dialect() == Dialect::Cursor && self.host.services.questions.is_some()

@@ -343,6 +343,7 @@ async fn typed_prompts_are_session_bound_and_stream_once() {
 
 #[tokio::test]
 async fn long_lived_claude_task_snapshot_is_bounded_after_subscriber_lag() {
+    use acp_client::adapters::runtime::{Feature, Support};
     let tmp = tempdir().unwrap();
     let mut chat = launch("claude")
         .open(tmp.path(), OpenMode::New)
@@ -350,6 +351,10 @@ async fn long_lived_claude_task_snapshot_is_bounded_after_subscriber_lag() {
         .unwrap();
     let mut events = chat.subscribe();
     let id = chat.opened().id.clone();
+    assert_eq!(
+        chat.capabilities().get(Feature::TaskActivity).available,
+        Support::Unknown
+    );
     for i in 0..300 {
         chat.prompt(&format!("task-{i}"), |_| panic!())
             .await
@@ -359,6 +364,9 @@ async fn long_lived_claude_task_snapshot_is_bounded_after_subscriber_lag() {
         events.try_recv(),
         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
     ));
+    let observed = chat.capabilities().get(Feature::TaskActivity);
+    assert_eq!(observed.declared, Support::Unknown);
+    assert_eq!(observed.available, Support::Yes);
     let snapshot = chat.tasks();
     assert_eq!(snapshot.len(), 256);
     assert_eq!(snapshot.first().unwrap().task_id, "44");

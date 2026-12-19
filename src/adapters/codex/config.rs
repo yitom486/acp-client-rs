@@ -112,6 +112,10 @@ impl Default for Config {
 }
 impl Config {
     #[cfg(feature = "runtimes")]
+    pub(crate) fn has_turn_details(&self) -> bool {
+        self.details.is_some()
+    }
+    #[cfg(feature = "runtimes")]
     pub(crate) fn has_forms(&self) -> bool {
         #[cfg(feature = "structured-forms")]
         if self.structured_forms.is_some() {

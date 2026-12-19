@@ -605,6 +605,20 @@ async fn acp_diffs_are_opt_in_session_scoped_replacements() {
         .await
         .unwrap()
         .session_id;
+    assert_eq!(
+        g.capabilities(&a)
+            .unwrap()
+            .get(Feature::ToolDiffs)
+            .available,
+        Support::Yes
+    );
+    assert_eq!(
+        g.capabilities(&b)
+            .unwrap()
+            .get(Feature::ToolDiffs)
+            .available,
+        Support::No
+    );
     let (_, left) = g.start_turn(prompt(&a, "patch")).unwrap();
     let (_, right) = g.start_turn(prompt(&b, "patch")).unwrap();
     let (left, right) = tokio::join!(left, right);

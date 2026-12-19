@@ -244,6 +244,10 @@ impl Events {
         self.2.lock().unwrap().children.clone()
     }
     #[cfg(feature = "runtimes")]
+    pub fn has_tasks(&self) -> bool {
+        !self.2.lock().unwrap().tasks.is_empty()
+    }
+    #[cfg(feature = "runtimes")]
     pub fn tasks(&self) -> Vec<TaskActivity> {
         self.2.lock().unwrap().tasks.clone()
     }

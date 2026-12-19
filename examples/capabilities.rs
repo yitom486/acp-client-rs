@@ -89,6 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Skills,
         History,
         FileCheckpoint,
+        ToolDiffs,
+        TaskActivity,
     ] {
         println!("{feature:?} {:?}", caps.get(feature));
     }

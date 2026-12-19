@@ -96,6 +96,10 @@ pub enum Feature {
     History,
     /// Preview or restore file changes.
     FileCheckpoint,
+    /// Host opted in to receiving file details when the peer supplies them.
+    ToolDiffs,
+    /// Observe Claude task updates. Does not grant task control.
+    TaskActivity,
 }
 use Feature::*;
 
@@ -193,7 +197,8 @@ impl CapabilitySnapshot {
         let implemented = match f {
             NativeQueue | File | CodeMode | Ptc => false,
             QueueList | QueueCancel | Skills | History => self.protocol == Codex,
-            FileCheckpoint => self.protocol == Claude,
+            FileCheckpoint | TaskActivity => self.protocol == Claude,
+            ToolDiffs => matches!(self.protocol, Acp | Codex),
             Load | Mode | Config | Audio | ResourceLink | EmbeddedResource | Context => {
                 self.protocol == Acp || (f == Audio && self.protocol == Codex)
             }
@@ -293,6 +298,7 @@ impl CapabilitySnapshot {
             (Rewind, Controls::acp(c).rewind),
             (Forms, c.accepts_forms()),
             (Approval, c.has_reviewer()),
+            (ToolDiffs, c.has_tool_diffs()),
             (Questions, c.accepts_questions()),
             (ResourceLink, true),
             (Mcp, true),
@@ -325,6 +331,7 @@ impl CapabilitySnapshot {
         s.local(Questions, config.has_questions());
         s.local(Forms, config.has_forms());
         s.local(Approval, config.has_reviewer());
+        s.local(ToolDiffs, config.has_turn_details());
         if c.token_usage().is_some() {
             s.local(Tokens, true);
         }
@@ -397,6 +404,9 @@ impl CapabilitySnapshot {
         }
         s.local(Approval, c.tools.reviewer.is_some());
         s.local(FileCheckpoint, c.tools.checkpoints);
+        if !c.pi && c.events.has_tasks() {
+            s.local(TaskActivity, true);
+        }
         s.local(Resume, true);
         if !c.pi {
             s.local(Fork, true);

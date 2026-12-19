@@ -28,7 +28,7 @@ pub struct ClientServices {
     pub(crate) initial: Option<Box<(crate::Method, NewSessionRequest)>>,
     pub(super) dialect: super::Dialect,
     pub(super) notices: Option<NoticeHandler>,
-    diffs: Option<DiffHandler>,
+    pub(super) diffs: Option<DiffHandler>,
     pub(super) plan: Option<super::extensions::PlanHandler>,
     pub(super) questions: Option<super::extensions::Questions>,
     provider: Option<ProviderAction>,
