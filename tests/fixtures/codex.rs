@@ -593,6 +593,11 @@ fn main() {
             "turn/interrupt" => {
                 assert_eq!(p, &json!({"threadId":"saved","turnId":turn}));
                 delta("saved", &turn, "too late");
+                if mode == "race" {
+                    ok(id, json!({}));
+                    end(&turn, "completed");
+                    continue;
+                }
                 if mode == "cancel-steer" {
                     ok(id, json!({}));
                     end(&turn, "interrupted");

@@ -1403,3 +1403,66 @@ async fn capability_evidence_keeps_unknown_separate_from_unsupported() {
     assert_eq!(caps.get(QueueList).available, No);
     chat.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn claude_withdrawal_invalidates_the_pending_host_answer() {
+    use acp_client::adapters::runtime::NativeTools;
+    let tmp = tempdir().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+    let pending = Mutex::new(Some(rx));
+    let tools = NativeTools::new(&["Read"])
+        .unwrap()
+        .with_claude_reviewer(move |q| {
+            let answer = if q.request_id == "expired" {
+                pending.lock().unwrap().take()
+            } else {
+                None
+            };
+            async move {
+                if let Some(rx) = answer {
+                    rx.await.unwrap()
+                } else {
+                    true
+                }
+            }
+        });
+    let mut l = launch("claude");
+    l.limits.turn = Duration::from_secs(2);
+    let mut chat = l
+        .open_native(tmp.path(), OpenMode::New, tools)
+        .await
+        .unwrap();
+    chat.prompt("rescinded", |s| assert_eq!(s, "withdrawn"))
+        .await
+        .unwrap();
+    assert!(tx.send(true).is_err());
+    chat.prompt("read", |s| assert_eq!(s, "approved"))
+        .await
+        .unwrap();
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_completion_racing_interrupt_is_never_confirmed_cancelled() {
+    use acp_client::adapters::runtime::Outcome;
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("mode"), "race").unwrap();
+    let mut l = launch("codex");
+    l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+    let mut chat = l.open(tmp.path(), OpenMode::New).await.unwrap();
+    let (mut handle, run) = chat
+        .start_turn(PromptRequest::new("saved", vec!["hold".into()]))
+        .unwrap();
+    let (result, ()) = tokio::join!(run, async {
+        while !handle.snapshot().running {
+            handle.changed().await.unwrap();
+        }
+        assert!(handle.cancel());
+    });
+    assert_eq!(result.err(), Some(Error::CancelUnconfirmed));
+    assert_eq!(handle.snapshot().outcome, Outcome::Completed);
+    assert_eq!(handle.snapshot().turn_id.as_deref(), Some("t1"));
+    let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
+    assert_eq!(log.matches("turn/start").count(), 1);
+    chat.disconnect().await.unwrap();
+}

@@ -320,7 +320,11 @@ impl Conversation {
         drop(requests);
         let (reason, end) = stop.ok_or(Error::InvalidResponse)?;
         if !matches!(
-            timeout_at(end, interrupt(&mut wire, thread, &turn, &mut inbox)).await,
+            timeout_at(
+                end,
+                interrupt(&mut wire, thread, &turn, &mut inbox, &self.events)
+            )
+            .await,
             Ok(Ok(()))
         ) {
             return Err(Error::CancelUnconfirmed);
@@ -396,6 +400,7 @@ async fn interrupt(
     thread: &str,
     turn: &str,
     inbox: &mut super::steer::Inbox,
+    events: &Events,
 ) -> Result<(), Error> {
     let id = wire
         .request("turn/interrupt", json!({"threadId":thread,"turnId":turn}))
@@ -414,6 +419,13 @@ async fn interrupt(
             wire.send(wire::declined(&msg)).await?;
         } else if let Some(status) = terminal(&msg, thread, turn) {
             if status != "interrupted" {
+                events.record(|s| {
+                    s.outcome = match status {
+                        "completed" => Outcome::Completed,
+                        "failed" => Outcome::Failed,
+                        _ => Outcome::CancelUnconfirmed,
+                    }
+                });
                 return Err(Error::CancelUnconfirmed);
             }
             ended = true;

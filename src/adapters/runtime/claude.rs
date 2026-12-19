@@ -120,14 +120,59 @@ pub(super) async fn turn(
 ) -> Result<(), Error> {
     let mut streamed = false;
     let mut emitted = false;
+    let mut pending = Vec::<PendingReview>::new();
     loop {
-        let msg = out.next(process).await?;
+        // Consume already-arrived withdrawals and terminal results before
+        // accepting an answer. Removing an entry drops the host future.
+        let msg = tokio::select! {
+            biased;
+            msg=out.next(process)=>msg?,
+            (index,allow)=std::future::poll_fn(|cx|{
+                for (i,r) in pending.iter_mut().enumerate(){
+                    if let std::task::Poll::Ready(answer)=r.answer.as_mut().poll(cx){
+                        return std::task::Poll::Ready((i,answer));
+                    }
+                }
+                std::task::Poll::Pending
+            }),if !pending.is_empty()=>{
+                let review=pending.swap_remove(index);
+                if allow {
+                    process.send(json!({"type":"control_response","response":{
+                        "subtype":"success","request_id":review.id,"response":{"behavior":"allow","updatedInput":review.message["request"]["input"]}
+                    }})).await?;
+                }else{decline(process,&review.message).await?;}
+                out.progress();
+                continue;
+            }
+        };
         check_session(&msg, id)?;
-        if msg["type"] != "control_request" && !msg["parent_tool_use_id"].is_null() {
+        if !matches!(
+            msg["type"].as_str(),
+            Some("control_request" | "control_cancel_request")
+        ) && !msg["parent_tool_use_id"].is_null()
+        {
             continue;
         }
         match msg["type"].as_str().ok_or(Error::InvalidResponse)? {
-            "control_request" => review(process, id, &msg, tools).await?,
+            "control_request" => {
+                let key = request_key(&msg)?;
+                if pending.len() >= 32 || pending.iter().any(|r| r.id == key) {
+                    return Err(Error::InvalidResponse);
+                }
+                if let Some(answer) = review(id, key, &msg["request"], tools) {
+                    pending.push(PendingReview {
+                        id: key.into(),
+                        message: msg,
+                        answer,
+                    });
+                } else {
+                    decline(process, &msg).await?;
+                }
+            }
+            "control_cancel_request" => {
+                let key = request_key(&msg)?;
+                pending.retain(|r| r.id != key);
+            }
             "rate_limit_event"
                 if matches!(
                     msg["rate_limit_info"]["status"].as_str(),
@@ -249,35 +294,37 @@ pub(super) async fn turn(
     }
 }
 
-async fn review(
-    process: &mut Process,
-    session: &str,
-    msg: &Value,
-    tools: &super::NativeTools,
-) -> Result<(), Error> {
-    let request = &msg["request"];
-    let request_id = msg["request_id"]
+type Answer = futures_util::future::BoxFuture<'static, bool>;
+struct PendingReview {
+    id: String,
+    message: Value,
+    answer: Answer,
+}
+fn request_key(msg: &Value) -> Result<&str, Error> {
+    msg["request_id"]
         .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or(Error::InvalidResponse)?;
-    if request["subtype"] == "can_use_tool"
-        && request["input"].is_object()
-        && let Some(name) = request["tool_name"].as_str().filter(|s| !s.is_empty())
-        && tools.names.split(',').any(|n| n == name)
-        && let Some(handler) = &tools.reviewer
-        && handler(super::ClaudeApproval {
-            session_id: session.into(),
-            request_id: request_id.into(),
-            tool: name.into(),
-            input: request["input"].clone(),
-        })
-        .await
-    {
-        return process.send(json!({"type":"control_response","response":{
-                "subtype":"success","request_id":request_id,"response":{"behavior":"allow","updatedInput":request["input"]}
-            }})).await;
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(Error::InvalidResponse)
+}
+fn review(
+    session: &str,
+    request_id: &str,
+    request: &Value,
+    tools: &super::NativeTools,
+) -> Option<Answer> {
+    if request["subtype"] != "can_use_tool" || !request["input"].is_object() {
+        return None;
     }
-    decline(process, msg).await
+    let name = request["tool_name"].as_str().filter(|s| !s.is_empty())?;
+    if !tools.names.split(',').any(|n| n == name) {
+        return None;
+    }
+    Some(tools.reviewer.as_ref()?(super::ClaudeApproval {
+        session_id: session.into(),
+        request_id: request_id.into(),
+        tool: name.into(),
+        input: request["input"].clone(),
+    }))
 }
 
 fn tool_kind(name: Option<&str>) -> Option<crate::adapters::events::ToolKind> {

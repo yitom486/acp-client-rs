@@ -501,6 +501,15 @@ fn claude(msg: &Value, id: &str) {
             if text == "wrong" {
                 return send(json!({"type":"result","session_id":"wrong","subtype":"success"}));
             }
+            if text == "rescinded" {
+                send(
+                    json!({"type":"control_request","request_id":"expired","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"/virtual"}}}),
+                );
+                send(json!({"type":"control_cancel_request","request_id":"expired"}));
+                return send(
+                    json!({"type":"result","session_id":id,"subtype":"success","result":"withdrawn"}),
+                );
+            }
             if text == "read" {
                 return send(
                     json!({"type":"control_request","request_id":"check","request":{"subtype":"can_use_tool","tool_name":"Read","input":{"file_path":"/virtual"}}}),
@@ -522,6 +531,7 @@ fn claude(msg: &Value, id: &str) {
             );
         }
         "control_response" => {
+            assert_ne!(msg["response"]["request_id"], "expired");
             if msg["response"]["request_id"] == "check" {
                 assert_eq!(
                     msg["response"]["response"],
