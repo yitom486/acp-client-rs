@@ -8,7 +8,7 @@ Rust 宿主可用独立连接并发运行会话，并试用附件、审批与恢
 
 | TS 调用或职责 | Rust 当前覆盖 | 差异和验收重点 |
 | --- | --- | --- |
-| connect、createSession、disconnect | [会话策略](../src/application.rs)与两个适配器的 with_session | 单连接单会话。严格恢复和指定条件下允许新建已有对照。[多连接并发](../tests/concurrent.rs)已覆盖取消、授权和追加输入隔离。单连接多会话、连接复用及创建失败的重试策略仍未覆盖 |
+| connect、createSession、disconnect | [会话策略](../src/application.rs)与两个适配器的 with_session | 单连接单会话。严格恢复和指定条件下允许新建已有对照。[多连接并发](../tests/concurrent.rs)已覆盖取消、授权和追加输入隔离。已支持同一会话跨任务复用连接。单连接多会话及创建失败的重试策略仍未覆盖 |
 | listSessions、close、delete | [标准 ACP](../src/adapters/stdio/lifecycle.rs) 与 [Codex](../src/adapters/codex/lifecycle.rs) 均支持按工作目录分页列出、关闭、归档和删除 | 标准 ACP 依赖声明的能力。TS 0.4.11 的 Codex 删除实际调用归档，迁移时应对应 Rust archive。Rust delete 调用 thread/delete。取消归档待补 |
 | prompt、cancel | [标准 ACP](../src/adapters/stdio/turn.rs)及 [Codex](../src/adapters/codex/turn.rs)均有顺序输出、总时限、取消确认、输出限额 | [可选空闲时限](../tests/idle.rs)在宿主审批期间暂停，整轮时限继续生效。断线后不自动重发 |
 | images、blocks、audioFallbackText | [输入测试](../tests/prompts.rs)覆盖五类 ACP 内容及 Codex 图文音频 | 只接受一份有序输入。转写文本由宿主明确另行提交。能力未知或无法无损映射时拒绝该轮 |
@@ -31,5 +31,5 @@ Rust 宿主可用独立连接并发运行会话，并试用附件、审批与恢
 ## 下一批验收
 
 1. 在 LexDistill 的实际工具桥上绑定经确认的会话、凭据与工具发现。用真实业务调用验证断线、撤权、跨会话隔离和中途取消。
-2. [下游联测](../scripts/downstream.rs)已覆盖双租约、独立取消、主聊与专题隔离、严格恢复及幂等重放。继续验证配额饱和、进程复用和真实应用的临时导入范围。
+2. [下游联测](../scripts/downstream.rs)已覆盖双租约、独立取消、主聊与专题隔离、严格恢复及幂等重放。队列饱和、进程复用和取消未确认后的重复提交也已验证。真实应用的临时导入范围与工具桥仍待验证。
 3. 验证已登录账户的真实配额窗口、各种运行时的登录流程及所需扩展。按下游需求接入，再用正式版本做干净安装测试。

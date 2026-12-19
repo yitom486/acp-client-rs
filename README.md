@@ -22,6 +22,19 @@ cargo run --locked --example in_process
 - 标准 ACP 用 `chat.fork().await?`，Codex 用 `chat.fork(None).await?` 从末尾分支。Codex 也可用 `chat.fork(Some(turn_id)).await?` 保留指定轮及之前的历史。父会话仍是当前会话。用返回的新 ID 在另一连接上按 `OpenMode::RestoreOnly(&id)` 恢复分支，需要 Agent 支持恢复。
 - `chat.close()` 请求释放会话，Codex 取消当前订阅。`chat.archive()` 请求归档。**`chat.delete()` 明确请求删除，可能不可恢复。** 三者均需 await，成功后当前句柄不能再发送消息。正常退出不会自动归档或删除。超时后先核对实际状态，避免重复操作。
 
+### 跨调用复用一个会话
+
+单个作用域内调用 `with_session` 即可连续提问。工作线程需要在多次任务之间保留进程时，使用以下入口。
+
+| 适配器 | 打开 | 在同一连接上继续提问 |
+| --- | --- | --- |
+| 标准 ACP | `stdio::Connection::open(agent, cwd, mode, options).await?` | `connection.run(async \|chat\| chat.prompt(input, emit).await).await` |
+| Codex App Server | `codex::Conversation::open(config, cwd, mode).await?` | `chat.prompt(input, emit).await` |
+
+在同一个 Tokio 运行时上串行使用。标准 ACP 的 `run` 同时驱动 SDK 和宿主操作，空闲时不轮询。释放工作线程前，成功和失败路径都要等待 `disconnect().await` 完成。若要先发送协议层关闭请求，调用 `chat.close().await`。即便该请求失败也需清理传输。
+
+[AgentPools 与 TurnForge 联测](scripts/downstream.rs)展示了会话归属检查。工作区、用户、频道、专题和已绑定远端 ID 都一致时才复用，切换身份或配置时关闭旧连接。断线后只能按已保存 ID 严格恢复。取消未确认时保留未决记录，等待宿主核实执行结果，禁止自动重发。
+
 ### Codex 运行中追加文本与压缩
 
 在 `with_session` 内同时驱动对话和追加请求。每轮新建一对句柄，追加不会自动转为下一轮提问。

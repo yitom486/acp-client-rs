@@ -224,6 +224,9 @@ fn main() {
                     continue;
                 }
                 match text {
+                    "rpc-error" => send(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"test error"}}),
+                    ),
                     "disconnect" => {
                         chunk(session, "agent_message_chunk", "partial");
                         eprintln!("private child diagnostic");

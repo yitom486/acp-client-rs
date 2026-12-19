@@ -1,6 +1,8 @@
 //! Scoped, single-session stdio client for trusted local executables.
 //! The SDK owns the child and its pipes. Nothing is started at import time.
 
+mod connection;
+pub use connection::Connection;
 mod host;
 mod lifecycle;
 pub use lifecycle::{list_sessions, probe};
@@ -15,10 +17,9 @@ pub use super::limits::Limits;
 use crate::{
     Error, OpenMode, OpenedSession,
     adapters::{AcpV1, mcp::McpServer},
-    open_session,
 };
-use agent_client_protocol::{AcpAgent, Agent, Client, v1::ActiveSession};
 pub use agent_client_protocol::{AcpAgentConfig, v1::schema::StopReason};
+use agent_client_protocol::{Agent, v1::ActiveSession};
 use host::Host;
 pub use host::{CreateElicitationRequest, Field, FormAnswer, FormHandler};
 use permissions::Approvals;
@@ -85,45 +86,11 @@ pub async fn with_session<T>(
     options: impl Into<SessionOptions>,
     run: impl AsyncFnOnce(&mut Conversation) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    if !cwd.is_absolute() {
-        return Err(Error::RelativeDirectory);
+    let mut connection = Connection::open(agent, cwd, mode, options).await?;
+    let outcome = connection.run(run).await;
+    let closed = connection.disconnect().await;
+    if outcome.is_ok() {
+        closed?;
     }
-    let SessionOptions {
-        limits,
-        mcp_servers,
-        permissions,
-        forms,
-    } = options.into();
-    let mut host = Host {
-        state: state::State::default(),
-        approvals: Approvals::new(permissions, &mcp_servers)?,
-        forms,
-    };
-    Client
-        .v1()
-        .connect_with(AcpAgent::new(agent), async move |cx| {
-            let setup = async {
-                let mut backend = AcpV1::initialize_with(cx, host.capabilities())
-                    .await?
-                    .with_mcp_servers(mcp_servers)?;
-                let opened = open_session(&mut backend, cwd, mode).await?;
-                let stream = backend.take_session().ok_or(Error::SessionClosed)?;
-                host.state.options = backend.config_options().to_vec();
-                Ok::<_, Error>(Conversation {
-                    opened,
-                    host,
-                    route: Some(recovery::Route::new(stream)),
-                    backend,
-                    cwd: cwd.to_owned(),
-                    limits,
-                })
-            };
-            Ok(match tokio::time::timeout(limits.setup, setup).await {
-                Err(_) => Err(Error::TimedOut),
-                Ok(Err(err)) => Err(err),
-                Ok(Ok(mut conversation)) => run(&mut conversation).await,
-            })
-        })
-        .await
-        .map_err(|_| Error::Disconnected)?
+    outcome
 }

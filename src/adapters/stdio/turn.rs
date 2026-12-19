@@ -129,10 +129,14 @@ impl Conversation {
             if tokio::time::Instant::now() >= deadline.deadline() {
                 return Err(Error::TimedOut);
             }
+            if stream.connection().is_incoming_closed() {
+                self.route = None;
+                return Err(Error::Disconnected);
+            }
             let Some(message) = stream.read_update().now_or_never() else {
                 break;
             };
-            match decode(message.map_err(classify)?, None).await? {
+            match decode(message.map_err(|_| Error::Disconnected)?, None).await? {
                 Event::Commands(list) => self.host.state.commands(list),
                 Event::Done(_) => {
                     self.route = None;
@@ -263,9 +267,16 @@ async fn next(stream: &mut Stream, host: Option<&mut Host>, idle: &Idle) -> Resu
     let message = tokio::select! {
         biased;
         _ = idle.expired() => return Err(Error::IdleTimedOut),
-        message = stream.read_update() => message.map_err(classify)?,
+        message = stream.read_update() => message.map_err(|_|Error::Disconnected)?,
         _ = connection.incoming_closed() => return Err(Error::Disconnected),
     };
+    // ACP 5.9 can enqueue a synthetic internal error for a pending RPC on EOF.
+    // Preserve real RPC errors on live transports and completed replies before EOF.
+    if matches!(&message, SessionMessage::PromptResponse(Err(e)) if e.code == agent_client_protocol::ErrorCode::INTERNAL_ERROR)
+        && connection.is_incoming_closed()
+    {
+        return Err(Error::Disconnected);
+    }
     tokio::select! {
         biased;
         event = decode(message, host) => event,

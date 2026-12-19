@@ -160,31 +160,45 @@ pub async fn with_session<T>(
     mode: OpenMode<'_>,
     run: impl AsyncFnOnce(&mut Conversation) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    if !cwd.is_absolute() {
-        return Err(Error::RelativeDirectory);
-    }
-    let (wire, opened, model, provider) = connect(&config, cwd, mode).await?;
-    let mut chat = Conversation {
-        events: wire.events.clone(),
-        wire: Some(wire),
-        usage: usage::Meter::new(opened.method == crate::Method::New),
-        opened,
-        model,
-        provider,
-        catalog: None,
-        cwd: cwd.to_owned(),
-        required: Default::default(),
-        discovered: false,
-        config,
-    };
+    let mut chat = Conversation::open(config, cwd, mode).await?;
     let outcome = run(&mut chat).await;
-    if let Some(mut wire) = chat.wire {
-        let closed = wire.close().await;
-        if outcome.is_ok() {
-            closed?;
-        }
+    let closed = chat.disconnect().await;
+    if outcome.is_ok() {
+        closed?;
     }
     outcome
+}
+
+impl Conversation {
+    /// Own a single native App Server session across sequential host calls.
+    /// Keep it on one Tokio runtime. Await disconnect before releasing its worker.
+    pub async fn open(config: Config, cwd: &Path, mode: OpenMode<'_>) -> Result<Self, Error> {
+        if !cwd.is_absolute() {
+            return Err(Error::RelativeDirectory);
+        }
+        let (wire, opened, model, provider) = connect(&config, cwd, mode).await?;
+        Ok(Self {
+            events: wire.events.clone(),
+            wire: Some(wire),
+            usage: usage::Meter::new(opened.method == crate::Method::New),
+            opened,
+            model,
+            provider,
+            catalog: None,
+            cwd: cwd.to_owned(),
+            required: Default::default(),
+            discovered: false,
+            config,
+        })
+    }
+
+    /// Stop App Server without deleting or archiving the remote thread.
+    pub async fn disconnect(mut self) -> Result<(), Error> {
+        if let Some(mut wire) = self.wire.take() {
+            wire.close().await?;
+        }
+        Ok(())
+    }
 }
 
 async fn connect(

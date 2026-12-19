@@ -314,3 +314,38 @@ async fn setup_deadline_and_invalid_configuration_are_bounded() {
     );
     released(dir).await;
 }
+
+#[tokio::test]
+async fn owned_native_connection_reuses_one_server_and_releases_it_before_restore() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut chat = Conversation::open(fixture(dir, "normal"), dir, OpenMode::New)
+        .await
+        .unwrap();
+    let id = chat.opened().id.clone();
+    for input in ["first", "second"] {
+        let mut out = String::new();
+        chat.prompt(input, |s| out.push_str(s)).await.unwrap();
+        assert_eq!(out, input);
+    }
+    chat.disconnect().await.unwrap();
+    released(dir).await;
+    assert_eq!(
+        log(dir),
+        [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "turn/start",
+            "turn/start",
+            "eof"
+        ]
+    );
+    let chat = Conversation::open(fixture(dir, "normal"), dir, OpenMode::RestoreOnly(&id))
+        .await
+        .unwrap();
+    assert_eq!(chat.opened().id, id);
+    assert_eq!(chat.opened().method, Method::Resume);
+    chat.disconnect().await.unwrap();
+    released(dir).await;
+}

@@ -394,3 +394,59 @@ async fn dropping_connection_mid_prompt_releases_the_child() {
     }
     assert_released(dir).await;
 }
+
+#[tokio::test]
+async fn owned_connection_only_reuses_confirmed_boundaries() {
+    use acp_client::adapters::stdio::Connection;
+    for mode in ["normal", "ignore", "finished", "crash", "rpc"] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let limits = Limits {
+            cancel_grace: Duration::from_millis(500),
+            ..limits()
+        };
+        let mut connection = Connection::open(fixture(dir, mode), dir, OpenMode::New, limits)
+            .await
+            .unwrap();
+        assert_eq!(connection.opened().id, "fixture-1");
+        let outcome = connection
+            .run(async |chat| {
+                if mode == "rpc" {
+                    return chat.prompt("rpc-error", |_| {}).await;
+                }
+                if mode == "crash" {
+                    return chat.prompt("disconnect", |_| {}).await;
+                }
+                let signal = tokio::sync::Notify::new();
+                chat.prompt_until("hold", signal.notified(), |_| signal.notify_one())
+                    .await
+            })
+            .await;
+        let expected = match mode {
+            "normal" => Error::Cancelled,
+            "crash" => Error::Disconnected,
+            "rpc" => Error::Rpc(-32603),
+            _ => Error::CancelUnconfirmed,
+        };
+        assert_eq!(outcome, Err(expected));
+        let next = connection
+            .run(async |chat| chat.prompt("next", |_| {}).await)
+            .await;
+        if mode == "normal" {
+            assert_eq!(next, Ok(StopReason::EndTurn));
+        } else {
+            assert_eq!(next, Err(Error::SessionClosed));
+        }
+        let stopped = connection.disconnect().await;
+        if mode != "crash" {
+            stopped.unwrap();
+        }
+        assert_released(dir).await;
+        let log = trace(dir);
+        assert_eq!(log.iter().filter(|s| *s == "initialize").count(), 1);
+        assert_eq!(
+            log.iter().filter(|s| *s == "session/prompt").count(),
+            if mode == "normal" { 2 } else { 1 }
+        );
+    }
+}
