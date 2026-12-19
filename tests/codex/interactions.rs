@@ -258,3 +258,69 @@ async fn invalid_history_cursors_and_wrong_turns_stop_the_reader() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_form_submission_cannot_approve_an_mcp_tool() {
+    let tmp = tempdir().unwrap();
+    let config =
+        plan(tmp.path()).with_mcp_form(|_| async { FormAnswer::Submit(Default::default()) });
+    with_session(config, tmp.path(), OpenMode::New, async |chat| {
+        for q in [
+            "tool-add",
+            "tool-unknown-kind",
+            "tool-no-turn",
+            "tool-bad-schema",
+        ] {
+            assert_eq!(reply(chat, q).await, json!({"action":"cancel"}), "{q}");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_mcp_approval_checks_scope_and_never_persists() {
+    use acp_client::adapters::mcp::{McpServer, McpServerStdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tmp = tempdir().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let mut config = plan(tmp.path())
+        .with_mcp_form(|_| async { panic!("approval leaked to form") })
+        .with_mcp_approval(move |r| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(r.thread_id, "saved");
+                assert_eq!(r.server_name, "math");
+                assert_eq!(r.arguments, Some(json!({"a":12,"b":5})));
+                r.tool_name == "add"
+            }
+        });
+    config
+        .mcp_servers
+        .push(McpServer::Stdio(McpServerStdio::new("math", "fake")));
+    with_session(config, tmp.path(), OpenMode::New, async |chat| {
+        for _ in 0..2 {
+            assert_eq!(
+                reply(chat, "tool-add").await,
+                json!({"action":"accept","content":{}})
+            );
+        }
+        for q in [
+            "tool-deny",
+            "tool-wrong-server",
+            "tool-unknown-kind",
+            "tool-no-turn",
+            "tool-other-turn",
+            "tool-bad-name",
+            "tool-bad-schema",
+        ] {
+            assert_eq!(reply(chat, q).await, json!({"action":"cancel"}), "{q}");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+}

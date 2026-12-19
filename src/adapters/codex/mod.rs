@@ -2,11 +2,13 @@
 mod config;
 mod events;
 mod history;
+mod input;
 pub use super::forms::{Field, FormAnswer};
 pub use events::{ToolActivity, ToolEvent, ToolInfo};
 pub use history::{HistoryContent, HistoryItem, Pages, TurnSummary};
+pub use input::InputModalities;
 mod requests;
-pub use requests::{Answers, Choice, McpForm, Question, UserInput};
+pub use requests::{Answers, Choice, McpForm, McpToolApproval, Question, UserInput};
 mod turn;
 mod wire;
 
@@ -25,6 +27,7 @@ struct Backend<'a> {
     wire: &'a mut Wire,
     params: Value,
     model: Option<String>,
+    provider: Option<String>,
 }
 
 impl SessionBackend for Backend<'_> {
@@ -66,6 +69,11 @@ impl SessionBackend for Backend<'_> {
             return Err(Error::Configuration);
         }
         self.model = Some(string(&result["model"])?.to_owned());
+        self.provider = result
+            .get("modelProvider")
+            .map(string)
+            .transpose()?
+            .map(str::to_owned);
         Ok(id.to_owned())
     }
 }
@@ -81,6 +89,8 @@ pub struct Conversation {
     wire: Option<Wire>,
     opened: OpenedSession,
     model: String,
+    provider: Option<String>,
+    modalities: Option<InputModalities>,
     config: Config,
 }
 impl Conversation {
@@ -91,6 +101,21 @@ impl Conversation {
     /// Model reported by the server when opening the thread.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    async fn read_rpc(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+        let mut wire = self.wire.take().ok_or(Error::SessionClosed)?;
+        let response = timeout(self.config.limits.setup, wire.rpc(method, params))
+            .await
+            .map_err(|_| Error::TimedOut)?;
+        // A correlated RPC refusal leaves no unread response on the wire.
+        if matches!(
+            response,
+            Ok(_) | Err(Error::MethodNotFound | Error::Rpc(_) | Error::Cancelled)
+        ) {
+            self.wire = Some(wire);
+        }
+        response
     }
 
     /// Explicitly remove this turn and every subsequent turn from saved history.
@@ -150,17 +175,24 @@ pub async fn with_session<T>(
             wire: &mut wire,
             params,
             model: None,
+            provider: None,
         };
         let opened = open_session(&mut backend, cwd, mode).await?;
-        Ok::<_, Error>((opened, backend.model.ok_or(Error::InvalidResponse)?))
+        Ok::<_, Error>((
+            opened,
+            backend.model.ok_or(Error::InvalidResponse)?,
+            backend.provider,
+        ))
     };
-    let (opened, model) = timeout(config.limits.setup, setup)
+    let (opened, model, provider) = timeout(config.limits.setup, setup)
         .await
         .map_err(|_| Error::TimedOut)??;
     let mut chat = Conversation {
         wire: Some(wire),
         opened,
         model,
+        provider,
+        modalities: None,
         config,
     };
     let outcome = run(&mut chat).await;

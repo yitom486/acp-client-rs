@@ -14,6 +14,26 @@ cargo run --locked --example in_process
 
 预期输出为 `New -> Load (demo)`。示例 Agent 只声明了 load 能力。完整调用见 [examples/in_process.rs](examples/in_process.rs)。
 
+## 发送图片、音频和资源
+
+两个适配器都可用 `prompt_blocks` 发送一轮完整输入，或用 `prompt_blocks_until` 增加取消信号。只发文本仍可调用 `prompt`。以下片段位于 `with_session` 回调内，两个附件变量均为宿主提供的标准 Base64 字符串。
+
+```rust
+use acp_client::prompt::{AudioContent, ContentBlock, ImageContent};
+
+let blocks = vec![
+    "请根据录音和图片解释这一题。".to_owned().into(),
+    ContentBlock::Image(ImageContent::new(png_base64, "image/png")),
+    ContentBlock::Audio(AudioContent::new(wav_base64, "audio/wav")),
+];
+chat.prompt_blocks(blocks, |text| print!("{text}")).await?;
+```
+
+- [标准 ACP](https://agentclientprotocol.com/protocol/v1/content) 支持文本和资源链接。`chat.prompt_capabilities()` 返回握手声明的图片、音频、内嵌资源能力。客户端不会自行下载链接。
+- [Codex App Server](https://developers.openai.com/codex/app-server/) 使用文本和媒体数据 URL。图片、音频要求当前模型明确支持。首次发送媒体时自动查询并缓存本连接的模型能力，也可先调用 `chat.input_modalities().await?`。未列出的自定义模型、缺少能力字段或不支持查询时返回未知。原生适配器不接受资源块、带额外元数据的块或带参数的媒体类型。
+- `UnconfirmedBlock` 表示模型能力未知，`UnsupportedBlock` 表示能力或映射不支持，`InvalidBlock` 表示字段或编码不合规。上述情况均不发起这一轮，也不会自动删除附件或改用转写。Base64 检查无法确认文件内容能否被模型解码。
+- 内容数组序列化后最多 8 MiB，原生请求含封装也最多 8 MiB。超限返回 `InputLimit`。本地拒绝后仍可提交新问题。若取消发生在等候模型目录响应期间，未完成的 RPC 会使该连接关闭，需恢复原线程。
+
 ## Codex App Server
 
 启用 `codex` 会直接运行 `codex app-server --listen stdio://`。需要宿主提供已配置的 Codex CLI。默认使用只读工作区和按需审批，无审核回调时拒绝命令与文件变更请求。以下命令会使用当前账户或配置的模型服务，可能产生费用。输入每行一轮，输出的线程和轮次 ID 在标准错误中。
@@ -35,6 +55,7 @@ printf '延续上次讨论\n' | CODEX_THREAD_ID="<上次的线程 ID>" cargo run
 | --- | --- |
 | 回答 Codex 提问 | `with_user_input` 接收一组问题，按题目 ID 返回 `Answers`。空映射表示不回答。选项用标签原文，标记为 `is_secret` 的答案应由宿主遮挡并避免记录 |
 | 打开计划模式 | 显式设置 `config.collaboration_mode = Some(CollaborationMode::Plan)`。仅设置模式时开启实验 API，指定 `Default` 可切回普通模式。未设置时服从服务端配置 |
+| 逐次审批 MCP 工具 | `with_mcp_approval` 仅在 `OnRequest` 下处理显式配置的服务。回调收到活动线程、轮次、服务名、工具名和可选参数，返回 true 只同意本次请求。需要逐次审批的工具不要同时设为固定信任 |
 | 处理标准 MCP 表单 | `with_mcp_form` 接收服务名、问题和字段定义，返回 `FormAnswer`。宿主负责选项、范围和格式校验。URL 交互和扩展表单默认取消 |
 | 显示工具活动 | `with_tool_events` 接收开始、进度、命令或文件操作输出、补丁变更数量和结束事件。按线程、轮次与条目 ID 关联，勿阻塞回调或直接记录原始输出 |
 | 读持久化历史 | `chat.turns(20)?` 按新到旧分页。`chat.items(None, 50)?` 按旧到新分页，也可传 `Some(turn_id)` 限定一轮。调用 `next_page().await?` 直到返回 `None` |
@@ -112,4 +133,5 @@ Rust 测试直接读取[已提交的 TS 行为样本](tests/fixtures/session-ope
 
 ```sh
 bun scripts/reference.mjs "$ACP_TS_ROOT" | diff -u tests/fixtures/session-open.json -
+bun scripts/reference.mjs "$ACP_TS_ROOT" --prompts | diff -u tests/fixtures/prompts.json -
 ```

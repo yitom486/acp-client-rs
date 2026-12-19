@@ -6,6 +6,8 @@ pub mod adapters;
 mod application;
 mod domain;
 pub mod ports;
+#[cfg(any(feature = "stdio", feature = "codex"))]
+pub mod prompt;
 
 pub use application::open_session;
 pub use domain::{Capabilities, Error, Method, OpenMode, OpenedSession};

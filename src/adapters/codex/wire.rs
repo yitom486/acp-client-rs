@@ -20,6 +20,11 @@ pub(super) struct Wire {
     serial: u64,
 }
 
+pub(super) struct Request {
+    id: u64,
+    line: Vec<u8>,
+}
+
 impl Wire {
     pub fn spawn(program: &Path, cwd: &Path) -> Result<Self, Error> {
         let mut cmd = CommandWrap::with_new(program, |cmd| {
@@ -45,12 +50,20 @@ impl Wire {
         })
     }
 
-    pub async fn send(&mut self, value: Value) -> Result<(), Error> {
+    fn encode(value: Value) -> Result<Vec<u8>, Error> {
         let mut line = serde_json::to_vec(&value).map_err(|_| Error::Configuration)?;
         if line.len() > MAX_FRAME {
-            return Err(Error::Configuration);
+            return Err(Error::InputLimit);
         }
         line.push(b'\n');
+        Ok(line)
+    }
+
+    pub async fn send(&mut self, value: Value) -> Result<(), Error> {
+        self.write(Self::encode(value)?).await
+    }
+
+    async fn write(&mut self, line: Vec<u8>) -> Result<(), Error> {
         self.input
             .as_mut()
             .ok_or(Error::SessionClosed)?
@@ -60,10 +73,23 @@ impl Wire {
     }
 
     pub async fn request(&mut self, method: &str, params: Value) -> Result<u64, Error> {
+        let request = self.prepare(method, params)?;
+        self.send_request(request).await
+    }
+
+    pub fn prepare(&mut self, method: &str, params: Value) -> Result<Request, Error> {
         self.serial += 1;
-        self.send(json!({"method":method,"id":self.serial,"params":params}))
-            .await?;
-        Ok(self.serial)
+        let mut msg = json!({"method":method,"id":self.serial});
+        msg["params"] = params;
+        Ok(Request {
+            id: self.serial,
+            line: Self::encode(msg)?,
+        })
+    }
+
+    pub async fn send_request(&mut self, request: Request) -> Result<u64, Error> {
+        self.write(request.line).await?;
+        Ok(request.id)
     }
 
     // FramedRead retains partial lines when a deadline wins a select.

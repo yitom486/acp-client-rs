@@ -37,10 +37,43 @@ impl Conversation {
         &mut self,
         text: &str,
         cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<StopReason, Error> {
+        self.prompt_blocks_until(vec![text.to_owned().into()], cancel, emit)
+            .await
+    }
+
+    /// Send one ordered prompt, including text. No extra text is prepended.
+    pub async fn prompt_blocks(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        emit: impl FnMut(&str),
+    ) -> Result<StopReason, Error> {
+        self.prompt_blocks_until(blocks, pending(), emit).await
+    }
+
+    /// As prompt_until, with all input blocks validated before the turn starts.
+    pub async fn prompt_blocks_until(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        cancel: impl Future<Output = ()>,
         mut emit: impl FnMut(&str),
     ) -> Result<StopReason, Error> {
-        if text.trim().is_empty() {
-            return Err(Error::EmptyPrompt);
+        crate::prompt::validate(&blocks)?;
+        let caps = self.prompt_capabilities();
+        for block in &blocks {
+            match block {
+                ContentBlock::Image(_) if !caps.image => {
+                    return Err(Error::UnsupportedBlock("image"));
+                }
+                ContentBlock::Audio(_) if !caps.audio => {
+                    return Err(Error::UnsupportedBlock("audio"));
+                }
+                ContentBlock::Resource(_) if !caps.embedded_context => {
+                    return Err(Error::UnsupportedBlock("resource"));
+                }
+                _ => {}
+            }
         }
         let mut cancel = std::pin::pin!(cancel);
         let limits = self.limits;
@@ -70,7 +103,7 @@ impl Conversation {
         // Only return the stream on a confirmed boundary. A dropped future,
         // timeout without acknowledgement or transport error cannot leak into another turn.
         let mut stream = self.stream.take().ok_or(Error::SessionClosed)?;
-        stream.send_prompt(text).map_err(classify)?;
+        stream.send_prompt_blocks(blocks).map_err(classify)?;
         let mut pending = CancelOnDrop {
             connection: stream.connection().clone(),
             session: Some(stream.session_id().clone()),

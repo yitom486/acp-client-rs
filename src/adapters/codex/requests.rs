@@ -133,7 +133,80 @@ async fn input(config: &Config, p: &Value) -> Option<Value> {
     Some(json!({"answers":answers}))
 }
 
+/// One native Codex tool approval, separate from a user-fillable form.
+/// Check the server, tool and arguments. Do not log the arguments.
+pub struct McpToolApproval {
+    /// Active thread.
+    pub thread_id: String,
+    /// Active turn.
+    pub turn_id: String,
+    /// Configured server requesting access.
+    pub server_name: String,
+    /// Exact native tool name, without a namespace prefix.
+    pub tool_name: String,
+    /// Tool arguments supplied by the server, if any.
+    pub arguments: Option<Value>,
+    /// Execution environment, if identified by the server.
+    pub environment_id: Option<String>,
+}
+
+impl Config {
+    /// Decide each native MCP tool call individually. No decision is persisted.
+    /// Only applies to explicitly configured servers under OnRequest.
+    pub fn with_mcp_approval<F, Fut>(mut self, handler: F) -> Self
+    where
+        F: Fn(McpToolApproval) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = bool> + Send + 'static,
+    {
+        self.tool_approval = Some(Box::new(move |request| Box::pin(handler(request))));
+        self
+    }
+}
+
+async fn approve_tool(config: &Config, p: &Value) -> Option<Value> {
+    use crate::adapters::mcp;
+    let handler = config.tool_approval.as_ref()?;
+    let meta = &p["_meta"];
+    if !matches!(config.approval, ApprovalPolicy::OnRequest)
+        || meta["codex_approval_kind"] != "mcp_tool_call"
+        || p["requestedSchema"] != json!({"type":"object","properties":{}})
+    {
+        return None;
+    }
+    let server_name = string(&p["serverName"]).ok()?;
+    let tool_name = string(&meta["tool_name"]).ok()?;
+    if !config
+        .mcp_servers
+        .iter()
+        .any(|s| mcp::name(s).ok() == Some(server_name))
+        || !mcp::valid_tool_name(tool_name)
+    {
+        return None;
+    }
+    let environment_id = match &p["environmentId"] {
+        Value::Null => None,
+        other => Some(string(other).ok()?.to_owned()),
+    };
+    let request = McpToolApproval {
+        thread_id: string(&p["threadId"]).ok()?.into(),
+        turn_id: string(&p["turnId"]).ok()?.into(),
+        server_name: server_name.into(),
+        tool_name: tool_name.into(),
+        arguments: meta.get("tool_params").cloned(),
+        environment_id,
+    };
+    handler(request)
+        .await
+        .then(|| json!({"action":"accept","content":{}}))
+}
+
 async fn form(config: &Config, p: &Value) -> Option<Value> {
+    if p["_meta"].get("codex_approval_kind").is_some() {
+        if p["mode"] != "form" {
+            return None;
+        }
+        return approve_tool(config, p).await;
+    }
     let handler = config.forms.as_ref()?;
     if p["mode"] != "form"
         || p["requestedSchema"]["type"] != "object"

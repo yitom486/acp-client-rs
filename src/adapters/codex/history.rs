@@ -2,7 +2,6 @@ use super::{Conversation, ToolInfo, string};
 use crate::Error;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use tokio::time::timeout;
 
 /// Saved turn metadata. Use its ID to read individual items.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,21 +148,7 @@ impl<'a, T> Pages<'a, T> {
             return Ok(None);
         }
         self.done = true;
-        let mut wire = self.chat.wire.take().ok_or(Error::SessionClosed)?;
-        let response = timeout(
-            self.chat.config.limits.setup,
-            wire.rpc(self.method, self.params.clone()),
-        )
-        .await
-        .map_err(|_| Error::TimedOut)?;
-        // A correlated RPC refusal leaves no unread response on the wire.
-        if matches!(
-            response,
-            Ok(_) | Err(Error::MethodNotFound | Error::Rpc(_) | Error::Cancelled)
-        ) {
-            self.chat.wire = Some(wire);
-        }
-        let response = response?;
+        let response = self.chat.read_rpc(self.method, self.params.clone()).await?;
         if response
             .get("threadId")
             .is_some_and(|id| *id != self.params["threadId"])

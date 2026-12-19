@@ -102,8 +102,20 @@ pub enum Error {
     #[error("session is no longer usable")]
     SessionClosed,
     /// Input failed validation before the request was sent.
-    #[error("prompt must contain non-whitespace text")]
+    #[error("prompt must contain text or an attachment")]
     EmptyPrompt,
+    /// Invalid MIME type, base64 payload or resource descriptor.
+    #[error("invalid prompt content block")]
+    InvalidBlock,
+    /// This model or adapter cannot forward the given content type intact.
+    #[error("unsupported prompt block: {0}")]
+    UnsupportedBlock(&'static str),
+    /// The server did not confirm support for this input on the selected model.
+    #[error("unconfirmed model support for prompt block: {0}")]
+    UnconfirmedBlock(&'static str),
+    /// The content array or final native request exceeded the transport limit.
+    #[error("agent input limit exceeded")]
+    InputLimit,
     /// A per-turn stream limit was exceeded.
     #[error("agent output limit exceeded")]
     OutputLimit,

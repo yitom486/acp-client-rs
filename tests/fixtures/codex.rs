@@ -96,6 +96,32 @@ fn main() {
                     json!({"thread":{"id":"saved"},"model":"fixture-model","sandbox":{"type":sandbox},"approvalPolicy":p["approvalPolicy"]}),
                 );
             }
+            "model/list" if mode == "unlisted" => ok(id, json!({"data":[]})),
+            "model/list" if mode == "missing-caps" => {
+                ok(id, json!({"data":[{"model":"fixture-model"}]}))
+            }
+            "model/list" if mode == "no-catalog" => {
+                send(json!({"id":id,"error":{"code":-32601,"message":"no catalog"}}))
+            }
+            "model/list" if mode == "media" || mode == "vision" => {
+                assert_eq!(p["includeHidden"], true);
+                if p["cursor"].is_null() {
+                    ok(
+                        id,
+                        json!({"data":[{"model":"different","inputModalities":["text"]}],"nextCursor":"next"}),
+                    );
+                } else {
+                    assert_eq!(p["cursor"], "next");
+                    let mut caps = vec!["text", "image"];
+                    if mode == "media" {
+                        caps.push("audio");
+                    }
+                    ok(
+                        id,
+                        json!({"data":[{"model":"fixture-model","inputModalities":caps}]}),
+                    );
+                }
+            }
             "thread/items/list" | "thread/turns/list" => codex_ext::history(method, id, p, &mode),
             "thread/revert" => {
                 assert_eq!(p, &json!({"threadId":"saved","beforeTurnId":"t2"}));
@@ -108,6 +134,15 @@ fn main() {
                 }
                 n += 1;
                 turn = format!("t{n}");
+                if matches!(
+                    mode.as_str(),
+                    "media" | "vision" | "unlisted" | "missing-caps" | "no-catalog"
+                ) {
+                    ok(id, json!({"turn":{"id":turn,"status":"inProgress"}}));
+                    delta("saved", &turn, &p["input"].to_string());
+                    end(&turn, "completed");
+                    continue;
+                }
                 let text = p["input"][0]["text"].as_str().unwrap();
                 if mode == "plan" {
                     assert_eq!(p["collaborationMode"]["mode"], "plan");

@@ -7,8 +7,8 @@ publish = false
 
 [features]
 default = []
-stdio = ["agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
-codex = ["dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
+stdio = ["dep:base64", "dep:mime", "agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
+codex = ["dep:base64", "dep:mime", "dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
 test-agent = ["stdio"]
 
 [[bin]]
@@ -28,6 +28,8 @@ name = "codex"
 required-features = ["codex"]
 
 [dependencies]
+base64 = { version = "0.23", optional = true }
+mime = { version = "0.3", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"], optional = true }
 tokio-util = { version = "0.7", features = ["codec"], optional = true }

@@ -48,6 +48,10 @@ fn main() {
                 assert!(params["clientCapabilities"]["elicitation"]["url"].is_null());
                 respond(id, json!({"protocolVersion":1,"agentCapabilities":{}}));
             }
+            "initialize" if mode == "media" => respond(
+                id,
+                json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true}}}),
+            ),
             "initialize" => respond(
                 id,
                 json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
@@ -72,6 +76,15 @@ fn main() {
             "session/prompt" => {
                 assert_eq!(params["sessionId"], session);
                 assert!(pending.is_none());
+                if mode == "media" || mode == "links" {
+                    chunk(
+                        session,
+                        "agent_message_chunk",
+                        &params["prompt"].to_string(),
+                    );
+                    respond(id, json!({"stopReason":"end_turn"}));
+                    continue;
+                }
                 let text = params["prompt"][0]["text"].as_str().unwrap();
                 if mode == "forms" || mode == "no-forms" {
                     pending = Some(id.clone());

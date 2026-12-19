@@ -47,11 +47,17 @@ type Stream = ActiveSession<'static, Agent>;
 pub struct Conversation {
     opened: OpenedSession,
     stream: Option<Stream>,
+    prompt_caps: crate::prompt::PromptCapabilities,
     host: Host,
     limits: Limits,
 }
 
 impl Conversation {
+    /// Text and links are baseline. Other inputs require explicit agent support.
+    pub fn prompt_capabilities(&self) -> &crate::prompt::PromptCapabilities {
+        &self.prompt_caps
+    }
+
     /// Includes the actual opening method, so fallback to creation stays visible.
     pub fn opened(&self) -> &OpenedSession {
         &self.opened
@@ -98,6 +104,7 @@ pub async fn with_session<T>(
                     opened,
                     host,
                     stream: Some(stream),
+                    prompt_caps: backend.prompt_capabilities().clone(),
                     limits,
                 })
             };

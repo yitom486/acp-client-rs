@@ -77,6 +77,25 @@ fn ask(turn: &str, id: u32, tag: &str) {
 
 pub fn start(text: &str, turn: &str) {
     match text {
+        tool if tool.starts_with("tool-") => {
+            let mut p = json!({"threadId":"saved","turnId":turn,"mode":"form","message":"Allow?",
+              "serverName":"math","requestedSchema":{"type":"object","properties":{}},
+              "_meta":{"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_name":"add","tool_params":{"a":12,"b":5}}
+            });
+            match tool {
+                "tool-unknown-kind" => p["_meta"]["codex_approval_kind"] = json!("unknown"),
+                "tool-no-turn" => p["turnId"] = Value::Null,
+                "tool-other-turn" => p["turnId"] = json!("other"),
+                "tool-wrong-server" => p["serverName"] = json!("rogue"),
+                "tool-bad-schema" => {
+                    p["requestedSchema"]["properties"] = json!({"other":{"type":"string"}})
+                }
+                "tool-deny" => p["_meta"]["tool_name"] = json!("remove"),
+                "tool-bad-name" => p["_meta"]["tool_name"] = json!("*"),
+                _ => {}
+            }
+            send(json!({"method":"mcpServer/elicitation/request","id":tool,"params":p}));
+        }
         "multi" => {
             ask(turn, 91, "pending");
             ask(turn, 92, "valid");

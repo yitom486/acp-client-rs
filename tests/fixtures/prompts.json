@@ -1,0 +1,35 @@
+[
+  {
+    "type": "text",
+    "text": "听题"
+  },
+  {
+    "type": "image",
+    "mimeType": "image/png",
+    "data": "iVBORw=="
+  },
+  {
+    "type": "audio",
+    "mimeType": "audio/wav",
+    "data": "UklGRg=="
+  },
+  {
+    "type": "resource_link",
+    "uri": "file:///lesson",
+    "name": "课文"
+  },
+  {
+    "type": "resource",
+    "resource": {
+      "uri": "lesson:1",
+      "text": "こんにちは"
+    }
+  },
+  {
+    "type": "resource",
+    "resource": {
+      "uri": "lesson:2",
+      "blob": "AQI="
+    }
+  }
+]

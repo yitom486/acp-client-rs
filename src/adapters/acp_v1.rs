@@ -5,7 +5,7 @@ use agent_client_protocol::{
         ActiveSession, ConnectionTo,
         schema::{
             ClientCapabilities, InitializeRequest, LoadSessionRequest, McpCapabilities, McpServer,
-            NewSessionRequest, ResumeSessionRequest,
+            NewSessionRequest, PromptCapabilities, ResumeSessionRequest,
         },
     },
 };
@@ -22,11 +22,17 @@ pub struct AcpV1 {
     connection: ConnectionTo<Agent>,
     capabilities: Capabilities,
     mcp_caps: McpCapabilities,
+    prompt_caps: PromptCapabilities,
     servers: Vec<McpServer>,
     active: Option<ActiveSession<'static, Agent>>,
 }
 
 impl AcpV1 {
+    /// Input types advertised by this agent during initialization.
+    pub fn prompt_capabilities(&self) -> &PromptCapabilities {
+        &self.prompt_caps
+    }
+
     /// Take the session and its ordered update stream after a successful open.
     /// Opening another session replaces any previous unclaimed stream.
     pub fn take_session(&mut self) -> Option<ActiveSession<'static, Agent>> {
@@ -65,6 +71,7 @@ impl AcpV1 {
             connection,
             active: None,
             mcp_caps: caps.mcp_capabilities,
+            prompt_caps: caps.prompt_capabilities,
             servers: Vec::new(),
             capabilities: Capabilities {
                 resume: caps.session_capabilities.resume.is_some(),

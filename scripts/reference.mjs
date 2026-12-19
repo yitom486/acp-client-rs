@@ -10,6 +10,21 @@ const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
 if (pkg.name !== "@yitom/acp-client" || pkg.version !== "0.4.11") {
   throw new Error("Expected @yitom/acp-client 0.4.11");
 }
+if (process.argv[3] === "--prompts") {
+  const src = pathToFileURL(resolve(root, "src/domain/session/prompt-blocks.ts"));
+  const { buildPromptContentBlocks } = await import(src.href);
+  const blocks = buildPromptContentBlocks("听题", {
+    images: [{ mimeType: "image/png", data: "iVBORw==" }],
+    blocks: [
+      { type: "audio", mimeType: "audio/wav", data: "UklGRg==" },
+      { type: "resource_link", uri: "file:///lesson", name: "课文" },
+      { type: "resource", resource: { uri: "lesson:1", text: "こんにちは" } },
+      { type: "resource", resource: { uri: "lesson:2", blob: "AQI=" } },
+    ],
+  });
+  console.log(JSON.stringify(blocks, null, 2));
+  process.exit(0);
+}
 const source = pathToFileURL(resolve(root, "src/application/session-open.ts"));
 const { restoreOrCreateAcpSession } = await import(source.href);
 const cases = [

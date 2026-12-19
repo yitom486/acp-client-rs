@@ -1,5 +1,5 @@
 use super::{Conversation, ToolEvent, Wire, requests::Requests, string, wire};
-use crate::Error;
+use crate::{Error, prompt::ContentBlock};
 use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
@@ -21,11 +21,29 @@ impl Conversation {
         &mut self,
         text: &str,
         cancel: impl Future<Output = ()>,
+        emit: impl FnMut(&str),
+    ) -> Result<String, Error> {
+        self.prompt_blocks_until(vec![text.to_owned().into()], cancel, emit)
+            .await
+    }
+
+    /// Send one ordered prompt, including text. No extra text is prepended.
+    pub async fn prompt_blocks(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        emit: impl FnMut(&str),
+    ) -> Result<String, Error> {
+        self.prompt_blocks_until(blocks, pending(), emit).await
+    }
+
+    /// As prompt_until, with all input blocks validated before the turn starts.
+    pub async fn prompt_blocks_until(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        cancel: impl Future<Output = ()>,
         mut emit: impl FnMut(&str),
     ) -> Result<String, Error> {
-        if text.trim().is_empty() {
-            return Err(Error::EmptyPrompt);
-        }
+        crate::prompt::validate(&blocks)?;
         let mut cancel = std::pin::pin!(cancel);
         if cancel.as_mut().now_or_never().is_some() {
             return Err(Error::Cancelled);
@@ -35,8 +53,14 @@ impl Conversation {
             return Err(Error::TimedOut);
         }
         let deadline = Instant::now() + limits.turn;
+        let input = tokio::select! {
+            biased;
+            _=&mut cancel=>return Err(Error::Cancelled),
+            result=timeout_at(deadline,self.native_input(blocks))=>result.map_err(|_|Error::TimedOut)??,
+        };
         let thread = &self.opened.id;
-        let mut params = json!({"threadId":thread,"input":[{"type":"text","text":text}]});
+        let mut params = json!({"threadId":thread});
+        params["input"] = input;
         if let Some(mode) = self.config.collaboration_mode {
             let mode = match mode {
                 super::CollaborationMode::Plan => "plan",
@@ -48,6 +72,17 @@ impl Conversation {
             });
         } else if let Some(effort) = &self.config.effort {
             params["effort"] = json!(effort);
+        }
+        let request = self
+            .wire
+            .as_mut()
+            .ok_or(Error::SessionClosed)?
+            .prepare("turn/start", params)?;
+        if cancel.as_mut().now_or_never().is_some() {
+            return Err(Error::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::TimedOut);
         }
         let mut wire = self.wire.take().ok_or(Error::SessionClosed)?;
         let signal = async {
@@ -65,7 +100,7 @@ impl Conversation {
         let mut early = VecDeque::new();
         let mut stop = None;
         let turn = {
-            let start = begin(&mut wire, params, thread, &mut early);
+            let start = begin(&mut wire, request, thread, &mut early);
             tokio::pin!(start);
             tokio::select! {
                 biased;
@@ -148,11 +183,11 @@ impl Conversation {
 
 async fn begin(
     wire: &mut Wire,
-    params: Value,
+    request: wire::Request,
     thread: &str,
     early: &mut VecDeque<Value>,
 ) -> Result<String, Error> {
-    let id = wire.request("turn/start", params).await?;
+    let id = wire.send_request(request).await?;
     let mut budget = wire::MAX_FRAME;
     loop {
         let msg = wire.read().await?;
