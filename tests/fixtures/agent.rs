@@ -49,7 +49,7 @@ fn main() {
         match method {
             "$/cancel_request" if mode == "stall-open" => continue,
             "initialize" if mode == "stall-open" => continue,
-            "initialize" if mode == "life" => respond(
+            "initialize" if mode == "life" || mode == "life-mcp" => respond(
                 id,
                 json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{},"fork":{},"archive":{},"close":{},"delete":{}}}}),
             ),
@@ -75,7 +75,9 @@ fn main() {
             "session/delete" if dir.join("referenced").exists() => send(
                 json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"referenced parent"}}),
             ),
-            "session/close" | "session/archive" | "session/delete" if mode == "life" => {
+            "session/close" | "session/archive" | "session/delete"
+                if mode == "life" || mode == "life-mcp" =>
+            {
                 assert_eq!(params["sessionId"], session);
                 respond(id, json!({}));
             }
@@ -130,7 +132,7 @@ fn main() {
                 );
             }
             "session/new" => {
-                if mode == "recover" {
+                if mode == "recover" || mode == "life-mcp" {
                     assert_eq!(params["mcpServers"][0]["name"], "math");
                 } else if mode != "policy" {
                     assert!(params["mcpServers"].as_array().is_none_or(Vec::is_empty));

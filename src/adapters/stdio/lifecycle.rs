@@ -85,7 +85,8 @@ impl Conversation {
         if self.session_capabilities().fork.is_none() {
             return Err(Error::MethodNotFound);
         }
-        let stream = self.stream.take().ok_or(Error::SessionClosed)?;
+        let route = self.route.take().ok_or(Error::SessionClosed)?;
+        let stream = &route.stream;
         let request = ForkSessionRequest::new(stream.session_id().clone(), &self.cwd)
             .mcp_servers(self.backend.servers.clone());
         let result = timeout(
@@ -100,7 +101,7 @@ impl Conversation {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                self.stream = Some(stream);
+                self.route = Some(route);
                 return Err(error);
             }
         };
@@ -108,7 +109,7 @@ impl Conversation {
         if id.trim().is_empty() || id == self.opened.id {
             return Err(Error::InvalidResponse);
         }
-        self.stream = Some(stream);
+        self.route = Some(route);
         Ok(id)
     }
     /// Ask the provider to release the current session without deleting it.
@@ -133,7 +134,8 @@ impl Conversation {
         if !supported {
             return Err(Error::MethodNotFound);
         }
-        let stream = self.stream.take().ok_or(Error::SessionClosed)?;
+        let route = self.route.take().ok_or(Error::SessionClosed)?;
+        let stream = &route.stream;
         let cx = stream.connection();
         let id = stream.session_id().clone();
         let result = timeout(self.limits.setup, async {
@@ -159,7 +161,7 @@ impl Conversation {
         .map_err(|_| Error::TimedOut)?
         .map_err(classify);
         if sessions::refused(&result) {
-            self.stream = Some(stream);
+            self.route = Some(route);
         }
         result
     }

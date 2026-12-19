@@ -52,10 +52,9 @@ type Stream = ActiveSession<'static, Agent>;
 /// A live session borrowed by the host for the lifetime of a single connection.
 pub struct Conversation {
     opened: OpenedSession,
-    stream: Option<Stream>,
+    route: Option<recovery::Route>,
     backend: AcpV1,
     cwd: std::path::PathBuf,
-    monitors: std::collections::HashMap<String, McpMonitor>,
     host: Host,
     limits: Limits,
 }
@@ -113,10 +112,9 @@ pub async fn with_session<T>(
                 Ok::<_, Error>(Conversation {
                     opened,
                     host,
-                    stream: Some(stream),
+                    route: Some(recovery::Route::new(stream)),
                     backend,
                     cwd: cwd.to_owned(),
-                    monitors: Default::default(),
                     limits,
                 })
             };

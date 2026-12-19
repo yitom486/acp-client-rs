@@ -224,6 +224,8 @@ async fn discovery_is_scoped_and_cancelled_recovery_sends_nothing() {
                 chat.prompt_until("cancel", cancel, |_| {}).await,
                 Err(Error::Cancelled)
             );
+            let _late = monitor.discovered();
+            assert!(!monitor.is_ready());
             assert_eq!(chat.prompt("late", |_| {}).await, Err(Error::SessionClosed));
             Ok(())
         },
@@ -329,4 +331,42 @@ async fn restored_token_totals_require_a_known_baseline() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_late_discovery_cannot_revive_an_ended_session() {
+    for explicit in [true, false] {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path();
+        let opts = stdio::SessionOptions {
+            mcp_servers: vec![math()],
+            ..Default::default()
+        };
+        let (monitor, live) = stdio::with_session(
+            agent(dir, if explicit { "life-mcp" } else { "recover" }),
+            dir,
+            OpenMode::New,
+            opts,
+            async |chat| {
+                let monitor = chat.monitor_mcp("math")?;
+                let live = monitor.discovered();
+                assert!(monitor.is_ready());
+                if explicit {
+                    chat.close().await?;
+                    assert!(!monitor.is_ready());
+                    assert!(matches!(
+                        chat.monitor_mcp("math"),
+                        Err(Error::SessionClosed)
+                    ));
+                }
+                Ok((monitor, live))
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!monitor.is_ready());
+        drop(live);
+        let _late = monitor.discovered();
+        assert!(!monitor.is_ready());
+    }
 }

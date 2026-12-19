@@ -130,7 +130,8 @@ impl Conversation {
         if !accepts(option(self.config_options(), id)?, &value, false) {
             return Err(Error::Configuration);
         }
-        let stream = self.stream.take().ok_or(Error::SessionClosed)?;
+        let route = self.route.take().ok_or(Error::SessionClosed)?;
+        let stream = &route.stream;
         let request = SetSessionConfigOptionRequest::new(
             stream.session_id().clone(),
             id.to_owned(),
@@ -148,7 +149,7 @@ impl Conversation {
             return Err(Error::Configuration);
         }
         self.host.state.selected.insert(id.to_owned());
-        self.stream = Some(stream);
+        self.route = Some(route);
         Ok(())
     }
     /// Most recent live context occupancy (used tokens, capacity).

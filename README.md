@@ -55,7 +55,7 @@ accepted?;
 
 ### 按需启用 MCP 就绪检查
 
-- 标准 ACP 由掌握传输生命周期的宿主调用 `chat.monitor_mcp(server)?`。每条实际连接成功完成 tools/list 后，保存 `monitor.discovered()` 返回的对象，直到该连接断开再释放。已有连接也须按真实发现记录登记。不同会话的监视器不可混用。首次等待不会触发恢复。全部已发现的连接断开后，下一轮严格恢复原会话，重新校验已选配置并等待工具重新发现。宿主无法观察工具连接时，请勿登记虚假的成功信号。
+- 标准 ACP 由掌握传输生命周期的宿主调用 `chat.monitor_mcp(server)?`。每条实际连接成功完成 tools/list 后，保存 `monitor.discovered()` 返回的对象，直到该连接断开再释放。已有连接也须按真实发现记录登记。不同会话的监视器不可混用。会话关闭、退出作用域或恢复中断后，旧监视器的 is_ready() 返回 false，迟到的发现信号无法恢复该会话。首次等待不会触发恢复。全部已发现的连接断开后，下一轮严格恢复原会话，重新校验已选配置并等待工具重新发现。宿主无法观察工具连接时，请勿登记虚假的成功信号。
 - Codex 调用 `chat.require_mcp_tool(server, tool)?` 后，每轮按当前线程检查指定服务和精确工具名。曾经就绪后掉线，客户端至多重建一次原生连接、恢复同 ID 线程并重新检查。认证失败、线程冲突和工具缺失不会被当成就绪。
 - 两种检查都需要显式配置相应服务。可在提问前单独调用 `chat.ensure_mcp().await?`。检查受 setup 时限约束，提问内的检查同时受本轮时限和取消信号约束。恢复不授予权限，也不会自动重放已提交的输入。恢复中断导致连接失效时，宿主须使用原 ID 重连。
 
@@ -172,6 +172,15 @@ cargo test --locked --no-default-features
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --all-features --locked
 cargo doc --no-deps --all-features --locked
+```
+
+[并发测试](tests/concurrent.rs)随全功能测试运行。每个会话使用独立连接。即使两个 Agent 报告相同 ID，也要分别持有会话、权限策略和发现记录。连接池与并发配额由宿主管理。
+
+[本机网络测试](tests/mcp_transport.rs)需单独运行，使用 Node 和官方 MCP SDK 的测试进程。把 `MCP_TEST_SDK` 指向已安装并含依赖的 `@modelcontextprotocol/sdk` 1.32.0 包目录。该目录下应有 `package.json` 和 `dist/esm`。Linux 上已用 Node 26.13.1 验证。测试只监听回环地址，使用临时凭据，不调用模型。Rust 库运行时不依赖这个测试进程。
+
+```sh
+MCP_TEST_SDK="$PWD/node_modules/@modelcontextprotocol/sdk" \
+  cargo test --locked --features stdio --test mcp_transport -- --ignored
 ```
 
 Rust 测试直接读取[已提交的 TS 行为样本](tests/fixtures/session-open.json)。需要重新对照时，向[参考脚本](scripts/reference.mjs)传入已安装依赖的 TS v0.4.11 仓库路径。命令仅输出样本，便于先检查差异。

@@ -79,7 +79,7 @@ impl Conversation {
         let limits = self.limits;
         let deadline = tokio::time::sleep(limits.turn);
         tokio::pin!(deadline);
-        if !self.monitors.is_empty() {
+        if self.route.as_ref().ok_or(Error::SessionClosed)?.monitored() {
             tokio::select! {
               biased;
               _=&mut cancel=>return Err(Error::Cancelled),
@@ -89,7 +89,8 @@ impl Conversation {
         }
         // session/load can queue history before the open response. It must not
         // become the answer to the first prompt on the restored session.
-        let stream = self.stream.as_mut().ok_or(Error::SessionClosed)?;
+        let route = self.route.as_mut().ok_or(Error::SessionClosed)?;
+        let stream = &mut route.stream;
         loop {
             if cancel.as_mut().now_or_never().is_some() {
                 return Err(Error::Cancelled);
@@ -104,16 +105,17 @@ impl Conversation {
                 decode(message.map_err(classify)?, None).await?,
                 Event::Done(_)
             ) {
-                self.stream = None;
+                self.route = None;
                 return Err(Error::SessionClosed);
             }
         }
-        if self.monitors.values().any(|m| !m.is_ready()) {
+        if !route.ready() {
             return Err(Error::McpUnavailable);
         }
         // Only return the stream on a confirmed boundary. A dropped future,
         // timeout without acknowledgement or transport error cannot leak into another turn.
-        let mut stream = self.stream.take().ok_or(Error::SessionClosed)?;
+        let mut route = self.route.take().ok_or(Error::SessionClosed)?;
+        let stream = &mut route.stream;
         stream.send_prompt_blocks(blocks).map_err(classify)?;
         self.host.state.usage = None;
         let mut pending = CancelOnDrop {
@@ -126,7 +128,7 @@ impl Conversation {
                 biased;
                 _ = &mut cancel => break Error::Cancelled,
                 _ = &mut deadline => break Error::TimedOut,
-                event = next(&mut stream, Some(&mut self.host)) => match event {
+                event = next(stream, Some(&mut self.host)) => match event {
                     Ok(event) => event,
                     Err(error) => {
                         pending.session = None;
@@ -145,7 +147,7 @@ impl Conversation {
                 Event::Other => {}
                 Event::Done(reason) => {
                     pending.session = None;
-                    self.stream = Some(stream);
+                    self.route = Some(route);
                     return if reason == StopReason::Cancelled {
                         Err(Error::Cancelled)
                     } else {
@@ -155,8 +157,8 @@ impl Conversation {
             }
         };
         pending.cancel()?;
-        await_cancel(&mut stream, limits.cancel_grace).await?;
-        self.stream = Some(stream);
+        await_cancel(stream, limits.cancel_grace).await?;
+        self.route = Some(route);
         Err(interrupt)
     }
 }
