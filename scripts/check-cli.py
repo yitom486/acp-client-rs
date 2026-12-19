@@ -58,10 +58,14 @@ stream_max_retries = 0
     return env
 
 
-def stream(path, model, ident, text):
+def stream(path, model, ident, text, tool=None):
     if path.endswith("/responses"):
         item = dict(type="message", role="assistant", id="msg_" + ident,
                     content=[dict(type="output_text", text=text)])
+        if tool:
+            item = dict(type="function_call", id="fc_" + ident, call_id="call_" + ident,
+                        name=tool, namespace="mcp__turnforge_memory",
+                        arguments=json.dumps({"query": "fixture"}))
         events = [
             dict(type="response.created", response=dict(id=ident, status="in_progress")),
             dict(type="response.output_item.done", item=item),
@@ -83,6 +87,11 @@ def stream(path, model, ident, text):
         base = dict(id=ident, object="chat.completion.chunk", created=int(time.time()), model=model)
         start = dict(index=0, delta=dict(role="assistant", content=text), finish_reason=None)
         end = dict(index=0, delta={}, finish_reason="stop")
+        if tool:
+            function = dict(name=tool, arguments=json.dumps({"query": "fixture"}))
+            call = dict(index=0, id="call_" + ident, type="function", function=function)
+            start["delta"] = dict(role="assistant", tool_calls=[call])
+            end["finish_reason"] = "tool_calls"
         chunks = [dict(**base, choices=[start]), dict(**base, choices=[end],
                   usage=dict(prompt_tokens=5, completion_tokens=2, total_tokens=7))]
         return "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
@@ -117,6 +126,28 @@ class Model(http.server.BaseHTTPRequestHandler):
         users = [m for m in messages if m.get("role") == "user"]
         keys = re.findall(r"acpcheck-([a-z]+)", json.dumps(users))
         key = keys[-1] if keys else "aux"
+        if key in ("memory", "revoked"):
+            tools = [t.get("function", t).get("name", "") for t in data.get("tools", [])]
+            selected = [name for name in tools if name.endswith("memory_search")]
+            for entry in data.get("tools", []):
+                if entry.get("name") == "mcp__turnforge_memory":
+                    selected.extend(t["name"] for t in entry["tools"] if t["name"] == "memory_search")
+            outputs = [m for m in messages
+                       if m.get("call_id", m.get("tool_call_id")) == "call_" + key
+                       and (m.get("type") == "function_call_output" or m.get("role") == "tool")]
+            if not outputs and key not in self.server.requested:
+                print("memory_search matches", selected, "tool count", len(tools), flush=True)
+                if len(selected) == 1:
+                    self.server.requested.add(key)
+                    return self.reply(stream(path, data["model"], key, "", selected[0]),
+                                      "text/event-stream")
+            payload = str(outputs[0].get("output", outputs[0].get("content"))) if len(outputs) == 1 else ""
+            if "private-input" in payload or "private-output" in payload:
+                return self.send_error(400)
+            self.server.results[key] = ("marker-7391" in payload if key == "memory" else
+                                        "marker-7391" not in payload and "memories" in payload
+                                        and "[]" in payload)
+            print(key, "tool results", len(outputs), "expected data", self.server.results[key], flush=True)
         answers = re.findall(r"ok-([a-z]+)", json.dumps(
             [m for m in messages if m.get("role") == "assistant"]))
         self.server.calls.append((key, keys, answers))
@@ -133,6 +164,47 @@ class Model(http.server.BaseHTTPRequestHandler):
                 if key in ("first", "media") and (self.server.cwd / "release").exists():
                     break
         self.reply(stream(path, data["model"], ident, "ok-" + key), "text/event-stream")
+
+
+def build_mcp(turnforge, fetch):
+    root = Path(__file__).resolve().parents[1]
+    with tempfile.TemporaryDirectory(prefix="acp-mcp-build-") as tmp:
+        manifest = Path(tmp) / "Cargo.toml"
+        manifest.write_text(f"""
+[package]
+name = "acp-mcp-check"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[test]]
+name = "cli_mcp"
+path = {json.dumps(str(root / 'scripts/cli-mcp.rs'))}
+
+[[bin]]
+name = "turnforge-memory"
+path = {json.dumps(str(turnforge / 'src/bin/memory.rs'))}
+
+[dependencies]
+turnforge = {{path = {json.dumps(str(turnforge))}, features = ["mcp-stdio"]}}
+rmcp = {{version = "=3.16.0", default-features = false, features = ["client", "server", "transport-io", "transport-streamable-http-server"]}}
+axum = {{version = "0.8", default-features = false, features = ["tokio", "http1"]}}
+uuid = {{version = "1", features = ["v4"]}}
+tokio = {{version = "1", features = ["rt", "macros", "time", "io-util", "net"]}}
+
+[dev-dependencies]
+acp-client = {{path = {json.dumps(str(root))}, features = ["runtimes"]}}
+serde_json = "1"
+tempfile = "3"
+""")
+        if fetch:
+            subprocess.run(["cargo", "fetch", "--manifest-path", str(manifest)], check=True)
+        result = subprocess.run(["cargo", "test", "--offline", "--manifest-path", str(manifest),
+                                 "--target-dir", str(root / "target/downstream"), "--test",
+                                 "cli_mcp", "--no-run", "--message-format=json-render-diagnostics"],
+                                stdout=subprocess.PIPE, text=True, check=True)
+        return next(item["executable"] for item in map(json.loads, result.stdout.splitlines())
+                    if item.get("executable") and item["target"]["name"] == "cli_mcp")
 
 
 def build():
@@ -153,7 +225,18 @@ def check(driver, runtime, program, case):
         server.stop = threading.Event()
         server.calls = []
         server.ordered = False
+        server.requested = set()
+        server.results = {}
         env = environment(root, runtime, f"http://127.0.0.1:{server.server_port}")
+        if case == "mcp" and runtime == "codex-native":
+            # Select a model advertising namespaced function tools.
+            config = root / "config.toml"
+            config.write_text('model = "gpt-5.4"\n' + config.read_text())
+        if case == "mcp" and runtime == "opencode":
+            # Expose MCP functions directly instead of via OpenCode's execute tool.
+            config = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            config["permission"] = {"execute": "deny"}
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
         env.update(ACP_TEST_PROGRAM=program, ACP_TEST_RUNTIME=runtime)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
@@ -164,6 +247,9 @@ def check(driver, runtime, program, case):
             server.shutdown()
         calls = [c for c in server.calls if c[0] != "aux"]
         print(runtime, case, calls, flush=True)
+        if case == "mcp":
+            return (run.returncode == 0 and server.results == {"memory": True, "revoked": True}
+                    and [c[0] for c in calls] == ["memory", "revoked"])
         if case == "claude_queue":
             return run.returncode == 0 and calls == [
                 ("first", ["first"], []), ("fourth", ["first", "second", "fourth"], ["first"])]
@@ -188,13 +274,20 @@ if __name__ == "__main__":
                                             "opencode", "copilot"])
     parser.add_argument("program", type=Path, help="trusted installed CLI")
     cases = ["restore", "overlap", "media", "abandon"]
-    parser.add_argument("--case", choices=cases + ["claude_queue"])
+    parser.add_argument("--case", choices=cases + ["claude_queue", "mcp"])
+    parser.add_argument("--turnforge", type=Path, help="trusted TurnForge checkout for --case mcp")
+    parser.add_argument("--fetch", action="store_true", help="fetch missing MCP test dependencies")
     args = parser.parse_args()
     if args.runtime == "claude-native":
         cases.append("claude_queue")
     elif args.case == "claude_queue":
         parser.error("claude_queue requires claude-native")
-    binary = build()
+    if args.case == "mcp":
+        if not args.turnforge or args.runtime not in ("codex-native", "opencode", "copilot"):
+            parser.error("mcp requires --turnforge and a supported CLI")
+        binary = build_mcp(args.turnforge.resolve(strict=True), args.fetch)
+    else:
+        binary = build()
     results = [check(binary, args.runtime, str(args.program.absolute()), case)
                for case in ([args.case] if args.case else cases)]
     print(args.runtime, "PASS" if all(results) else "FAIL")

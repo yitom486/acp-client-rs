@@ -1,0 +1,240 @@
+//! Exercise TurnForge's actual MCP server from a native CLI. Temporary data only.
+use acp_client::adapters::{
+    codex,
+    mcp::{McpServer, McpServerHttp, McpServerStdio},
+    runtime::{Launch, NewSessionRequest, PromptRequest, SessionUpdate, lookup},
+    stdio,
+};
+use std::{
+    env,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use turnforge::{
+    Channel, Harness, Key, Start,
+    memory::{SEARCH, SERVER},
+};
+
+// A separate official client verifies the current protocol revision. Its observations
+// must never be used to mark a CLI's independent MCP connection as ready.
+async fn sdk_check(
+    path: &Path,
+    reader: &Key,
+    db: &mut Harness,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use rmcp::{
+        ClientLifecycleMode, ClientServiceExt, ServiceExt,
+        model::{CallToolRequestParams, ProtocolVersion},
+    };
+    let memory = turnforge::mcp::MemoryServer::open(path, reader.clone())?;
+    let (server, client) = tokio::io::duplex(16384);
+    let task =
+        tokio::spawn(async move { memory.serve(server).await.unwrap().waiting().await.unwrap() });
+    let client = ()
+        .serve_with_lifecycle(
+            client,
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
+        .await?;
+    let tools = client.list_all_tools().await?;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, SEARCH);
+    let search = || {
+        CallToolRequestParams::new(SEARCH).with_arguments(
+            serde_json::json!({"query":"fixture"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+    };
+    let records = client
+        .call_tool(search())
+        .await?
+        .structured_content
+        .unwrap();
+    assert_eq!(records["memories"][0]["text"], "fixture note marker-7391");
+    db.set_tool_access(reader, SERVER, SEARCH, false)?;
+    assert!(client.list_all_tools().await?.is_empty());
+    assert!(client.call_tool(search()).await.is_err());
+    client.cancel().await?;
+    task.await?;
+    db.set_tool_access(reader, SERVER, SEARCH, true)?;
+    println!("rmcp 2026-07-28 discover, list, call and grant revocation passed");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "run through check-cli.py --case mcp"]
+async fn mcp() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = env::var("ACP_TEST_RUNTIME")?;
+    let program = env::var("ACP_TEST_PROGRAM")?;
+    let cwd = env::current_dir()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixture.sqlite");
+    let mut db = Harness::open(&path)?;
+    let owner = Key::new("org", "reader", Channel::Main, "desk");
+    let source = Key::new("org", "reader", Channel::Topic, "example");
+    let Start::Ready { ticket, .. } = db.begin(&source, "r", "req", "private-input")? else {
+        panic!("unexpected existing turn")
+    };
+    db.bind(&ticket, "thread")?;
+    db.complete(&ticket, "private-output")?;
+    db.remember(&source, "req", "fixture note marker-7391")?;
+    db.set_memory_access(&owner, &source, true)?;
+    db.set_tool_access(&owner, SERVER, SEARCH, true)?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sdk_check(&path, &owner, &mut db),
+    )
+    .await??;
+    let server = if runtime == "copilot" {
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpService, session::local::LocalSessionManager,
+        };
+        let memory = turnforge::mcp::MemoryServer::open(&path, owner.clone())?;
+        let service = StreamableHttpService::new(
+            move || Ok(memory.clone()),
+            Arc::new(LocalSessionManager::default()),
+            Default::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let route = format!("/{}", uuid::Uuid::new_v4());
+        let url = format!("http://{}{route}", listener.local_addr()?);
+        let app = axum::Router::new().route_service(&route, service);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        McpServer::Http(McpServerHttp::new(SERVER, url))
+    } else {
+        McpServer::Stdio(
+            McpServerStdio::new(SERVER, env!("CARGO_BIN_EXE_turnforge-memory")).args(vec![
+                path.to_str().unwrap().into(),
+                "org".into(),
+                "reader".into(),
+                "main".into(),
+                "desk".into(),
+            ]),
+        )
+    };
+
+    let mut group = Launch::new(lookup(&runtime).unwrap(), Path::new(&program)).sessions(&cwd)?;
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let log = events.clone();
+    group.on_update(move |note| {
+        let kind = match note.update {
+            SessionUpdate::ToolCall(_) => "start",
+            SessionUpdate::ToolCallUpdate(_) => "update",
+            _ => return,
+        };
+        log.lock().unwrap().push((note.session_id, kind));
+    });
+    let reader = owner.clone();
+    let approved = Arc::new(Mutex::new(Vec::new()));
+    let reviewed = approved.clone();
+    let check = move |server: String, tool: String| {
+        let db = path.clone();
+        let key = owner.clone();
+        async move {
+            let allowed = server == SERVER
+                && tool == SEARCH
+                && Harness::open(db)
+                    .unwrap()
+                    .tool_allowed(&key, &server, &tool)
+                    .unwrap();
+            println!("host approval allowed={allowed}");
+            allowed
+        }
+    };
+    group = if runtime == "codex-native" {
+        group.with_codex_config(move || {
+            let check = check.clone();
+            let reviewed = reviewed.clone();
+            codex::Config::default().with_mcp_approval(move |r| {
+                reviewed.lock().unwrap().push(r.thread_id);
+                assert_eq!(r.arguments, Some(serde_json::json!({"query":"fixture"})));
+                check(r.server_name, r.tool_name)
+            })
+        })?
+    } else {
+        let copilot = runtime == "copilot";
+        group.with_acp_services(move || {
+            let check = check.clone();
+            let reviewed = reviewed.clone();
+            let grant = check.clone();
+            let permissions = stdio::Permissions::default()
+                .with_reviewer(move |r| {
+                    // Simulate the human's single-use decision for these two synthetic calls.
+                    // Copilot supplies a display title but no structured server identity.
+                    let reviewed = reviewed.clone();
+                    let grant = grant.clone();
+                    async move {
+                        let p = &r.params;
+                        let call = &p["toolCall"];
+                        if !copilot
+                            || r.is_question()
+                            || !p["securityWarning"].is_null()
+                            || !p["nonAutoApprovable"].is_null()
+                            || !matches!(
+                                call["toolCallId"].as_str(),
+                                Some("call_memory" | "call_revoked")
+                            )
+                            || call["rawInput"] != serde_json::json!({"query":"fixture"})
+                            || call["title"] != SEARCH
+                            || !grant(SERVER.into(), SEARCH.into()).await
+                        {
+                            return None;
+                        }
+                        let once = p["options"]
+                            .as_array()?
+                            .iter()
+                            .find(|o| o["kind"] == "allow_once")?;
+                        reviewed
+                            .lock()
+                            .unwrap()
+                            .push(r.request.session_id.to_string());
+                        Some(once["optionId"].as_str()?.to_owned())
+                    }
+                })
+                .with_mcp_approval(move |r| check(r.server_name, r.tool_name));
+            (
+                stdio::SessionOptions {
+                    permissions,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+        })?
+    };
+    let id = group
+        .new_session(NewSessionRequest::new(&cwd).mcp_servers(vec![server]))
+        .await?
+        .session_id;
+    if runtime == "codex-native" {
+        group.require_mcp_tool(&id, SERVER, SEARCH).await?;
+        group.ensure_mcp(&id).await?;
+    }
+    for key in ["memory", "revoked"] {
+        if key == "revoked" {
+            // Keep the catalog and the CLI alive. The service must check the
+            // source grant on each call, even if the CLI never asks for approval.
+            db.set_memory_access(&reader, &source, false)?;
+        }
+        let (_, run) = group.start_turn(PromptRequest::new(
+            id.clone(),
+            vec![format!("acpcheck-{key}").into()],
+        ))?;
+        let report = run.await?;
+        assert_eq!(
+            report.response.stop_reason,
+            acp_client::adapters::runtime::StopReason::EndTurn
+        );
+    }
+    group.disconnect().await?;
+    if runtime != "opencode" {
+        assert_eq!(*approved.lock().unwrap(), [id.to_string(), id.to_string()]);
+    }
+    let events = events.lock().unwrap();
+    assert!(events.iter().all(|(sid, _)| *sid == id));
+    assert!(events.iter().filter(|(_, k)| *k == "start").count() >= 2);
+    Ok(())
+}
