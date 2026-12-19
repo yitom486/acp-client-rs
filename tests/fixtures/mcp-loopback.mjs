@@ -42,7 +42,7 @@ async function host() {
       if (message.result?.tools) {
         assert.ok(transport.sessionId && !sessions.has(transport.sessionId));
         sessions.add(transport.sessionId);
-        console.log(kind + " listed");
+        console.log(kind + " listed " + JSON.stringify(message.result.tools.map(tool => tool.name)));
       }
     };
     await server.connect(transport);

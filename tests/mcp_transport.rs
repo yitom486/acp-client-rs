@@ -38,14 +38,19 @@ fn options(port: u16, kind: &str) -> SessionOptions {
 
 type Events = Lines<BufReader<ChildStdout>>;
 async fn discover(events: &mut Events, kind: &str, monitor: &McpMonitor) -> McpConnection {
+    eprintln!("waiting for {kind} tools/list");
     let event = events.next_line().await.unwrap().expect("MCP host stopped");
-    assert_eq!(event, format!("{kind} listed"));
-    monitor.discovered()
+    eprintln!("received {kind} discovery");
+    let tools: Vec<&str> =
+        serde_json::from_str(event.strip_prefix(&format!("{kind} listed ")).unwrap()).unwrap();
+    monitor.discovered_tools(&tools).unwrap()
 }
 async fn call(chat: &mut Conversation, input: &str, expected: &str) -> Result<(), Error> {
+    eprintln!("waiting for {expected}");
     let mut text = String::new();
     chat.prompt(input, |s| text.push_str(s)).await?;
     assert_eq!(text, expected);
+    eprintln!("received {expected}");
     Ok(())
 }
 
@@ -83,6 +88,7 @@ async fn exercise() -> Result<(), Error> {
         OpenMode::New,
         options(port, "http"),
         async |http| {
+            http.require_mcp_tool("shared", "echo")?;
             let a = http.monitor_mcp("shared")?;
             let http_live = discover(&mut events, "http", &a).await;
             with_session(
@@ -91,6 +97,7 @@ async fn exercise() -> Result<(), Error> {
                 OpenMode::New,
                 options(port, "sse"),
                 async |sse| {
+                    sse.require_mcp_tool("shared", "echo")?;
                     let b = sse.monitor_mcp("shared")?;
                     let sse_live = discover(&mut events, "sse", &b).await;
                     tokio::try_join!(
@@ -149,6 +156,7 @@ async fn exercise() -> Result<(), Error> {
         },
     )
     .await?;
+    eprintln!("closing MCP host");
     drop(commands);
     assert!(host.wait().await.unwrap().success());
     Ok(())

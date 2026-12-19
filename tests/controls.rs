@@ -457,3 +457,99 @@ async fn changed_legacy_mode_blocks_recovered_prompt() {
     assert!(log.contains("session/load"));
     assert!(!log.contains("session/prompt"));
 }
+
+#[tokio::test]
+async fn acp_requires_one_live_discovery_with_all_exact_tools() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let opts = stdio::SessionOptions {
+        mcp_servers: vec![math()],
+        ..Default::default()
+    };
+    stdio::with_session(
+        agent(dir, "recover"),
+        dir,
+        OpenMode::New,
+        opts,
+        async |chat| {
+            assert_eq!(
+                chat.require_mcp_tool("missing", "add"),
+                Err(Error::InvalidMcp)
+            );
+            assert_eq!(chat.require_mcp_tool("math", "*"), Err(Error::InvalidMcp));
+            let monitor = chat.monitor_mcp("math")?;
+            let legacy = monitor.discovered();
+            chat.require_mcp_tool("math", "add")?;
+            chat.require_mcp_tool("math", "subtract")?;
+            assert!(!monitor.is_ready());
+            assert!(matches!(
+                monitor.discovered_tools(&["add", "add"]),
+                Err(Error::InvalidMcp)
+            ));
+            let mut a = monitor.discovered_tools(&["add"])?;
+            let b = monitor.discovered_tools(&["subtract"])?;
+            assert_eq!(
+                chat.prompt("split", |_| panic!()).await,
+                Err(Error::McpUnavailable)
+            );
+            a.replace_tools(&["add", "subtract"])?;
+            assert!(monitor.is_ready());
+            chat.prompt("allowed", |_| {}).await?;
+            a.replace_tools(&["add"])?;
+            assert!(!monitor.is_ready());
+            assert_eq!(
+                chat.prompt("revoked", |_| panic!()).await,
+                Err(Error::McpUnavailable)
+            );
+            a.replace_tools(&["add", "subtract"])?;
+            assert_eq!(a.replace_tools(&["*"]), Err(Error::InvalidMcp));
+            assert!(!monitor.is_ready());
+            drop((a, b, legacy));
+            let _reconnected = monitor.discovered_tools(&["subtract", "add"])?;
+            chat.prompt("reconnected", |_| {}).await?;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let log = fs::read_to_string(dir.join("events")).unwrap();
+    assert_eq!(log.matches("session/prompt").count(), 2);
+    assert!(!log.contains("session/load"));
+}
+
+#[tokio::test]
+async fn restored_session_can_receive_a_corrected_mcp_inventory() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let opts = stdio::SessionOptions {
+        mcp_servers: vec![math()],
+        ..Default::default()
+    };
+    stdio::with_session(
+        agent(dir, "recover"),
+        dir,
+        OpenMode::New,
+        opts,
+        async |chat| {
+            chat.require_mcp_tool("math", "add")?;
+            let monitor = chat.monitor_mcp("math")?;
+            drop(monitor.discovered_tools(&["add"])?);
+            let rediscover = async {
+                wait_for_load(dir).await;
+                monitor.discovered_tools(&["other"])
+            };
+            let (result, live) = tokio::join!(chat.prompt("blocked", |_| panic!()), rediscover);
+            assert_eq!(result, Err(Error::McpUnavailable));
+            let mut live = live?;
+            live.replace_tools(&["add"])?;
+            assert!(monitor.is_ready());
+            chat.prompt("restored", |_| {}).await?;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let log = fs::read_to_string(dir.join("events")).unwrap();
+    assert_eq!(log.matches("session/load").count(), 1);
+    assert_eq!(log.matches("session/prompt").count(), 1);
+}

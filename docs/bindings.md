@@ -52,6 +52,8 @@
 
 Claude 的[原生分支](runtimes.md#claude-分支)由宿主另开会话并重新指定工具权限。[文件恢复](runtimes.md#claude-文件检查点)单独授权，不能将会话历史回退请求转换成文件写入操作。
 
+使用标准 ACP 的精确工具检查时，宿主从已认证的连接收集所有分页的 `tools/list` 结果，按连接登记 `discovered_tools`。收到列表变化通知时，先用 `replace_tools(&[])` 使旧清单失效，再用重新发现的完整结果替换。不能把不同连接的清单合并。检查只在提交新提示前发生，已发出的调用仍需由服务端在执行时核对权限。
+
 ### Claude 和 Pi 的具体边界
 
 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) 可按 ID 恢复会话。[Pi RPC](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md) 提供 `new_session` 和按文件切换的 `switch_session`。切换当前会话与同时路由多个会话的请求、通知和取消属于不同操作。
