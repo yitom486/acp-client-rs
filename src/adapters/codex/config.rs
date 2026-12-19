@@ -49,6 +49,8 @@ pub enum CollaborationMode {
     Plan,
 }
 
+type DetailSink = Box<dyn Fn(super::TurnDetail<'_>) + Send + Sync>;
+
 /// Trusted process and thread settings. Authentication belongs to the local CLI.
 pub struct Config {
     /// Executable started directly with app-server --listen stdio://.
@@ -77,7 +79,7 @@ pub struct Config {
     pub(super) structured_forms: Option<super::structured::Handler>,
     pub(super) openai_forms: Option<Callback<McpForm, FormAnswer>>,
     pub(super) urls: Option<crate::adapters::elicitation::Handler>,
-    pub(super) details: Option<Box<dyn Fn(super::TurnDetail<'_>) + Send + Sync>>,
+    pub(super) details: Option<DetailSink>,
     pub(super) events: Option<Box<dyn Fn(ToolEvent) + Send + Sync>>,
     trusted: HashSet<(String, String)>,
 }

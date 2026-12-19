@@ -18,6 +18,10 @@ name = "runtime"
 required-features = ["runtimes"]
 
 [[example]]
+name = "turnforge"
+required-features = ["runtimes"]
+
+[[example]]
 name = "sessions"
 required-features = ["runtimes"]
 
