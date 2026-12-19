@@ -491,6 +491,9 @@ async fn legacy_history_is_opt_in_scoped_and_paged_locally() {
             dir,
             OpenMode::RestoreOnly("saved"),
             async |chat| {
+                if mode == "legacy-bare" {
+                    assert_eq!(chat.turns(1)?.next_page().await, Err(Error::Rpc(-32602)));
+                }
                 let mut turns = chat.turns(1)?.with_legacy_fallback();
                 assert_eq!(turns.next_page().await?.unwrap()[0].id, "b");
                 assert_eq!(turns.next_page().await?.unwrap()[0].id, "a");

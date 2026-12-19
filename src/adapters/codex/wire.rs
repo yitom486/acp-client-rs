@@ -150,6 +150,15 @@ impl Wire {
     }
 
     pub async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+        self.rpc_with(method, params, result).await
+    }
+
+    pub(super) async fn rpc_with(
+        &mut self,
+        method: &str,
+        params: Value,
+        decode: fn(Value, u64) -> Result<Value, Error>,
+    ) -> Result<Value, Error> {
         let id = self.request(method, params).await?;
         loop {
             let msg = self.read().await?;
@@ -159,21 +168,7 @@ impl Wire {
                 }
                 continue;
             }
-            // Older servers expose the list method but refuse unpaginated threads.
-            if matches!(method, "thread/items/list" | "thread/turns/list")
-                && msg["id"] == id
-                && msg.get("result").is_none()
-                && matches!(msg["error"]["code"].as_i64(), Some(-32600 | -32602))
-                && msg["error"]["message"].as_str().is_some_and(|message| {
-                    let message = message.to_ascii_lowercase();
-                    message.contains("only supports paginated threads")
-                        || message.contains("unpaginated thread")
-                        || message.contains("legacy thread")
-                })
-            {
-                return Err(Error::MethodNotFound);
-            }
-            return result(msg, id);
+            return decode(msg, id);
         }
     }
 

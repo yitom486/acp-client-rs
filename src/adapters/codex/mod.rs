@@ -128,10 +128,22 @@ impl Conversation {
     }
 
     async fn read_rpc(&mut self, method: &str, params: Value) -> Result<Value, Error> {
+        self.read_rpc_with(method, params, wire::result).await
+    }
+
+    async fn read_rpc_with(
+        &mut self,
+        method: &str,
+        params: Value,
+        decode: fn(Value, u64) -> Result<Value, Error>,
+    ) -> Result<Value, Error> {
         let mut wire = self.wire.take().ok_or(Error::SessionClosed)?;
-        let response = timeout(self.config.limits.setup, wire.rpc(method, params))
-            .await
-            .map_err(|_| Error::TimedOut)?;
+        let response = timeout(
+            self.config.limits.setup,
+            wire.rpc_with(method, params, decode),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)?;
         // A correlated RPC refusal leaves no unread response on the wire.
         if matches!(
             response,

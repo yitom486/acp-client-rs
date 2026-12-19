@@ -165,8 +165,18 @@ impl<'a, T> Pages<'a, T> {
         if self.snapshot.is_some() {
             return self.snapshot_page();
         }
-        let response = match self.chat.read_rpc(self.method, self.params.clone()).await {
-            Err(Error::MethodNotFound) if self.allow_legacy && self.seen.is_empty() => {
+        let fallback = self.allow_legacy && self.seen.is_empty();
+        let decode = if fallback {
+            first_list_result
+        } else {
+            super::wire::result
+        };
+        let response = match self
+            .chat
+            .read_rpc_with(self.method, self.params.clone(), decode)
+            .await
+        {
+            Err(Error::MethodNotFound) if fallback => {
                 let data = self
                     .chat
                     .read_rpc(
@@ -231,6 +241,21 @@ impl<'a, T> Pages<'a, T> {
         }
         self.done = false;
         Ok(Some(page))
+    }
+}
+
+// Some servers implement the method but reject pagination for older threads.
+// Validate the envelope and request ID before interpreting a provider error.
+fn first_list_result(msg: Value, id: u64) -> Result<Value, Error> {
+    let legacy = msg["error"]["message"].as_str().is_some_and(|message| {
+        let message = message.to_ascii_lowercase();
+        message.contains("only supports paginated threads")
+            || message.contains("unpaginated thread")
+            || message.contains("legacy thread")
+    });
+    match super::wire::result(msg, id) {
+        Err(Error::Rpc(-32600 | -32602)) if legacy => Err(Error::MethodNotFound),
+        result => result,
     }
 }
 
