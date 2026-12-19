@@ -6,6 +6,8 @@
 
 原生桌面应用 [ForgeDesk](https://github.com/yitom486/forge-desk) 已独立维护。它使用 [TurnForge](https://github.com/yitom486/turnforge) 管理会话和执行记录，通过本库连接 Codex App Server 和标准 ACP 智能体。桌面构建和下载见 [ForgeDesk Actions](https://github.com/yitom486/forge-desk/actions/workflows/forge-desk.yml)。
 
+TurnForge 集成请先看[能力矩阵与执行契约](docs/turnforge.md)和[双会话示例](examples/turnforge.rs)。统一入口 `start_turn` 支持动态并发、按轮取消、查询发送证据及按区间读取用量。
+
 ## 接入与替换
 
 [宿主、客户端与工具的绑定规范](docs/bindings.md)说明哪些接口属于 ACP 或 MCP，哪些直接依赖本库，以及换客户端时如何核对会话归属和工具授权。AgentPools 和 TurnForge 的核心可以使用其他客户端。ForgeDesk 的接入代码依赖本库，需单独升级。当前统一入口已覆盖八个 CLI 的基础会话操作，实际业务迁移和发布验收见[能力对照](docs/parity.md#下一批验收)。

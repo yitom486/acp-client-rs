@@ -1,0 +1,169 @@
+# TurnForge 接入与能力矩阵
+
+TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统一入口。ForgeDesk 持有 UI 状态，TurnForge 负责逻辑请求 ID、持久化、重试决策及观测，AgentPools 可选地管理进程与租约。库只负责协议和连接内的运行控制。CLI 的安装、登录、版本固定及自身依赖由宿主管理。
+
+## 最小接入
+
+本地联调建议锁定代码提交 `9732b97808834b6e5e3bc1f5e532dfe02cd07526`。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+
+```toml
+[dependencies]
+acp-client = { path = "../acp-client", default-features = false, features = ["runtimes"] }
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+```
+
+提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "9732b97808834b6e5e3bc1f5e532dfe02cd07526"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
+
+[可编译的双会话示例](../examples/turnforge.rs)展示了流式输出、延后提交 B、等待 A/B 各自的结果和清理。下面是一轮的核心调用，假设已在 Tokio 本地执行器中取得 `program: &Path` 和 `cwd: &Path`，两者均为可信绝对路径。
+
+```rust
+use acp_client::adapters::runtime::{lookup, Launch, NewSessionRequest, PromptRequest, Feature};
+
+let mut group = Launch::new(lookup("codex-native").unwrap(), program).sessions(cwd)?;
+group.on_update(|_note| { /* 按 note.session_id 分发，完整示例中提取正文 */ });
+let id = group.new_session(NewSessionRequest::new(cwd)).await?.session_id;
+let _image = group.capabilities(&id)?.get(Feature::Image);
+let (handle, run) = group.start_turn(PromptRequest::new(id.clone(), vec!["你好".into()]))?;
+// 在等待的同时可把 handle.clone() 交给该次请求的控制端。
+let result = run.await;
+let _evidence = handle.snapshot(); // 即使 result 为 Err 也要保存
+let _state = group.session_state(&id);
+let stopped = group.disconnect().await;
+let _report = result?;
+stopped?;
+```
+
+可先运行 `cargo check --locked --features runtimes --example turnforge`。实际运行示例会提交两次提示，可能产生费用。自定义原生 ACP 程序可声明 `static CUSTOM: Runtime = Runtime::standard_acp("my-agent", &["acp"]);` 后传入 `Launch::new(&CUSTOM, program)`。只选择 CLI 原生支持的启动参数。
+
+## 能力判断
+
+✅ 已有接口，🟡 受协议、版本、配置或证据限制，🛠 已计划验证或补齐，⚪ 由上层负责，❌ 当前底层接入方式没有该操作。表中判断针对本库当前绑定，不推断所有 CLI 版本。具体版本和已测范围见[运行时记录](runtimes.md)。
+
+[Feature 与快照](../src/adapters/runtime/capabilities.rs)按三个维度独立回答问题。
+
+| 字段 | 解释 |
+| --- | --- |
+| `implemented: bool` | 客户端对该协议或方言是否有实现。包含协议专用入口。 |
+| `declared: Support` | 对端握手、模型目录或命令目录给出的证据。原生 RPC 没有声明机制时保留 `Unknown`。 |
+| `available: Support` | 本地路由、当前模型、宿主回调和会话状态可判断的可用性。明确缺少前提为 `No`，证据不足为 `Unknown`。即使为 `Yes`，仍受忙碌、鉴权、额度及远端策略限制。 |
+
+启动前用 `Runtime::capabilities()`。连接后用 `Session::capabilities()` 或 `SessionGroup::capabilities(&id)?`。后两者也不会主动发 RPC。先用 `model_ids().await` 填充可用目录。ACP 的图片声明可能只精确到智能体，无法推出每个模型都支持。不要把空目录、未接收目录、显式拒绝合并。旧 `controls()` 用于快捷判断，`agent_capabilities()` 在原生协议上是局部映射。
+
+在配置、命令、Skills、账户、用量变化、切换模型、重连及轮次结束后重新取快照。组内运行中的路由返回开跑时的能力快照，实时进展从句柄和回调读取。没有覆盖每个字段的变更推送。
+
+## 会话、配置与高级操作
+
+以下无前缀的方法默认属于 `Session`。组的同名模型、命令、账户和用量方法首参为 `&id`。协议专用操作可用 `acp_mut()` 后调用连接的 `run`，或 `codex_mut()`。组内通过 `run_acp(&id, async |chat| { … })`、`run_codex` 借用空闲路由。只在独立 Session 上提供的便捷方法无需在 TurnForge 重写。
+
+| 能力 | 状态与调用 | 边界 |
+| --- | --- | --- |
+| 新建、恢复 | ✅ `Launch::open`、组 `new_session` / `resume_session` | 绑定租户、CLI、账号、配置、工作区、连接代次和原生 ID。恢复须有原记录及对应协议支持。 |
+| 加载、列举 | 🟡 组 `load_session`、`list_sessions`、`Launch::list_sessions` | 显式 load 走 ACP，按握手决定。持久化分页列表限 ACP / Codex。`session_ids()` 只列本地绑定。 |
+| 关闭、释放 | 🟡 `close`、组 `close_session`、`release`、`disconnect` | 远端关闭或取消订阅限对应协议。释放本地绑定、终止连接、归档、删除各自独立。 |
+| Fork、指定位置 | 🟡 `fork`、`fork_at`、`fork_before`、`Launch::fork_claude` | ACP 按能力和实时游标。Codex 按持久轮次，at 包含目标，before 排除目标且不能早于首轮。Claude 在新进程分支，见[约束](runtimes.md#claude-分支)。 |
+| Rewind、预览 | 🟡 `rewind_target(n)`、`rewind(id)` | Codex 预览只读，执行前复核，删除目标及之后的轮次。ACP 依赖活动游标。均不回滚外部副作用。 |
+| 文件检查点 | 🟡 Claude `file_checkpoint`、`preview_file_rewind`、`rewind_files` | [显式启用](runtimes.md#claude-文件检查点)，先 dry run，再单独确认写入。 |
+| 压缩 | 🟡 `compact`、`compact_with_instructions` | Pi / Codex 专用操作，Claude、OpenCode、Antigravity 依赖命令。自定义指令限 Pi 和有该命令的 Claude。 |
+| 归档、取消归档、删除 | 🟡 `archive`、`Launch::unarchive_session`、`delete` | ACP / Codex 按支持执行，宿主授权，结果不明先查询。 |
+| 原生历史与分页 | 🟡 Codex `Conversation::turns` / `items` | 可按 thread / turn 核对持久记录。旧版读取回退用 `with_legacy_fallback` 显式开启。ACP load 的重放范围由对端决定。 |
+| 当前模型与切换 | ✅ 快照 `model` / `model_choices`，`model_ids`、`select_model` | Pi 用 provider/model，Codex 使用默认推理强度，ACP 需唯一模型配置项。 |
+| 推理等级 | 🟡 `thinking` / `thinking_choices`、`set_thinking` | Claude 为十进制 token 预算，Pi 用等级，Codex 依模型目录，ACP 按 ThoughtLevel。没有目录时不编造候选。 |
+| 模式、配置 | 🟡 `mode` / `mode_choices` / `config`，ACP `set_mode`、`set_config_option` | 原生模式和沙箱走各自配置，不冒充 ACP 动态选项。 |
+| Slash Commands | 🟡 `command_names`、`Session::wait_for_command_names` | 等待首份目录仅用于 ACP。Claude / Pi 走原生目录。Codex Skills 不等于命令。 |
+| 有序多模态 | 🟡 `PromptRequest::new(id, blocks)` | 原顺序校验。ACP 按声明接受图片、音频、嵌入资源和资源链接。Codex 图片、音频核实模型。Claude 文本与图片，Pi 要求非空文本在图片前。 |
+| 任意本地文件路径 | ❌ `Feature::File` | 不自动读取、上传或重排文件。宿主授权后按模型能力构造资源或媒体块。 |
+| MCP、发现及撤销 | 🟡 SDK 请求中的 MCP 配置、`require_mcp_tool`、`ensure_mcp`、`McpMonitor::discovered_tools` / `revoke` | ACP 的 monitor_mcp 由宿主登记已认证传输发现的工具并持有 McpConnection，Codex 走原生检查。按[绑定规范](bindings.md)验证，不能从握手推断某个工具就绪。 |
+| Skills | 🟡 Codex `Conversation::skills(force_reload)`、`SessionEvent::SkillsChanged` | 当前工作区目录摘要，保留启用状态及错误数量。 |
+| 公开的后台活动 | 🟡 `subscribe`、`children` | 保留最近活跃的 256 个子 ID。没有通用后台任务控制、完整历史或自动接管。 |
+| 原生 Code Mode、PTC | ❌ `Feature::CodeMode` / `Ptc` | 当前绑定没有可验证的调用入口。⚪ 可选 Code Mode 和调度由上层负责。 |
+
+## 动态并发与统一轮次
+
+| 需求 | 状态与调用 | 约束 |
+| --- | --- | --- |
+| 动态增加 B、查询 C | ✅ [SessionGroup::start_turn](../src/adapters/runtime/dynamic.rs)、`session_state(&id)` | 返回 `(TurnHandle, TurnFuture<'static>)`，可继续使用组。状态为 Ready / Busy / Invalid / Missing，本地 Ready 不保证进程可达。 |
+| 单会话、隔离 | ✅ `Session::start_turn` | 同样返回句柄，future 借用 Session 至结束。需要独立身份、沙箱、故障域或单独生命周期时优先使用。 |
+| 取消 B、追加 A | ✅ [TurnHandle](../src/adapters/runtime/execution.rs) 的 `cancel()`、`steer` / `steer_blocks` | 每次调用独立通道，可克隆。取消返回值只表示本地发信。支持追加的旧句柄结束后报 SessionClosed，其他协议报 MethodNotFound。 |
+| 释放与复用 | ✅ 组 `release(&id).await`，最后 `disconnect().await` | 同一 ID 忙时提交、修改或释放返回 SessionAlreadyOpen。先取消并等待该轮结束，再释放。不要丢弃运行中的 future 来表示取消。 |
+| 连接失效 | 🟡 `session_state`、`handle.snapshot()` | 共享 ACP / Codex 进程故障可能影响整组。Claude / Pi 各会话独立进程。单轮失败仍应分别等待其他轮次。 |
+| 固定批次及旧接口 | ✅ `prompt_many`、`prompt`、`prompt_until`、`prompt_blocks_until`、`prompt_steerable`、`prompt_acp` | 仍可使用。批次持有组的可变借用。按会话 ID 的旧 `cancellation()` 不携带轮次代次，不能用于迟到的 UI 请求。 |
+
+**执行器约定**　`start_turn` 同步保留目标，调用方必须持续轮询 future 才会发送和推进协议。它是本地 future，适合 Tokio `LocalSet` + `spawn_local`、`join!` 或本地 `FuturesUnordered`。不要用要求 Send 的 `tokio::spawn` 直接启动。等待 steer 回执时仍要驱动原轮次。避免 `try_join!` 在第一项出错时丢弃其他请求。共享进程应限定在同一信任范围、工作区和握手配置内，不跨租户按字符串 ID 合并。相同原生 ID 在不同组用不同句柄和回调上下文。
+
+## 忙碌时的处理
+
+下表的结论针对相同会话。所有入口都拒绝在活动轮上再调用一次 `start_turn`。⚪ 需要独立下一轮时，TurnForge 等上一轮终态后再决定是否提交，结果未知时暂停。不同会话可以并行。
+
+| 智能体 | 本轮追加 | 原生下一轮及客户端边界 |
+| --- | --- | --- |
+| Codex | ✅ `turn/steer`，多模态起始可组合追加，校验当前 turn。纯文本起始而将要追加媒体时先查 `input_modalities()` | 🟡 实验性待执行项查询和删除，未暴露新建排队请求。参见 [App Server](https://developers.openai.com/codex/app-server/)。 |
+| Claude Code | ❌ | 🟡 [2.1.346 已有回环验证](runtimes.md#排队和轮中追加)观察到 queued、用户消息 ID 和先后两个结果。没有验证按 ID 查撤、开始回执与最终结果的一一关联。 |
+| Pi | ✅ 多模态起始与 `steer` 可组合，文本在图片之前 | 🟡 [原生命令](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc-commands.md)区分 steer 和 follow_up，clear_queue 作用于队列。[生命周期事件](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc.md)不足以按每条 follow_up 独立结算。普通 prompt 意外收到 queued 时记录证据并停止，禁止重发。 |
+| OpenCode | ❌ | ⚪ 原生 ACP 入口未暴露独立队列，宿主排队 |
+| Copilot | ❌ | ⚪ 原生 ACP 入口未暴露独立队列，宿主排队 |
+| Cursor | ❌ | ⚪ 提问方言没有提供独立队列，宿主排队 |
+| Antigravity | ❌ | ⚪ 走 CLI 原生 ACP，宿主排队 |
+| DeepSeek | ❌ | ⚪ 原生 ACP 入口未暴露独立队列，宿主排队 |
+| 自定义 ACP | ❌ | ⚪ 标准 v1 入口未绑定未知私有扩展，宿主排队 |
+
+`Feature::NativeQueue` 要求独立追踪下一轮，目前所有绑定的 implemented 均为 false。Codex 0.178.0 实验 schema 有 add / list / update / reorder / delete / start。在隔离探测中 add 返回 ID，紧接着 list 为空、delete 为 false，不能证明已经执行或执行完毕。仅在建连前显式设置 `codex::Config::experimental_queue = true` 后，通过空闲 `Conversation::queue_page(cursor, limit)` 获取条目 ID 和可选 client_message_id，`cancel_queued(id)` 只在确认删除时返回 true。不能据此取消正在执行的轮次。🛠 后续验证重点是跨版本按 ID 关联入队、开始、撤回和终态的契约，未满足前不对外承诺独立队列。
+
+## Durable 判断依据
+
+使用 `TurnReport { response, execution, usage }`，最终停止原因取 `response.stop_reason`。在错误路径仍读取 `handle.snapshot()`。可用 `changed().await` 等待最新值，中间快照会合并。以下证据只涵盖初始提示，不涵盖打开会话、探测、工具和追加请求。
+
+| 证据 | 应如何处理 |
+| --- | --- |
+| ✅ 同步 `start_turn` 返回错误，或终态 `Outcome::NotSent` | 本次提示未提交。例如请求验证不通过、发送前取消或尚未轮询就丢弃。运行中的 Delivery::NotSent 随时可能改变。 |
+| 🟡 `Delivery::Attempted` / `Submitted` / `Written` | 分别是开始尝试写、已交 SDK 但看不到管道刷新、原生写入完成。都可能产生副作用，均不能单独证明引擎接受。 |
+| 🟡 `accepted` / `queued` / `running` | 独立的正向证据，分别表示原生接受、明确入队、观察到执行活动。false 可能只是未观察到。 |
+| ✅ `Outcome::Rejected` / `Failed` / `Completed` | 分别表示收到相关拒绝、明确失败、完成。拒绝仅用于能关联的初始请求拒绝。失败、完成和中断均可能已执行工具。 |
+| ✅ `Error::Cancelled` / `Outcome::Cancelled` | 先排除发送前取消。[ACP 取消](https://agentclientprotocol.com/protocol/prompt-turn)等待最终 cancelled。原生中断需控制确认和对应停止事件。Claude / Pi 发送后中断需重新建连。 |
+| 🟡 `Error::CancelUnconfirmed` | 不能证明取消成功。Codex 正常完成先到时可能同时保留 Outcome::Completed，以终态证据对账。旧 prompt_acp 会将明确取消转换为 StopReason::Cancelled。 |
+| 🟡 `Outcome::Unknown` 或 `CancelUnconfirmed` | 写后失联、超时、协议异常、运行中丢弃等均可能留下副作用。冻结自动重试，核对历史或请用户决定。仅凭一个 Error 变体不能推断未发送。 |
+
+`Execution` 暴露 session_id、可选 request_id、turn_id 和最近的 message_id。RPC ID 只在对应连接有效，不能充当幂等键。❌ 无通用按请求 ID 查询执行结果的接口。Codex 可按线程和轮次读历史，未找到记录也不能证明未执行。恢复原会话使用 `OpenMode::RestoreOnly(id)` 或明确指定组的 resume / load，校验原 ID 和工作区，失败即停。不要用 RestoreOrCreate 处理不确定轮次。恢复连接不续接已丢失的原请求，也不自动重新提交。
+
+⚪ TurnForge 在轮询前记下逻辑请求，分别持久化证据和最终结果。若宿主进程在写入和记账之间崩溃，仍按未知处理。
+
+## 可靠交付和交互
+
+| 数据 | 接口与可靠性 |
+| --- | --- |
+| ✅ 正文和结构化更新 | 提交前注册 `on_update`，在同步回调中按 SessionNotification.session_id 接收 AgentMessageChunk、可用的工具、计划和配置更新。不经过可丢失的广播。回调须快速接收并自行保存，断线后没有通用补发，最终结果不含完整正文。 |
+| ✅ 最终结果、错误、中断 | 等待每个 `TurnFuture`，配合 `TurnHandle::snapshot`。没有持久回执，丢弃 future 不保证远端中断。 |
+| 🟡 工具与命令 | ACP `Conversation::on_tool_event`，Codex `Config::with_tool_events` 保留可用的 item / tool ID、线程、轮次、名称、状态、进度、输出和补丁计数。失败看终态 status，退出码仅在收到对应 ShellExit 时可用。通用事件不保证原始参数或完整输出。 |
+| 🟡 思考摘要、原生 Diff、交互 ID | Codex `Config::with_turn_details` 只交付匹配的 thread / turn，`Detail::Summary` 是公开摘要增量，`Diff` 是整轮替换快照，`Interaction` 保留匹配的原始 RPC ID。不要将补丁、正文和交互内容写入通用日志。 |
+| 🟡 进度、重试、子任务、配置、用量 | `subscribe()` 或组 `subscribe(&id)` 的 [SessionEvent](../src/adapters/events.rs) 广播容量为 64，慢读者可收到 Lagged。用 children、capabilities、usage_snapshot、账户和目录查询刷新当前状态。无法由快照重建全部增量、工具输出或重试顺序。 |
+| ✅ 审批和输入 | 专用回调直接等待宿主决定。每个请求使用独立的一次性应答通道，绑定租约、连接代次、会话、轮次和可选原生交互 ID。UI 在应答接收端关闭后丢弃迟到结果，不能交给下一次请求。 |
+
+在组首次打开前通过 `with_acp_services`、`with_codex_config`、`with_native_tools` 工厂为每个会话创建独立回调。工厂本身不接收远端 ID，可在创建时捕获独立的宿主标识，再关联打开结果。共享连接无法归属到会话的扩展不应跨会话路由，改用独立 Session。原生 ID 未提供时保持空缺。
+
+| 入口 | 审批、授权和取消边界 |
+| --- | --- |
+| 🟡 ACP | `Permissions::with_reviewer` 和 `PermissionMode::Session` 在当前连接内按输入与选项记忆。空闲时 `set_permissions` 更换策略、清除记忆。可用 `FormHandler::new`，Cursor 有 `ClientServices::cursor_questions` / `cursor_plan`。中断待审请求后不采用迟到结果。 |
+| 🟡 Codex | `Config::with_reviewer`、`with_user_input`、`with_mcp_form`、`with_openai_form`、`with_structured_form`、`with_mcp_url`。在 Config 设置 sandbox，空闲时用 `Conversation::set_approval_policy` 切换审批策略。serverRequest/resolved、轮次结束或取消会废弃未决应答。 |
+| 🟡 Claude | `NativeTools::new` / `with_claude_reviewer` 只审 CLI 发来的 can_use_tool，不更改参数。control_cancel_request、终态或取消后不再发送迟到回答。CLI 可能自行决定工具是否放行。 |
+| ❌ Pi 逐次审批 | 仅预先允许工具清单，无统一逐次审批、结构化提问或沙箱保证。 |
+| ⚪ 跨连接授权与撤销 | 宿主持有授权记录，ACP / Codex 可用 `with_mcp_approval` 在调用时重查。对已授予远端的权限不能假定本地撤销能追溯生效，必要时撤销服务端凭据、断开并重建。 |
+
+## 用量与额度
+
+以 [Cargo.lock](../Cargo.lock) 中 SDK 5.9.0 和 schema 1.25.0 为准。核对 schema 的 `src/v1/agent.rs` 可见 `PromptResponse.usage` 的字段说明指本轮，`Usage` 的计数说明却指跨轮累计。`src/v1/client.rs` 的 UsageUpdate 描述上下文占用及累计费用。**禁止直接累加 PromptResponse.usage**。统一读取 `TurnReport.usage`、`Session::usage_snapshot()` 或空闲组的 `usage_snapshot(&id)?`。
+
+| 来源 | 统计区间和限制 |
+| --- | --- |
+| 🟡 标准 ACP | 原始计数保留在 `unscoped`，不推算差额。UsageUpdate 的 used、size 映射为 `context`，`context_limit` 单列，`session_cost` 保留原金额和货币或 credits。 |
+| 🟡 Codex | `session` 为累计量，`last_call` 为最近一次模型调用。`turn` 只在有可靠起点和完整单调计数时取差。恢复或回退后缺基线时保持 None。上下文窗口只填上限，不能把最近调用量当作实际占用。 |
+| 🟡 Claude | 结果 usage 按轮读取。原始输入不含缓存读写，归一化输入将其计入一次。`total_cost_usd` 放入 `unscoped_cost`，不推断其区间。 |
+| 🟡 Pi | 仅在各助手步骤计数完整且没有溢出时汇总本轮。没有可靠实付金额则留空。 |
+| 🟡 账户 | `auth_status(AuthStatusRequest::new())`、`quota_status(QuotaStatusRequest::new())`，组按 id 查询。ACP 看握手，Codex 走原生映射。AccountChanged / RateLimitsChanged 后刷新。额度与限流不能当作调用成本。 |
+
+使用 SDK 的 input_tokens、output_tokens、total_tokens、cached_read_tokens、cached_write_tokens、thought_tokens。Codex 的 reasoning_output_tokens 对应 thought_tokens。缓存和思考均为分项，不再加进总量。缺项不补估计值。⚪ TurnForge 只将有明确单轮口径的数据计入轮次，累计快照按同一会话覆盖，区间不明的快照单列。
+
+## 回归入口
+
+- [组并发和隔离](../tests/runtime_group.rs)覆盖动态插入、同名线程、忙碌拒绝、旧句柄、释放和失联。
+- [运行时测试](../tests/runtimes.rs)、[严格恢复](../tests/session_contract.rs)、[Codex 交互](../tests/codex/interactions.rs)覆盖协议映射、取消、迟到回答及不可重放边界。
+- [真实 Codex 发现测试](../tests/codex_discovery.rs)需显式指定 CODEX_TEST_CLI。常规回归主要用协议测试进程，不能证明所有本机账号、模型及版本均可用。
+- 可用 `python3 scripts/check-downstream.py ../turnforge` 运行下游契约测试。不会自动把 TurnForge 的业务逻辑迁到新接口。

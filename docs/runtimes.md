@@ -45,6 +45,8 @@ async fn ask(id: &str, program: &Path, cwd: &Path) -> Result<String, Error> {
 
 ## 统一的多会话接口
 
+桌面应用可用 `SessionGroup::start_turn` 动态启动不同会话，保留每次调用的 `TurnHandle`，并在本地执行器持续驱动对应 future。单会话有同名接口。先查阅[能力矩阵与执行契约](turnforge.md)和[双会话示例](../examples/turnforge.rs)。
+
 新调用方使用 [runtime::SessionGroup](../src/adapters/runtime/group.rs)。启用 `runtimes` 后，可直接从 `adapters::runtime` 导入 [ACP v1 SDK 类型](https://docs.rs/agent-client-protocol/5.9.0/agent_client_protocol/v1/schema/)。一个组绑定同一个 CLI、账户和工作区。`Launch::sessions` 只校验路径和创建句柄，首次打开会话时才启动常驻进程。运行[双会话示例](../examples/sessions.rs)可验证新建和释放，不会提交模型提示。
 
 ```rust
@@ -85,8 +87,8 @@ async fn compare(agent: &'static Runtime, exe: &Path, cwd: &Path) -> Result<(), 
 - `agent_capabilities()` 对 ACP 返回原始握手能力，首次握手前返回 `None`。原生协议只映射可确认的能力。具体模型仍可能限制输入类型。选择恢复方式时分别检查 `session_capabilities.resume` 和 `load_session`。两种恢复都不会自行替换成新会话。
 - `Launch::unarchive_session(cwd, UnarchiveSessionRequest::new(id))` 在独立连接上分页查找指定工作区内的归档记录，匹配后才取消归档，不新建或恢复会话。标准 ACP 需要声明列表和归档能力，保留请求和响应的 `_meta`。Codex 拒绝请求元数据，校验返回的线程 ID 和工作目录。超时、断线或回执不符时先重新查询实际结果。显式授权仍由宿主负责。
 - `session_ids()` 列出本地绑定的会话。`list_sessions(ListSessionsRequest::new())` 分页查询工作区内持久化会话。已打开组会复用连接，首次打开前使用临时连接。Codex 支持分别列出活跃或已归档的记录。
-- `prompt_many` 是本库的并发方法。每个元素仍是一次独立的 `session/prompt`，不增加协议方法。传入固定长度数组，结果按输入顺序返回。重复 ID、未知目标或请求格式错误会在发送前拒绝。连接故障可能影响整组，单轮错误保留在相应结果中。
-- 先取得 `let cancel = group.cancellation();`，在另一个任务或通知回调中调用 `cancel.cancel(CancelNotification::new(id))?`。返回 `true` 表示信号已送达，仍需等待对应的 `PromptResponse`。没有正在运行的轮次时返回 `false`。Claude 和 Pi 中断后要释放原进程再严格恢复。
+- `prompt_many` 适合固定批次。每个元素仍是一次独立的 `session/prompt`，不增加协议方法。传入固定长度数组，结果按输入顺序返回。重复 ID、未知目标或请求格式错误会在发送前拒绝。连接故障可能影响整组，单轮错误保留在相应结果中。
+- 对于旧的 prompt 和 prompt_many，先取得 `let cancel = group.cancellation();`，在另一个任务或通知回调中调用 `cancel.cancel(CancelNotification::new(id))?`。返回 `true` 表示信号已送达，仍需等待对应的 `PromptResponse`。没有正在运行的轮次时返回 `false`。Claude 和 Pi 中断后要释放原进程再严格恢复。
 - `on_update` 统一接收 SDK 流式通知。`subscribe(&id)` 只观察单个会话的活动，`children(&id)` 查询已观察到的子智能体。共享组通过 `disconnect` 统一清理，不自动归档、删除或重发。
 - 需要审批和工具配置时，在首次打开前使用 `with_acp_services`、`with_codex_config` 或 `with_native_tools` 创建每个会话自己的回调。MCP 描述只通过 SDK 请求传入，不能同时放入宿主配置。额外目录、系统提示与初始配置项依赖 ACP 握手。原生协议拒绝无法映射的字段。
 - ACP 的打开、列表、关闭和正常提问响应保留可用的 `_meta`。当前 SDK 的有序提问入口只接收内容块。提问和取消的请求级 `_meta` 会返回配置错误。原生协议也拒绝无法传递的请求元数据。
@@ -161,7 +163,7 @@ println!("{:?}", reply.stop_reason);
 | 直连协议 | 一轮消息的完成条件 | 专用操作与限制 |
 | --- | --- | --- |
 | ACP v1 | `session/prompt` 回执 | 能力由握手与后续更新共同决定。可选功能包括配额、提供商、会话选项、游标和回退。部分功能仍处于官方实验阶段 |
-| Codex App Server | 当前线程和轮次对应的 `turn/completed` | `turn/plan/updated` 转成 ACP 计划，默认优先级为中。支持轮中追加、压缩和历史查询。保留原生轮次 ID 时用 `prompt` |
+| Codex App Server | 当前线程和轮次对应的 `turn/completed` | `turn/plan/updated` 转成 ACP 计划，默认优先级为中。支持轮中追加、压缩和历史查询。原生轮次 ID 见 `start_turn` 的 `execution.turn_id` 或旧 `prompt` 结果 |
 | Claude Code | 当前会话的顶层 `result` | 优先采用流式文本，缺少增量时使用完整消息。限长、拒答和达到轮次上限分别映射。忽略子任务正文 |
 | Pi RPC | `prompt` 被接受且收到 `agent_settled`，或命令已由 CLI 处理 | `agent_end` 可能早于重试。支持 `steer`、`compact` 和思考等级，按请求 ID 关联回执 |
 

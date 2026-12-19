@@ -49,7 +49,9 @@ flowchart TD
 
 [统一入口](../src/adapters/runtime/group.rs)使用官方 SDK 的请求、响应、通知与能力结构。标准 ACP 保留协商结果。Codex、Claude 和 Pi 在 crate 内将各自的协议转换为相同的类型。组绑定一个可执行程序和工作区，标准 ACP 和 Codex 复用现有传输，Claude 和 Pi 由组持有独立进程。
 
-[并发提问](../src/adapters/runtime/group_turns.rs)先校验目标，再按会话分别构造提问和取消信号。不同 ID 可以并发执行，输出携带真实会话 ID，结果按输入顺序返回。取消句柄只在本组当前轮次内有效，轮次结束或任务被丢弃后清理登记。批量调度、进程回收与子智能体快照属于本地接口。
+[动态运行](../src/adapters/runtime/dynamic.rs)用 `SessionGroup::start_turn` 临时移出一个会话，归还时由下一次可变访问收回。每轮有独立的控制通道和执行快照。调用者驱动本地 future，组内同一 ACP 或 Codex 进程共用连接驱动器。若运行时丢弃 future，已尝试发送且无终态的请求保留为未知，连接也可能失效。详见[执行契约](turnforge.md)。
+
+[固定批次并发提问](../src/adapters/runtime/group_turns.rs)先校验目标，再按会话分别构造提问和取消信号。不同 ID 可以并发执行，输出携带真实会话 ID，结果按输入顺序返回。取消句柄只在本组当前轮次内有效，轮次结束或任务被丢弃后清理登记。批量调度、进程回收与子智能体快照属于本地接口。
 
 ### 共享 ACP 进程
 
