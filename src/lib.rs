@@ -1,5 +1,4 @@
-//! Agent client session setup. The host owns the connection and its deadline.
-//! See the in-process example for a complete ACP v1 exchange.
+//! ACP session setup on host connections and supervised text turns with the `stdio` feature.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 

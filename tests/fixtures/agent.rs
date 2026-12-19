@@ -1,0 +1,126 @@
+//! Scripted ACP peer for integration tests only. Does not contact a provider.
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, Write},
+    path::PathBuf,
+};
+
+fn send(message: Value) {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{message}").unwrap();
+    out.flush().unwrap();
+}
+fn respond(id: &Value, result: Value) {
+    send(json!({"jsonrpc":"2.0","id":id,"result":result}));
+}
+fn chunk(session: &str, kind: &str, text: &str) {
+    send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+        "sessionId":session,"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}
+    }}));
+}
+fn main() {
+    let dir = PathBuf::from(std::env::args_os().nth(1).unwrap());
+    let mode = std::env::args().nth(2).unwrap();
+    let lock = File::create(dir.join("alive")).unwrap();
+    lock.try_lock().unwrap();
+    let mut log = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join("events"))
+        .unwrap();
+    let mut pending = None;
+    let session = "fixture-1";
+    for line in io::stdin().lock().lines() {
+        let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let id = &msg["id"];
+        let params = &msg["params"];
+        let method = msg["method"].as_str().unwrap_or("answer");
+        writeln!(log, "{method}").unwrap();
+        match method {
+            "$/cancel_request" if mode == "stall-open" => continue,
+            "initialize" if mode == "stall-open" => continue,
+            "initialize" => respond(
+                id,
+                json!({"protocolVersion":1,"agentCapabilities":{"loadSession":true}}),
+            ),
+            "session/new" => {
+                assert!(params["mcpServers"].as_array().is_none_or(Vec::is_empty));
+                fs::write(dir.join("session"), session).unwrap();
+                respond(id, json!({"sessionId":session}));
+            }
+            "session/load" => {
+                if params["sessionId"] != session || !dir.join("session").exists() {
+                    send(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32002,"message":"unknown session"}}),
+                    );
+                    continue;
+                }
+                chunk(session, "agent_message_chunk", "old history");
+                respond(id, json!({}));
+            }
+            "session/prompt" => {
+                assert_eq!(params["sessionId"], session);
+                assert!(pending.is_none());
+                let text = params["prompt"][0]["text"].as_str().unwrap();
+                match text {
+                    "disconnect" => {
+                        chunk(session, "agent_message_chunk", "partial");
+                        eprintln!("private child diagnostic");
+                        std::process::exit(17);
+                    }
+                    "hold" | "too big" => {
+                        pending = Some(id.clone());
+                        chunk(
+                            session,
+                            "agent_message_chunk",
+                            if text == "hold" { "ready" } else { "你好" },
+                        );
+                    }
+                    "permission" => {
+                        pending = Some(id.clone());
+                        send(
+                            json!({"jsonrpc":"2.0","id":"allow","method":"session/request_permission","params":{
+                                "sessionId":session, "toolCall":{"toolCallId":"a","title":"test"},
+                                "options":[{"optionId":"yes","name":"Permit","kind":"allow_once"}]
+                            }}),
+                        );
+                    }
+                    "refuse" => respond(id, json!({"stopReason":"refusal"})),
+                    _ => {
+                        chunk("different", "agent_message_chunk", "not for you");
+                        chunk(session, "agent_thought_chunk", "private");
+                        chunk(session, "agent_message_chunk", "你好");
+                        chunk(session, "agent_message_chunk", text);
+                        respond(id, json!({"stopReason":"end_turn"}));
+                    }
+                }
+            }
+            "session/cancel" => {
+                assert_eq!(params["sessionId"], session);
+                if mode == "ignore" {
+                    continue;
+                }
+                chunk(session, "agent_message_chunk", "late");
+                let prompt = pending.take().unwrap();
+                match mode.as_str() {
+                    "rpc-cancel" => send(
+                        json!({"jsonrpc":"2.0","id":prompt,"error":{"code":-32800,"message":"cancelled"}}),
+                    ),
+                    "finished" => respond(&prompt, json!({"stopReason":"end_turn"})),
+                    _ => respond(&prompt, json!({"stopReason":"cancelled"})),
+                }
+            }
+            "answer" => {
+                assert_eq!(id, "allow");
+                assert_eq!(msg["result"]["outcome"]["outcome"], "cancelled");
+                respond(&pending.take().unwrap(), json!({"stopReason":"refusal"}));
+            }
+            other => panic!("unexpected {other}"),
+        }
+    }
+    writeln!(log, "eof").unwrap();
+    if mode == "linger" {
+        std::thread::sleep(std::time::Duration::from_secs(15));
+    }
+}

@@ -1,10 +1,7 @@
 use agent_client_protocol::{
     Agent, ErrorCode,
     schema::ProtocolVersion,
-    v1::{
-        ConnectionTo,
-        schema::{InitializeRequest, LoadSessionRequest, NewSessionRequest, ResumeSessionRequest},
-    },
+    v1::{ActiveSession, ConnectionTo, schema::InitializeRequest},
 };
 use std::path::Path;
 
@@ -18,9 +15,16 @@ use crate::{
 pub struct AcpV1 {
     connection: ConnectionTo<Agent>,
     capabilities: Capabilities,
+    active: Option<ActiveSession<'static, Agent>>,
 }
 
 impl AcpV1 {
+    /// Take the session and its ordered update stream after a successful open.
+    /// Opening another session replaces any previous unclaimed stream.
+    pub fn take_session(&mut self) -> Option<ActiveSession<'static, Agent>> {
+        self.active.take()
+    }
+
     /// Initialize a fresh connection once. No host file or terminal access is advertised.
     pub async fn initialize(connection: ConnectionTo<Agent>) -> Result<Self, Error> {
         let reply = connection
@@ -34,6 +38,7 @@ impl AcpV1 {
         let caps = reply.agent_capabilities;
         Ok(Self {
             connection,
+            active: None,
             capabilities: Capabilities {
                 resume: caps.session_capabilities.resume.is_some(),
                 load: caps.load_session,
@@ -48,39 +53,43 @@ impl SessionBackend for AcpV1 {
     }
 
     async fn execute(&mut self, cwd: &Path, request: Request<'_>) -> Result<String, Error> {
-        // ACP v1 only returns an ID for session/new. A successful restore
-        // acknowledges the existing ID from the request.
-        match request {
+        // Register the SDK route before the response. In particular, load may
+        // replay history before its RPC completes.
+        self.active = None;
+        let cx = &self.connection;
+        let session = match request {
             Request::New => {
-                let reply = self
-                    .connection
-                    .send_request(NewSessionRequest::new(cwd))
+                cx.build_session(cwd)
                     .block_task()
+                    .start_session()
                     .await
-                    .map_err(classify)?;
-                Ok(reply.session_id.to_string())
+                    .map_err(classify)?
+                    .session
             }
             Request::Resume(id) => {
-                self.connection
-                    .send_request(ResumeSessionRequest::new(id.to_owned(), cwd))
+                cx.resume_session(id.to_owned(), cwd)
                     .block_task()
+                    .start_session()
                     .await
-                    .map_err(classify)?;
-                Ok(id.to_owned())
+                    .map_err(classify)?
+                    .session
             }
             Request::Load(id) => {
-                self.connection
-                    .send_request(LoadSessionRequest::new(id.to_owned(), cwd))
+                cx.load_session(id.to_owned(), cwd)
                     .block_task()
+                    .start_session()
                     .await
-                    .map_err(classify)?;
-                Ok(id.to_owned())
+                    .map_err(classify)?
+                    .session
             }
-        }
+        };
+        let id = session.session_id().to_string();
+        self.active = Some(session);
+        Ok(id)
     }
 }
 
-fn classify(error: agent_client_protocol::Error) -> Error {
+pub(crate) fn classify(error: agent_client_protocol::Error) -> Error {
     match error.code {
         ErrorCode::AUTH_REQUIRED => Error::AuthenticationRequired,
         ErrorCode::REQUEST_CANCELLED => Error::Cancelled,

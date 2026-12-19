@@ -5,11 +5,30 @@ edition = "2024"
 description = "Rust client for agent connections and session control"
 publish = false
 
+[features]
+default = []
+stdio = ["agent-client-protocol/process", "dep:tokio", "dep:futures-util"]
+test-agent = ["stdio", "dep:serde_json"]
+
+[[bin]]
+name = "acp-test-agent"
+path = "tests/fixtures/agent.rs"
+required-features = ["test-agent"]
+test = false
+
 [dependencies]
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["macros", "time", "rt"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
 agent-client-protocol = "=5.9.0"
 thiserror = "2"
 
 [dev-dependencies]
+tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["macros", "rt", "time", "sync"] }
+
+[[example]]
+name = "stdio"
+required-features = ["stdio"]

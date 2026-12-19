@@ -74,4 +74,22 @@ pub enum Error {
     /// Transport or provider failure with no safe automatic retry.
     #[error("agent RPC failed (code {0})")]
     Rpc(i32),
+    /// The stdio connection could not start or closed unexpectedly.
+    #[error("agent connection unavailable")]
+    Disconnected,
+    /// A deadline expired during initialization or a turn.
+    #[error("agent operation timed out")]
+    TimedOut,
+    /// The peer did not confirm cancellation or the notification could not be sent.
+    #[error("agent cancellation unconfirmed")]
+    CancelUnconfirmed,
+    /// An abandoned or failed turn requires a fresh connection.
+    #[error("session is no longer usable")]
+    SessionClosed,
+    /// Input failed validation before the request was sent.
+    #[error("prompt must contain non-whitespace text")]
+    EmptyPrompt,
+    /// A per-turn stream limit was exceeded.
+    #[error("agent output limit exceeded")]
+    OutputLimit,
 }

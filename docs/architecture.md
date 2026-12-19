@@ -1,6 +1,6 @@
 # 架构决策 001 · 谁负责打开会话
 
-状态为初始实现。第一项可执行用例是把调用者的会话意图转换为有限次、可验证的请求。
+同一份会话策略可用于宿主管理的连接，也可用于由官方 SDK 启动的本地 Agent。
 
 ## 边界选择
 
@@ -11,6 +11,9 @@
 ```mermaid
 flowchart TD
     H["Rust 宿主或未来的 AgentPools 适配器"] --> U["open_session"]
+    H --> C["stdio · with_session"]
+    C --> U
+    C --> A
     U --> D["OpenMode · Capabilities · Error"]
     U --> P["SessionBackend"]
     P --> D
@@ -27,6 +30,8 @@ flowchart TD
 | [application](../src/application.rs) | 输入校验、按能力选择操作、停止条件 | 仅依赖领域和端口 |
 | [ports](../src/ports.rs) | 一次调用对应一次请求，返回有效会话 ID | 端口不承担重试和调度 |
 | [adapters](../src/adapters/acp_v1.rs) | 将官方协议请求、能力和错误映射到端口 | SDK 类型留在适配器边界 |
+| [stdio](../src/adapters/stdio/mod.rs) | 装配进程连接与会话，设置握手和对话期限 | 仅启用 `stdio` 时编译 |
+| [turn](../src/adapters/stdio/turn.rs) | 按顺序处理一轮消息和取消确认 | 同一会话一次只允许一轮 |
 | [装配示例](../examples/in_process.rs) | 选择连接、设置期限、结束连接 | 只使用公开入口 |
 
 ## 状态归属
@@ -40,4 +45,13 @@ flowchart TD
 
 恢复只对已声明的能力发请求，顺序为 resume、load。任何步骤遇到认证、取消、未知错误立即结束，避免将连接异常误判为会话丢失。无可用恢复方法且调用者明确允许时，才执行一次 new。错误对外只返回分类或数字码，避免泄露远端原始消息。
 
-第一版未包含历史消息回放处理、MCP 附件、流式 prompt 和进程关闭。下一条用例应覆盖一次完整对话，包括输出排序、审批归属、取消确认和连接关闭。再根据真实请求引入事件与进程端口。标准 ACP 优先使用[官方 SDK](https://agentclientprotocol.com/libraries/rust)，原生厂商协议单独适配。现有 `acp-engine` 是 TS 项目的宿主协议，与标准 ACP v1 的线协议分开验证。
+## 架构决策 002 · 标准 ACP 文本对话
+
+`with_session` 让官方 SDK 的 `AcpAgent` 管理子进程和管道。宿主拿到临时可变借用，在一个连接上串行提交多轮。正常返回时 SDK 关闭标准输入，等待退出，必要时终止进程。直接丢弃连接时 SDK 触发强制终止。Unix 按进程组处理，Windows 只依赖直接子进程清理。宿主负责选择可信命令和隔离环境。
+
+1. `AcpV1` 通过 SDK 注册会话路由，再等待打开结果。`session/load` 响应之前排队的历史在发送新提问前被消费。每轮按 SDK 的事件顺序只输出当前会话的助手文本。其他通知不向文本回调转发。权限请求回复 `Cancelled`。
+2. `Limits` 默认给握手和打开会话共 30 秒，每轮 300 秒，累计助手文本上限 4 MiB，按 UTF-8 字节计。超出预算的整个文本块不交付。此限制不涵盖 SDK 内部消息队列、历史大小或进程内存。宿主回调自身的总时长由宿主控制。
+3. 发送前取消或过期时不发提问。发送后取消、超时或输出超限时发送一次 `session/cancel`，最多再等 2 秒，期间丢弃迟到文本。收到 `cancelled` 停止原因或请求取消错误后才复用。未能确认时返回 `CancelUnconfirmed`，应立即退出连接作用域。直接丢弃未完成的提问只尝试发送取消，不能确认停止，因此禁止继续使用该会话。
+4. 宿主需保存 `opened().id`。断线后显式建立新连接并使用 `RestoreOnly`。已输出的部分文本可能对应一次未完成的操作，客户端不会自动重发提问，也不保证远端副作用只发生一次。
+
+标准 ACP 使用[官方 SDK](https://agentclientprotocol.com/libraries/rust)。宿主审批策略、MCP 接入和原生厂商协议分开实现。现有 `acp-engine` 是 TS 项目的宿主协议，与标准 ACP v1 的线协议分开验证。
