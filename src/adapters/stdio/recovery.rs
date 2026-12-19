@@ -3,6 +3,7 @@ use crate::adapters::mcp::valid_tool_name;
 use crate::{Error, OpenMode, open_session};
 use std::collections::{HashMap, HashSet};
 use tokio::{sync::watch, time::timeout};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct Discovery {
@@ -33,6 +34,7 @@ fn catalog(names: &[&str]) -> Result<HashSet<String>, Error> {
 // transport guard can keep discovery alive after the SDK session is gone.
 pub(super) struct Route {
     pub stream: Stream,
+    pub revoked: CancellationToken,
     monitors: HashMap<String, (McpMonitor, watch::Receiver<Discovery>)>,
 }
 impl Route {
@@ -40,13 +42,14 @@ impl Route {
         Self {
             stream,
             monitors: HashMap::new(),
+            revoked: CancellationToken::new(),
         }
     }
     pub fn monitored(&self) -> bool {
         !self.monitors.is_empty()
     }
     pub fn ready(&self) -> bool {
-        self.monitors.values().all(|(_, rx)| rx.borrow().ready())
+        !self.revoked.is_cancelled() && self.monitors.values().all(|(_, rx)| rx.borrow().ready())
     }
     async fn wait(&mut self) -> Result<(), Error> {
         for (_, rx) in self.monitors.values_mut() {
@@ -63,7 +66,10 @@ impl Route {
 
 /// Report transport discovery only after a successful tools/list.
 #[derive(Clone)]
-pub struct McpMonitor(watch::Sender<Discovery>);
+pub struct McpMonitor {
+    discovery: watch::Sender<Discovery>,
+    revoked: CancellationToken,
+}
 
 /// Keep one guard per discovered transport. Drop it when that transport closes.
 #[must_use]
@@ -91,6 +97,13 @@ impl McpConnection {
     }
 }
 impl McpMonitor {
+    /// Permanently invalidate this session's MCP binding. Interrupt a live prompt
+    /// and suppress restoration even if a stale transport reports discovery.
+    /// The host must also revoke the credential at the service.
+    pub fn revoke(&self) {
+        self.revoked.cancel();
+    }
+
     /// Register a newly discovered transport for this scoped session and server.
     pub fn discovered(&self) -> McpConnection {
         self.register(HashSet::new())
@@ -101,19 +114,21 @@ impl McpMonitor {
     }
     fn register(&self, tools: HashSet<String>) -> McpConnection {
         let mut id = 0;
-        self.0.send_modify(|state| {
+        self.discovery.send_modify(|state| {
             state.serial += 1;
             id = state.serial;
             state.live.insert(id, tools);
         });
         McpConnection {
-            state: self.0.clone(),
+            state: self.discovery.clone(),
             id,
         }
     }
     /// One live transport must satisfy every required tool in this session.
     pub fn is_ready(&self) -> bool {
-        !self.0.is_closed() && self.0.borrow().ready()
+        !self.revoked.is_cancelled()
+            && !self.discovery.is_closed()
+            && self.discovery.borrow().ready()
     }
 }
 impl Conversation {
@@ -126,7 +141,13 @@ impl Conversation {
         }
         let (monitor, _) = route.monitors.entry(server.into()).or_insert_with(|| {
             let (tx, rx) = watch::channel(Discovery::default());
-            (McpMonitor(tx), rx)
+            (
+                McpMonitor {
+                    discovery: tx,
+                    revoked: route.revoked.clone(),
+                },
+                rx,
+            )
         });
         Ok(monitor.clone())
     }
@@ -136,7 +157,7 @@ impl Conversation {
         if !valid_tool_name(tool) {
             return Err(Error::InvalidMcp);
         }
-        self.monitor_mcp(server)?.0.send_modify(|state| {
+        self.monitor_mcp(server)?.discovery.send_modify(|state| {
             state.required.insert(tool.to_owned());
         });
         Ok(())
@@ -145,41 +166,56 @@ impl Conversation {
     /// Wait for initial discovery or strictly restore a disconnected session once.
     /// Dropping an in-flight restoration invalidates the connection. No prompt is sent.
     pub async fn ensure_mcp(&mut self) -> Result<(), Error> {
-        timeout(self.limits.setup, async {
-            let route = self.route.as_mut().ok_or(Error::SessionClosed)?;
-            let lost = route.monitors.values().any(|(_, rx)| {
-                let s = rx.borrow();
-                s.live.is_empty() && s.serial > 0
-            });
-            if !lost {
-                return route.wait().await;
-            }
-            // Deregister the previous SDK route before restoring the same ID.
-            let Route { stream, monitors } = self.route.take().ok_or(Error::SessionClosed)?;
-            drop(stream);
-            self.host.approvals.reset();
-            open_session(
-                &mut self.backend,
-                &self.cwd,
-                OpenMode::RestoreOnly(&self.opened.id),
-            )
-            .await?;
-            self.host.state.restored(self.backend.config_options())?;
-            self.host
-                .state
-                .modes
-                .refresh(self.backend.session_modes())?;
-            let mut restored = Route {
-                stream: self.backend.take_session().ok_or(Error::SessionClosed)?,
-                monitors,
-            };
-            // A completed restore remains valid when a discovered tool is missing.
-            // Cancellation while waiting still drops the unconfirmed route.
-            let ready = restored.wait().await;
-            self.route = Some(restored);
-            ready
-        })
-        .await
-        .map_err(|_| Error::TimedOut)?
+        let revoked = self
+            .route
+            .as_ref()
+            .ok_or(Error::SessionClosed)?
+            .revoked
+            .clone();
+        tokio::select! {
+            biased;
+            _ = revoked.cancelled() => Err(Error::McpUnavailable),
+            result = timeout(self.limits.setup, self.discover_or_restore()) => result.map_err(|_|Error::TimedOut)?,
+        }
+    }
+
+    async fn discover_or_restore(&mut self) -> Result<(), Error> {
+        let route = self.route.as_mut().ok_or(Error::SessionClosed)?;
+        let lost = route.monitors.values().any(|(_, rx)| {
+            let s = rx.borrow();
+            s.live.is_empty() && s.serial > 0
+        });
+        if !lost {
+            return route.wait().await;
+        }
+        // Deregister the previous SDK route before restoring the same ID.
+        let Route {
+            stream,
+            monitors,
+            revoked,
+        } = self.route.take().ok_or(Error::SessionClosed)?;
+        drop(stream);
+        self.host.approvals.reset();
+        open_session(
+            &mut self.backend,
+            &self.cwd,
+            OpenMode::RestoreOnly(&self.opened.id),
+        )
+        .await?;
+        self.host.state.restored(self.backend.config_options())?;
+        self.host
+            .state
+            .modes
+            .refresh(self.backend.session_modes())?;
+        let mut restored = Route {
+            stream: self.backend.take_session().ok_or(Error::SessionClosed)?,
+            monitors,
+            revoked,
+        };
+        // A completed restore remains valid when a discovered tool is missing.
+        // Cancellation while waiting still drops the unconfirmed route.
+        let ready = restored.wait().await;
+        self.route = Some(restored);
+        ready
     }
 }

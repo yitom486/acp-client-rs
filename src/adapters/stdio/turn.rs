@@ -175,6 +175,7 @@ impl Conversation {
                 biased;
                 _ = &mut cancel => break Error::Cancelled,
                 _ = &mut deadline => break Error::TimedOut,
+                _ = route.revoked.cancelled() => break Error::McpUnavailable,
                 event = next(stream,Some(&mut self.host),&idle,Some(&mut extensions)) => match event {
                     Err(Error::IdleTimedOut) => break Error::IdleTimedOut,
                     Ok(event) => event,

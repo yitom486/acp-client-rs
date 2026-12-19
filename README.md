@@ -128,7 +128,7 @@ accepted?;
 ### 按需启用 MCP 就绪检查
 
 - 标准 ACP 由掌握传输生命周期的宿主调用 `chat.monitor_mcp(server)?`。每条实际连接成功完成 tools/list 后，保存 `monitor.discovered()` 返回的对象，直到该连接断开再释放。已有连接也须按真实发现记录登记。不同会话的监视器不可混用。会话关闭、退出作用域或恢复中断后，旧监视器的 is_ready() 返回 false，迟到的发现信号无法恢复该会话。首次等待不会触发恢复。全部已发现的连接断开后，下一轮严格恢复原会话，重新校验已选配置并等待工具重新发现。宿主无法观察工具连接时，请勿登记虚假的成功信号。
-- 标准 ACP 需要精确校验工具时，用 `chat.require_mcp_tool("math", "add")?` 登记要求。将完整的发现结果传给 `monitor.discovered_tools(&names)?`，保存返回的连接句柄。清单变更时用 `connection.replace_tools(&names)?` 整体替换，撤权或断线时释放对应句柄。单个连接必须同时提供该服务的全部必需工具。仅报告 `discovered()` 无法证明具体工具存在。缺项返回 `McpUnavailable`，清单补齐后可继续提问。工具可用性与调用授权分别校验。
+- 标准 ACP 需要精确校验工具时，用 `chat.require_mcp_tool("math", "add")?` 登记要求。将完整的发现结果传给 `monitor.discovered_tools(&names)?`，保存返回的连接句柄。清单变更时用 `connection.replace_tools(&names)?` 整体替换，普通断线时释放对应句柄。服务凭据被撤销时调用 `monitor.revoke()`，该会话会停止等待发现、取消正在进行的提示，并拒绝自动恢复。单个连接必须同时提供该服务的全部必需工具。仅报告 `discovered()` 无法证明具体工具存在。缺项返回 `McpUnavailable`，清单补齐后可继续提问。工具可用性与调用授权分别校验。
 - Codex 调用 `chat.require_mcp_tool(server, tool)?` 后，每轮按当前线程检查指定服务和精确工具名。曾经就绪后掉线，客户端至多重建一次原生连接、恢复同 ID 线程并重新检查。认证失败、线程冲突和工具缺失不会被当成就绪。
 - 两种检查都需要显式配置相应服务。可在提问前单独调用 `chat.ensure_mcp().await?`。检查受 setup 时限约束，提问内的检查同时受本轮时限和取消信号约束。恢复不授予权限，也不会自动重放已提交的输入。恢复中断导致连接失效时，宿主须使用原 ID 重连。
 

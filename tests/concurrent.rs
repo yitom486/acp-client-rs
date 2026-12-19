@@ -191,3 +191,70 @@ async fn codex_interrupt_and_steer_target_only_their_respective_live_turns() {
         );
     }
 }
+
+#[tokio::test]
+async fn revoked_mcp_cancels_a_live_turn_and_cannot_be_rediscovered() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    stdio::with_session(
+        agent(dir, "recover"),
+        dir,
+        OpenMode::New,
+        options(false),
+        async |chat| {
+            let monitor = chat.monitor_mcp("math")?;
+            let live = monitor.discovered();
+            let result = chat
+                .prompt("hold", |s| {
+                    assert_eq!(s, "ready");
+                    monitor.revoke();
+                })
+                .await;
+            assert_eq!(result, Err(Error::McpUnavailable));
+            drop(live);
+            assert_eq!(chat.ensure_mcp().await, Err(Error::McpUnavailable));
+            let _late = monitor.discovered();
+            assert!(!monitor.is_ready());
+            assert_eq!(
+                chat.prompt("blocked", |_| panic!()).await,
+                Err(Error::McpUnavailable)
+            );
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let log = fs::read_to_string(dir.join("events")).unwrap();
+    assert_eq!(log.matches("session/cancel").count(), 1);
+    assert_eq!(log.matches("session/prompt").count(), 1);
+    assert!(!log.contains("session/load"));
+}
+
+#[tokio::test]
+async fn revoking_a_different_service_wakes_initial_discovery() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut opts = options(false);
+    opts.mcp_servers
+        .push(McpServer::Stdio(McpServerStdio::new("second", "fixture")));
+    stdio::with_session(
+        agent(dir, "recover"),
+        dir,
+        OpenMode::New,
+        opts,
+        async |chat| {
+            let _first = chat.monitor_mcp("math")?;
+            let second = chat.monitor_mcp("second")?;
+            let _live = second.discovered();
+            let (result, ()) =
+                tokio::join!(timeout(Duration::from_secs(1), chat.ensure_mcp()), async {
+                    tokio::task::yield_now().await;
+                    second.revoke();
+                });
+            assert_eq!(result.unwrap(), Err(Error::McpUnavailable));
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+}
