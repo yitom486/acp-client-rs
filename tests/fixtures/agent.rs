@@ -333,7 +333,30 @@ fn main() {
                     );
                     continue;
                 }
-                if mode == "policy" || mode == "review-cancel" {
+                if mode == "review-ended" && !dir.join("review-started").exists() {
+                    let mut request: Value = serde_json::from_str(text).unwrap();
+                    request["sessionId"] = json!(session);
+                    send(
+                        json!({"jsonrpc":"2.0","id":"expired","method":"session/request_permission","params":request}),
+                    );
+                    while !dir.join("review-started").exists() {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    send(
+                        json!({"jsonrpc":"2.0","id":"waiting","method":"session/request_permission","params":request}),
+                    );
+                    send(
+                        json!({"jsonrpc":"2.0","id":"waiting-form","method":"elicitation/create","params":{
+                            "sessionId":session,"mode":"form","message":"pending",
+                            "requestedSchema":{"type":"object","properties":{}}
+                        }}),
+                    );
+                    chunk(session, "agent_message_chunk", "before");
+                    chunk(session, "agent_message_chunk", "finish");
+                    respond(id, json!({"stopReason":"end_turn"}));
+                    continue;
+                }
+                if matches!(mode.as_str(), "policy" | "review-cancel" | "review-ended") {
                     let mut request: Value = serde_json::from_str(text).unwrap();
                     request["sessionId"] = json!(session);
                     pending = Some(id.clone());
@@ -401,6 +424,14 @@ fn main() {
                 }
             }
             "answer" => {
+                if id == "waiting-form" {
+                    assert_eq!(msg["result"]["action"], "cancel");
+                    continue;
+                }
+                if id == "expired" || id == "waiting" {
+                    assert_eq!(msg["result"]["outcome"]["outcome"], "cancelled");
+                    continue;
+                }
                 if id == "url" {
                     for key in ["unknown", "url-1", "url-1"] {
                         send(
@@ -428,7 +459,7 @@ fn main() {
                     continue;
                 }
                 assert_eq!(id, "allow");
-                if mode == "policy" {
+                if mode == "policy" || mode == "review-ended" {
                     let outcome = &msg["result"]["outcome"];
                     let value = match outcome["outcome"].as_str().unwrap() {
                         "cancelled" => "cancelled",

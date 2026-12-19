@@ -202,6 +202,59 @@ async fn invalid_servers_and_unadvertised_transports_fail_before_open() {
 }
 
 #[tokio::test]
+async fn terminal_while_reviewing_preserves_text_and_expires_the_reply() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let started = dir.join("review-started");
+    let (tx, mut reviews) = tokio::sync::mpsc::unbounded_channel();
+    let permissions = Permissions::new(PermissionMode::Session).with_reviewer(move |_| {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        tx.send(reply).unwrap();
+        std::fs::write(&started, "").unwrap();
+        async { answer.await.unwrap() }
+    });
+    let options = SessionOptions {
+        permissions,
+        limits: limits(),
+        forms: Some(FormHandler::new(|_| async { panic!("expired request") })),
+        ..Default::default()
+    };
+    with_session(
+        fixture(dir, "review-ended"),
+        dir,
+        OpenMode::New,
+        options,
+        async |chat| {
+            let mut text = String::new();
+            let first = ask("read", "c", 1).to_string();
+            let reason = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                chat.prompt(&first, |s| text.push_str(s)),
+            )
+            .await
+            .expect("terminal blocked on review")?;
+            assert_eq!(reason, StopReason::EndTurn);
+            assert_eq!(text, "beforefinish");
+            let expired = reviews.try_recv().unwrap();
+            assert!(expired.is_closed());
+            let second = ask("read", "d", 1).to_string();
+            let (result, ()) = tokio::join!(chat.prompt(&second, |s| text.push_str(s)), async {
+                let current = reviews.recv().await.unwrap();
+                assert!(expired.send(Some("yes".to_owned())).is_err());
+                current.send(Some("no".to_owned())).unwrap();
+            });
+            assert_eq!(result?, StopReason::EndTurn);
+            assert_eq!(text, "beforefinishno");
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_released(dir).await;
+    assert_eq!(trace(dir).iter().filter(|s| *s == "answer").count(), 4);
+}
+
+#[tokio::test]
 async fn cancelling_during_host_review_responds_cancelled_without_waiting_on_the_host() {
     let tmp = tempdir().unwrap();
     let dir = tmp.path();

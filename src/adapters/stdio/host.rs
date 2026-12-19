@@ -87,6 +87,19 @@ pub(super) async fn answer<T: JsonRpcResponse, R>(
     cancelled: T,
     decision: impl Future<Output = Option<(T, R)>>,
 ) -> Result<Option<R>, agent_client_protocol::Error> {
+    let Some((reply, (response, value))) = decision_or_cancel(reply, cancelled, decision).await?
+    else {
+        return Ok(None);
+    };
+    reply.respond(response)?;
+    Ok(Some(value))
+}
+
+pub(super) async fn decision_or_cancel<T: JsonRpcResponse, R>(
+    reply: Responder<T>,
+    cancelled: T,
+    decision: impl Future<Output = Option<R>>,
+) -> Result<Option<(Responder<T>, R)>, agent_client_protocol::Error> {
     let signal = reply.cancellation();
     let mut pending = Pending(Some((reply, cancelled)));
     let result = tokio::select! {
@@ -95,11 +108,10 @@ pub(super) async fn answer<T: JsonRpcResponse, R>(
         value = decision => value,
     };
     let (reply, fallback) = pending.0.take().unwrap();
-    if let Some((response, value)) = result
+    if let Some(value) = result
         && !signal.is_cancelled()
     {
-        reply.respond(response)?;
-        return Ok(Some(value));
+        return Ok(Some((reply, value)));
     }
     reply.respond(fallback)?;
     Ok(None)

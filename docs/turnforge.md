@@ -183,10 +183,12 @@ jobs.disconnect().await?;
 
 | 入口 | 审批、授权和取消边界 |
 | --- | --- |
-| 🟡 ACP | `Permissions::with_reviewer` 和 `PermissionMode::Session` 在当前连接内按输入与选项记忆。空闲时 `set_permissions` 更换策略、清除记忆。可用 `FormHandler::new`，Cursor 有 `ClientServices::cursor_questions` / `cursor_plan`。中断待审请求后不采用迟到结果。 |
+| 🟡 ACP | `Permissions::with_reviewer` 和 `PermissionMode::Session` 在当前会话内按输入与选项记忆。空闲时 `set_permissions` 更换策略、清除记忆。可用 `FormHandler::new`，Cursor 有 `ClientServices::cursor_questions` / `cursor_plan`。 |
 | 🟡 Codex | `Config::with_reviewer`、`with_user_input`、`with_mcp_form`、`with_openai_form`、`with_structured_form`、`with_mcp_url`。在 Config 设置 sandbox，空闲时用 `Conversation::set_approval_policy` 切换审批策略。serverRequest/resolved、轮次结束或取消会废弃未决应答。 |
 | 🟡 Claude | `NativeTools::new` / `with_claude_reviewer` 只审 CLI 发来的 can_use_tool，不更改参数。control_cancel_request、终态或取消后不再发送迟到回答。CLI 可能自行决定工具是否放行。 |
 | ❌ Pi 逐次审批 | 仅预先允许工具清单，无统一逐次审批、结构化提问或沙箱保证。 |
+
+ACP 在每轮内按顺序处理宿主请求，等待审批时继续交付正文、配置和终态。轮次结束、取消或断线时释放未完成的回调，未开始的请求不会转交下一轮。对端已经收到的决定及已经执行的工具操作无法撤回。宿主回调必须异步让出执行权，等待用户期间暂停空闲计时，整轮超时仍生效。每轮最多缓冲 32 个待处理的宿主请求，溢出会终止该轮并使本地路由失效。
 | ⚪ 跨连接授权与撤销 | 宿主持有授权记录，ACP / Codex 可用 `with_mcp_approval` 在调用时重查。对已授予远端的权限不能假定本地撤销能追溯生效，必要时撤销服务端凭据、断开并重建。 |
 
 ## 用量与额度

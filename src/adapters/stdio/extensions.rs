@@ -1,5 +1,5 @@
 //! Route vendor messages by root session. Only exclusive connections allow missing IDs.
-use super::{ClientServices, Dialect, Host, dialect::Extension};
+use super::{ClientServices, Dialect, dialect::Extension};
 use agent_client_protocol::{Error, Handled, Responder, v1::Dispatch};
 use serde_json::{Value, json};
 use std::{
@@ -100,14 +100,11 @@ impl ClientServices {
         let Some(items) = questions(&params["questions"]) else {
             return reply.respond_with_error(Error::invalid_params());
         };
-        let signal = reply.cancellation();
-        let selections = tokio::select! {
-            biased;
-            _=signal.cancelled()=>None,
-            value=handler(items.clone())=>value,
-        };
-        let Some(selections) = selections else {
-            return reply.respond(cancel);
+        let Some((reply, selections)) =
+            super::host::decision_or_cancel(reply, cancel, async { handler(items.clone()).await })
+                .await?
+        else {
+            return Ok(());
         };
         if selections.len() != items.len() {
             return reply.respond_with_error(Error::invalid_params());
@@ -201,15 +198,15 @@ impl ClientServices {
     }
 }
 
-impl Host {
+impl ClientServices {
     pub(super) async fn extension(
         &self,
         session: &str,
+        dialect: Dialect,
         dispatch: agent_client_protocol::Dispatch,
     ) -> Result<Option<agent_client_protocol::Dispatch>, crate::Error> {
         use crate::adapters::acp_v1::classify;
         use agent_client_protocol::Dispatch;
-        let dialect = self.state.dialect;
         match dispatch {
             Dispatch::Request(req, reply) => {
                 let Some(action) = dialect.request(req.method()) else {
@@ -223,17 +220,11 @@ impl Host {
                     return Err(crate::Error::SessionMismatch);
                 }
                 match action {
-                    Extension::Question => self.services.ask(req.params(), reply).await,
-                    Extension::Plan => self.services.review_plan(req.params(), reply).await,
+                    Extension::Question => self.ask(req.params(), reply).await,
+                    Extension::Plan => self.review_plan(req.params(), reply).await,
                     Extension::Child => reply.respond_with_error(Error::method_not_found()),
                 }
                 .map_err(classify)?;
-                Ok(None)
-            }
-            Dispatch::Notification(ref n)
-                if matches!(dialect.notification(n.method()), Some(Extension::Child))
-                    && Dialect::child(n.params(), session, &self.state.events) =>
-            {
                 Ok(None)
             }
             other => Ok(Some(other)),
