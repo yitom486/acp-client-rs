@@ -69,7 +69,6 @@ impl<'a> Launch<'a> {
         }
         if !self.program.is_absolute()
             || !matches!(self.runtime.protocol, Protocol::Pi | Protocol::Claude)
-            || (self.runtime.protocol == Protocol::Pi && tools.reviewer.is_some())
         {
             return Err(Error::Configuration);
         }
@@ -243,6 +242,10 @@ impl<'a> Launch<'a> {
         }
     }
 }
+
+#[path = "checkpoints.rs"]
+mod checkpoints;
+pub use checkpoints::{FileCheckpoint, FileRewindResult};
 
 enum Backend {
     Acp(Box<stdio::Connection>),

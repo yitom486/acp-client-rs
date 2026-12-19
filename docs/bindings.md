@@ -50,6 +50,8 @@
 | ACP 文件与终端服务 | 宿主 | 通过 [`ClientServices`](../src/adapters/stdio/services.rs) 显式提供并声明能力。更换客户端时重新注册和限制访问范围 |
 | Claude Code、Pi 内置工具 | 各自的 CLI | [`NativeTools`](../src/adapters/runtime/tools.rs) 默认关闭，按名称开启。Claude 仅能审核 CLI 实际发来的 `can_use_tool`。当前 Pi 接入只支持工具清单。要求每次经宿主审批的操作不能仅靠这份清单放行 |
 
+Claude 的[原生分支](runtimes.md#claude-分支)由宿主另开会话并重新指定工具权限。[文件恢复](runtimes.md#claude-文件检查点)单独授权，不能将会话历史回退请求转换成文件写入操作。
+
 ### Claude 和 Pi 的具体边界
 
 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) 可按 ID 恢复会话。[Pi RPC](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md) 提供 `new_session` 和按文件切换的 `switch_session`。切换当前会话与同时路由多个会话的请求、通知和取消属于不同操作。

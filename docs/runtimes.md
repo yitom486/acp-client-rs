@@ -206,6 +206,16 @@ printf '在分支里继续\n' | ACP_FORK_FROM_ID="<父会话 UUID>" cargo run --
 
 `ACP_FORK_FROM_ID` 与 `ACP_RESTORE_ID` 只用于示例且互斥。Claude Code 2.1.346 在隔离目录和本地模拟模型下验证了父历史继承、分支与父会话分别恢复，以及子会话新增内容不进入父会话。该版本拒绝 TS 使用的 `fork_session` 控制请求，未发送提示就退出的子会话没有保存。
 
+## Claude 文件检查点
+
+在 `Launch::open_native` 或 `Launch::fork_claude` 中传入 `NativeTools::default().with_claude_file_checkpointing()` 可为该子进程启用[文件检查点](https://code.claude.com/docs/en/agent-sdk/file-checkpointing)。此开关本身不授予工具权限。启用后 CLI 可能在本地存储文件备份。只有经宿主明确授权的工作区才应启用。
+
+1. 提问成功后用 `session.file_checkpoint()` 保存这一轮的句柄。它代表用户发出消息前的文件状态，需在下一轮前取出。缺少匹配的用户消息 UUID 时返回 `None`。服务端能否恢复还需查询。
+2. `session.preview_file_rewind(&checkpoint).await?` 只做预览。检查 `can_rewind`、`files_changed` 和增删行数。路径应视为敏感信息。宿主需要核对工作区、账户和会话归属。
+3. 经明确批准后才调用 `session.rewind_files(&checkpoint).await?`。操作可能覆盖或删除文件，检查 `can_rewind` 和 `skipped_links` 后再报告结果。超时或断线时先核查磁盘状态。此操作保留会话历史，无法保证撤销终端命令或其他外部副作用。通用 `rewind` 不触发文件恢复。
+
+Claude Code 2.1.346 在临时目录和回环模型下通过 Rust 客户端调用 `Write` 创建一个文件。预览列出该文件且保留其内容，执行恢复后该文件消失。回归用例覆盖最终响应之后的 `command_lifecycle` 通知、消息 ID 不符和跨会话拒绝。
+
 ## 会话与限制
 
 本文的支持范围以当前适配器为准。Claude 和 Pi 的原生能力、进程选择与工具授权边界见[绑定规范](bindings.md#claude-和-pi-的具体边界)。

@@ -23,6 +23,7 @@ type Review =
 pub struct NativeTools {
     pub(super) names: String,
     pub(super) reviewer: Option<Review>,
+    pub(super) checkpoints: bool,
 }
 impl NativeTools {
     /// Only exact tool identifiers. No wildcards, CLI flags or special tool sets.
@@ -42,8 +43,14 @@ impl NativeTools {
         }
         Ok(Self {
             names: names.join(","),
-            reviewer: None,
+            ..Self::default()
         })
+    }
+    /// Enable Claude Code's file checkpoint storage in the child process.
+    /// This does not grant tools or automatically restore any file.
+    pub fn with_claude_file_checkpointing(mut self) -> Self {
+        self.checkpoints = true;
+        self
     }
     /// Handle Claude's can_use_tool requests. An absent reviewer denies incoming requests.
     /// Pi has no equivalent per-tool hook here and rejects this setting.

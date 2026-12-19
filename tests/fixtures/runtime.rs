@@ -408,6 +408,21 @@ fn pi(msg: &Value) {
 fn claude(msg: &Value, id: &str) {
     match msg["type"].as_str().unwrap() {
         "control_request" => {
+            if msg["request"]["subtype"] == "rewind_files" {
+                assert_eq!(
+                    msg["request"]["user_message_id"],
+                    std::fs::read_to_string("checkpoint").unwrap()
+                );
+                let data = if msg["request"]["dry_run"].as_bool().unwrap() {
+                    json!({"canRewind":true,"filesChanged":["demo.txt"],"insertions":2,"deletions":1})
+                } else {
+                    std::fs::write("applied", "").unwrap();
+                    json!({"canRewind":true,"skippedLinks":1})
+                };
+                return send(
+                    json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success","response":data}}),
+                );
+            }
             if msg["request"]["subtype"] == "interrupt" {
                 send(json!({"type":"result","session_id":id,"subtype":"interrupted"}));
                 return send(
@@ -430,6 +445,20 @@ fn claude(msg: &Value, id: &str) {
         "user" => {
             assert_eq!(msg["session_id"], id);
             let text = &msg["message"]["content"][0]["text"];
+            if text == "checkpoint" || text == "unconfirmed" {
+                assert_eq!(
+                    std::env::var("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING").unwrap(),
+                    "1"
+                );
+                let key = msg["uuid"].as_str().unwrap();
+                std::fs::write("checkpoint", key).unwrap();
+                send(
+                    json!({"type":"result","session_id":id,"subtype":"success","user_message_uuid":if text=="checkpoint"{key}else{ID}}),
+                );
+                return send(
+                    json!({"type":"command_lifecycle","state":"completed","command_uuid":key,"session_id":id}),
+                );
+            }
             if std::path::Path::new("allow-compact").exists() {
                 assert!(matches!(
                     text.as_str(),

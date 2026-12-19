@@ -66,7 +66,8 @@ impl SessionBackend for Opening<'_> {
 pub(super) struct Chat {
     pub opened: OpenedSession,
     pub commands: Vec<String>,
-    tools: super::NativeTools,
+    pub(super) tools: super::NativeTools,
+    pub(super) checkpoint: Option<String>,
     process: Option<Process>,
     pub pi: bool,
     limits: Limits,
@@ -87,6 +88,9 @@ impl Chat {
         fork_parent: Option<String>,
     ) -> Result<Self, Error> {
         let pi = launch.runtime.protocol == Protocol::Pi;
+        if pi && (tools.reviewer.is_some() || tools.checkpoints) {
+            return Err(Error::Configuration);
+        }
         let limits = launch.limits;
         let mut backend = Opening {
             launch,
@@ -102,6 +106,7 @@ impl Chat {
             .map_err(|_| Error::TimedOut)??;
         Ok(Self {
             opened,
+            checkpoint: None,
             process: backend.process,
             pi,
             limits,
@@ -138,7 +143,11 @@ impl Chat {
         } else {
             InputFrame::Claude(&self.opened.id)
         };
-        let frame = target.encode(blocks)?;
+        let mut frame = target.encode(blocks)?;
+        let checkpoint = self.tools.checkpoints.then(|| Uuid::new_v4().to_string());
+        if let Some(key) = &checkpoint {
+            frame["uuid"] = json!(key);
+        }
         let line = Process::encode(frame)?;
         tokio::pin!(cancel);
         if futures_util::FutureExt::now_or_never(cancel.as_mut()).is_some() {
@@ -148,7 +157,9 @@ impl Chat {
         // failure or an abandoned future. Never replay an uncertain prompt.
         let mut process = self.process.take().ok_or(Error::SessionClosed)?;
         self.usage = None;
+        self.checkpoint = None;
         let mut output = Output {
+            checkpoint,
             emit,
             events: self.events.clone(),
             usage: None,
@@ -187,6 +198,7 @@ impl Chat {
             }
             return Err(Error::CancelUnconfirmed);
         }
+        self.checkpoint = output.checkpoint;
         self.usage = output.usage;
         self.reason = output.reason;
         self.process = Some(process);
@@ -195,6 +207,7 @@ impl Chat {
 }
 
 pub(super) struct Output<F> {
+    pub(super) checkpoint: Option<String>,
     emit: F,
     pub events: Events,
     pub usage: Option<Usage>,
@@ -346,7 +359,11 @@ pub(super) fn tokens(data: &Value, pi: bool) -> Option<Usage> {
     )
 }
 impl Chat {
-    async fn control(&mut self, action: &str, mut params: Value) -> Result<Value, Error> {
+    pub(super) async fn control(
+        &mut self,
+        action: &str,
+        mut params: Value,
+    ) -> Result<Value, Error> {
         self.serial += 1;
         let id = self.serial.to_string();
         let frame = if self.pi {
@@ -384,7 +401,8 @@ impl Chat {
                 }
                 claude::check_session(&msg, &self.opened.id)?;
                 match msg["type"].as_str() {
-                    Some("system" | "rate_limit_event") => continue,
+                    // Claude can finish a command after its result and before the next control reply.
+                    Some("system" | "rate_limit_event" | "command_lifecycle") => continue,
                     Some("control_request") => claude::decline(&mut process, &msg).await?,
                     Some("control_response") if msg["response"]["request_id"] == id => {
                         return match msg["response"]["subtype"].as_str() {

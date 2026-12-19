@@ -21,8 +21,18 @@ pub(super) struct Process {
 }
 impl Process {
     pub fn spawn(program: &Path, cwd: &Path, args: &[&str]) -> Result<Self, Error> {
+        Self::spawn_with_env(program, cwd, args, &[])
+    }
+
+    pub fn spawn_with_env(
+        program: &Path,
+        cwd: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Self, Error> {
         let mut cmd = CommandWrap::with_new(program, |cmd| {
             cmd.args(args)
+                .envs(env.iter().copied())
                 .current_dir(cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

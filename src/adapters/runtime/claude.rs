@@ -40,7 +40,12 @@ pub(super) async fn open(
         args.extend(["--resume", parent.as_str(), "--fork-session"]);
     }
     args.extend([flag, &id]);
-    let mut process = Process::spawn(program, cwd, &args)?;
+    let env = if settings.tools.checkpoints {
+        &[("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1")][..]
+    } else {
+        &[]
+    };
+    let mut process = Process::spawn_with_env(program, cwd, &args, env)?;
     let init = json!({
         "type": "control_request", "request_id": "open",
         "request": {"subtype": "initialize"}
@@ -206,6 +211,11 @@ pub(super) async fn turn(
                 }
                 if msg["subtype"] == "interrupted" || msg["interrupted"] == true {
                     return Err(Error::Cancelled);
+                }
+                if let Some(expected) = &out.checkpoint
+                    && msg["user_message_uuid"] != *expected
+                {
+                    out.checkpoint = None;
                 }
                 out.usage = super::native::tokens(&msg["usage"], false);
                 out.reason = match msg["subtype"].as_str() {

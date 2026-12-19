@@ -1019,3 +1019,57 @@ async fn claude_fork_opens_an_independent_child_and_checks_its_identity() {
         Some(Error::SessionMismatch)
     );
 }
+
+#[tokio::test]
+async fn claude_file_checkpoints_require_opt_in_and_never_cross_sessions() {
+    use acp_client::adapters::runtime::NativeTools;
+    let dir = tempdir().unwrap();
+    let cwd = dir.path();
+    let tools = || NativeTools::default().with_claude_file_checkpointing();
+    let mut chat = launch("claude")
+        .open_native(cwd, OpenMode::New, tools())
+        .await
+        .unwrap();
+    assert!(chat.file_checkpoint().is_none());
+    chat.prompt("checkpoint", |_| {}).await.unwrap();
+    let key = chat.file_checkpoint().unwrap();
+    let mut other = launch("claude")
+        .open_native(cwd, OpenMode::New, tools())
+        .await
+        .unwrap();
+    assert_eq!(
+        other.preview_file_rewind(&key).await.err(),
+        Some(Error::SessionMismatch)
+    );
+    other.disconnect().await.unwrap();
+    let preview = chat.preview_file_rewind(&key).await.unwrap();
+    assert!(preview.can_rewind);
+    assert_eq!(preview.files_changed.unwrap(), ["demo.txt"]);
+    assert_eq!(preview.insertions, Some(2));
+    assert_eq!(preview.deletions, Some(1));
+    assert!(!cwd.join("applied").exists());
+    assert_eq!(
+        chat.rewind(key.message_id()).await,
+        Err(Error::MethodNotFound)
+    );
+    let result = chat.rewind_files(&key).await.unwrap();
+    assert!(result.can_rewind);
+    assert_eq!(result.skipped_links, Some(1));
+    assert!(cwd.join("applied").exists());
+    chat.prompt("unconfirmed", |_| {}).await.unwrap();
+    assert!(chat.file_checkpoint().is_none());
+    chat.disconnect().await.unwrap();
+    assert_eq!(
+        launch("pi")
+            .open_native(cwd, OpenMode::New, tools())
+            .await
+            .err(),
+        Some(Error::Configuration)
+    );
+    let mut off = launch("claude").open(cwd, OpenMode::New).await.unwrap();
+    assert_eq!(
+        off.rewind_files(&key).await.err(),
+        Some(Error::MethodNotFound)
+    );
+    off.disconnect().await.unwrap();
+}
