@@ -99,6 +99,7 @@ fn main() {
             "thread/fork" => {
                 assert_eq!(p["threadId"], "saved");
                 assert_eq!(p["lastTurnId"], "t1");
+                assert!(p.get("beforeTurnId").is_none());
                 assert_eq!(p["sandbox"], "read-only");
                 ok(
                     id,
@@ -290,6 +291,20 @@ fn main() {
                     id,
                     json!({"data":[{"name":"math","runtimeStatus":status,"tools":{"add":{"name":"add"}}}]}),
                 );
+            }
+            "thread/turns/list" if mode == "boundary" => {
+                assert_eq!(p["threadId"], "saved");
+                assert_eq!(p["sortDirection"], "desc");
+                let (turns, next) = match p["cursor"].as_str() {
+                    None => (vec!["t3", "t2"], Some("older")),
+                    Some("older") => (vec!["t1"], None),
+                    _ => panic!("unexpected cursor"),
+                };
+                let data = turns
+                    .into_iter()
+                    .map(|t| json!({"id":t,"status":"completed"}))
+                    .collect::<Vec<_>>();
+                ok(id, json!({"data":data,"nextCursor":next}));
             }
             "thread/items/list" | "thread/turns/list" => codex_ext::history(method, id, p, &mode),
             "thread/revert" => {

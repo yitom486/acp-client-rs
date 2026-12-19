@@ -153,6 +153,13 @@ impl Session {
             _ => Err(Error::MethodNotFound),
         }
     }
+    /// Exclude the specified Codex turn and everything after it from the new branch.
+    pub async fn fork_before(&mut self, turn_id: &str) -> Result<String, Error> {
+        match &mut self.0 {
+            Backend::Codex(c) => c.fork_before(turn_id).await,
+            _ => Err(Error::MethodNotFound),
+        }
+    }
     /// Create a branch, leaving this session at the original tip.
     pub async fn fork(&mut self) -> Result<String, Error> {
         match &mut self.0 {

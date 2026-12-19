@@ -132,6 +132,28 @@ async fn rejected_delete_preserves_the_parent_without_archiving_it() {
 }
 
 #[tokio::test]
+async fn fork_before_resolves_across_pages_and_never_falls_back_to_tip() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    codex::with_session(native(dir, "boundary"), dir, OpenMode::New, async |chat| {
+        assert_eq!(chat.fork_before(" ").await, Err(Error::Configuration));
+        assert_eq!(
+            chat.fork_before("missing").await,
+            Err(Error::ResourceNotFound)
+        );
+        assert_eq!(chat.fork_before("t1").await, Err(Error::MethodNotFound));
+        assert_eq!(chat.fork_before("t2").await?, "branch");
+        assert_eq!(chat.opened().id, "saved");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let log = fs::read_to_string(dir.join("log")).unwrap();
+    assert_eq!(log.matches("thread/fork").count(), 1);
+    assert!(!log.contains("thread/revert"));
+}
+
+#[tokio::test]
 async fn native_fork_is_inclusive_and_end_operations_are_distinct() {
     for op in ["unsubscribe", "archive", "delete"] {
         let tmp = tempdir().unwrap();

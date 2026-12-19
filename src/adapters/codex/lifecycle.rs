@@ -65,6 +65,39 @@ pub(super) async fn list_on(
 }
 
 impl Conversation {
+    /// Fork immediately before a saved turn, leaving the original thread unchanged.
+    /// App Server accepts an inclusive lastTurnId. A first turn has no predecessor
+    /// and returns MethodNotFound instead of silently forking at the current tip.
+    pub async fn fork_before(&mut self, turn_id: &str) -> Result<String, Error> {
+        if turn_id.trim().is_empty() {
+            return Err(Error::Configuration);
+        }
+        let previous = timeout(self.config.limits.setup, async {
+            let mut pages = self.turns(50)?;
+            let mut seen = std::collections::HashSet::new();
+            let mut found = false;
+            while let Some(page) = pages.next_page().await? {
+                for turn in page {
+                    if !seen.insert(turn.id.clone()) {
+                        return Err(Error::InvalidResponse);
+                    }
+                    if found {
+                        return Ok(turn.id);
+                    }
+                    found = turn.id == turn_id;
+                }
+            }
+            Err(if found {
+                Error::MethodNotFound
+            } else {
+                Error::ResourceNotFound
+            })
+        })
+        .await
+        .map_err(|_| Error::TimedOut)??;
+        self.fork(Some(&previous)).await
+    }
+
     /// Create a persistent branch through the specified turn (inclusive) or the tip.
     /// Continue on the parent. Open the returned ID with RestoreOnly to use the branch.
     pub async fn fork(&mut self, last_turn_id: Option<&str>) -> Result<String, Error> {
