@@ -37,6 +37,34 @@ fn model_option(chat: &stdio::Conversation) -> Result<&stdio::SessionConfigOptio
 
 use crate::adapters::runtime::execution::Target;
 impl Target<'_> {
+    pub(in crate::adapters::runtime) fn require_mcp_tool(
+        self,
+        server: &str,
+        tool: &str,
+    ) -> Result<(), Error> {
+        match self {
+            Self::Acp(c) => c.require_mcp_tool(server, tool),
+            Self::Codex(c) => c.require_mcp_tool(server, tool),
+            Self::Native(_) => Err(Error::UnsupportedMcp),
+        }
+    }
+    pub(in crate::adapters::runtime) fn monitor_mcp(
+        self,
+        server: &str,
+    ) -> Result<stdio::McpMonitor, Error> {
+        match self {
+            Self::Acp(c) => c.monitor_mcp(server),
+            Self::Codex(_) => Err(Error::MethodNotFound),
+            Self::Native(_) => Err(Error::UnsupportedMcp),
+        }
+    }
+    pub(in crate::adapters::runtime) async fn ensure_mcp(self) -> Result<(), Error> {
+        match self {
+            Self::Acp(c) => c.ensure_mcp().await,
+            Self::Codex(c) => c.ensure_mcp().await,
+            Self::Native(_) => Err(Error::UnsupportedMcp),
+        }
+    }
     pub(in crate::adapters::runtime) async fn set_thinking(self, value: &str) -> Result<(), Error> {
         match self {
             Self::Acp(c) => {
@@ -129,6 +157,19 @@ impl Target<'_> {
     }
 }
 impl Session {
+    /// Require this configured tool before each prompt. Does not grant permission.
+    pub async fn require_mcp_tool(&mut self, server: &str, tool: &str) -> Result<(), Error> {
+        self.with_target(async |t| t.require_mcp_tool(server, tool))
+            .await
+    }
+    /// Bind discoveries from the actual ACP session's transport. Codex checks its own catalog.
+    pub async fn monitor_mcp(&mut self, server: &str) -> Result<stdio::McpMonitor, Error> {
+        self.with_target(async |t| t.monitor_mcp(server)).await
+    }
+    /// Check registered requirements without sending a prompt. No requirements means no probe.
+    pub async fn ensure_mcp(&mut self) -> Result<(), Error> {
+        self.with_target(async |t| t.ensure_mcp().await).await
+    }
     async fn with_target<T>(
         &mut self,
         op: impl AsyncFnOnce(Target<'_>) -> Result<T, Error>,

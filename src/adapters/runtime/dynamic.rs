@@ -152,6 +152,28 @@ impl SessionGroup<'_> {
             _ => Err(Error::ResourceNotFound),
         }
     }
+    /// Require this configured tool on one idle route. Does not grant permission.
+    pub async fn require_mcp_tool(
+        &mut self,
+        id: &SessionId,
+        server: &str,
+        tool: &str,
+    ) -> Result<(), Error> {
+        self.with_target(id, async |t| t.require_mcp_tool(server, tool))
+            .await
+    }
+    /// Register a session-specific ACP monitor. Codex checks its own catalog.
+    pub async fn monitor_mcp(
+        &mut self,
+        id: &SessionId,
+        server: &str,
+    ) -> Result<stdio::McpMonitor, Error> {
+        self.with_target(id, async |t| t.monitor_mcp(server)).await
+    }
+    /// Check only the selected idle route's registered requirements without prompting.
+    pub async fn ensure_mcp(&mut self, id: &SessionId) -> Result<(), Error> {
+        self.with_target(id, async |t| t.ensure_mcp().await).await
+    }
     /// Fetch the selected route's model catalog. Pi uses provider/model IDs.
     pub async fn model_ids(&mut self, id: &SessionId) -> Result<Vec<String>, Error> {
         self.with_target(id, async |target| target.model_ids().await)

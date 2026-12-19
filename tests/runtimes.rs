@@ -571,6 +571,94 @@ async fn dialect_recognition_is_local_to_the_chosen_runtime() {
 }
 
 #[tokio::test]
+async fn runtime_mcp_requirements_are_isolated_and_do_not_grant_tools() {
+    use acp_client::adapters::{
+        mcp::{McpServer, McpServerStdio},
+        runtime::{Feature, NewSessionRequest, Support},
+    };
+    let dir = tempdir().unwrap();
+    let servers = || vec![McpServer::Stdio(McpServerStdio::new("math", "fixture"))];
+    let request = || NewSessionRequest::new(dir.path()).mcp_servers(servers());
+    let mut group = launch("opencode").sessions(dir.path()).unwrap();
+    let a = group.new_session(request()).await.unwrap().session_id;
+    let b = group.new_session(request()).await.unwrap().session_id;
+    for id in [&a, &b] {
+        group.require_mcp_tool(id, "math", "add").await.unwrap();
+    }
+    let ma = group.monitor_mcp(&a, "math").await.unwrap();
+    let mb = group.monitor_mcp(&b, "math").await.unwrap();
+    let mut first = ma.discovered_tools(&["subtract"]).unwrap();
+    let _second = mb.discovered_tools(&["add"]).unwrap();
+    assert_eq!(group.ensure_mcp(&a).await, Err(Error::McpUnavailable));
+    group.ensure_mcp(&b).await.unwrap();
+    first.replace_tools(&["add"]).unwrap();
+    group.ensure_mcp(&a).await.unwrap();
+    assert_eq!(
+        group
+            .capabilities(&a)
+            .unwrap()
+            .get(Feature::McpDiscovery)
+            .available,
+        Support::Yes
+    );
+    let (_, run) = group
+        .start_turn(PromptRequest::new(a.clone(), vec!["hold".into()]))
+        .unwrap();
+    assert_eq!(group.ensure_mcp(&a).await, Err(Error::SessionAlreadyOpen));
+    group.ensure_mcp(&b).await.unwrap();
+    drop(run);
+    ma.revoke();
+    assert_eq!(group.ensure_mcp(&a).await, Err(Error::McpUnavailable));
+    group.ensure_mcp(&b).await.unwrap();
+    group.disconnect().await.unwrap();
+    assert!(!mb.is_ready());
+
+    let options = stdio::SessionOptions {
+        mcp_servers: servers(),
+        ..Default::default()
+    };
+    let mut chat = launch("opencode")
+        .open_acp(dir.path(), OpenMode::New, options, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.require_mcp_tool("other", "add").await,
+        Err(Error::InvalidMcp)
+    );
+    chat.require_mcp_tool("math", "add").await.unwrap();
+    let monitor = chat.monitor_mcp("math").await.unwrap();
+    let _connection = monitor.discovered_tools(&["add"]).unwrap();
+    chat.ensure_mcp().await.unwrap();
+    monitor.revoke();
+    let (handle, run) = chat
+        .start_turn(PromptRequest::new(
+            chat.opened().id.clone(),
+            vec!["hold".into()],
+        ))
+        .unwrap();
+    assert_eq!(run.await.unwrap_err(), Error::McpUnavailable);
+    assert_eq!(
+        handle.snapshot().outcome,
+        acp_client::adapters::runtime::Outcome::NotSent
+    );
+    chat.disconnect().await.unwrap();
+    for name in ["pi", "claude"] {
+        let mut group = launch(name).sessions(dir.path()).unwrap();
+        assert_eq!(
+            group.new_session(request()).await.unwrap_err(),
+            Error::UnsupportedMcp
+        );
+        let mut chat = launch(name).open(dir.path(), OpenMode::New).await.unwrap();
+        assert_eq!(
+            chat.require_mcp_tool("math", "add").await,
+            Err(Error::UnsupportedMcp)
+        );
+        assert_eq!(chat.ensure_mcp().await, Err(Error::UnsupportedMcp));
+        chat.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn native_cancel_requires_both_ack_and_interrupted_terminal() {
     let dir = tempdir().unwrap();
     std::fs::write(dir.path().join("confirm"), "").unwrap();
