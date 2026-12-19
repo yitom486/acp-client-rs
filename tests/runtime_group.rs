@@ -438,6 +438,41 @@ async fn wait_for_activity(handle: &mut TurnHandle) {
     }
 }
 #[tokio::test]
+async fn identical_thread_ids_on_separate_connections_do_not_share_turn_controls() {
+    let left = tempdir().unwrap();
+    let right = tempdir().unwrap();
+    let mut a = group("codex", left.path());
+    let mut b = group("codex", right.path());
+    let id = a
+        .new_session(NewSessionRequest::new(left.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let other = b
+        .new_session(NewSessionRequest::new(right.path()))
+        .await
+        .unwrap()
+        .session_id;
+    assert_eq!(id, other);
+    let (mut ha, first) = a.start_turn(prompt(&id, "hold")).unwrap();
+    let (mut hb, second) = b.start_turn(prompt(&other, "hold")).unwrap();
+    let (cancelled, completed, ()) = tokio::join!(first, second, async {
+        tokio::join!(wait_for_activity(&mut ha), wait_for_activity(&mut hb));
+        assert!(ha.cancel());
+        while ha.snapshot().outcome == Outcome::Pending {
+            ha.changed().await.unwrap();
+        }
+        assert_eq!(hb.snapshot().outcome, Outcome::Pending);
+        hb.steer("continue").await.unwrap();
+    });
+    assert_eq!(cancelled.err(), Some(Error::Cancelled));
+    assert_eq!(ha.snapshot().outcome, Outcome::Cancelled);
+    assert_eq!(completed.unwrap().execution.outcome, Outcome::Completed);
+    a.disconnect().await.unwrap();
+    b.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn submit_during_an_existing_turn_then_release_just_one_route() {
     for name in ["codex", "pi", "opencode", "claude"] {
         let tmp = tempdir().unwrap();
