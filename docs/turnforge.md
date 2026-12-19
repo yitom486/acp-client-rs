@@ -4,7 +4,7 @@ TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统�
 
 ## 最小接入
 
-原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。使用下文的握手快照、组内模式与配置接口、批量取消及断线释放修复时，建议锁定 `cae28e8aa553a5f1d3c5b90a26e39b4db80f8911`。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。建议新接入锁定 `647fc4c19b514cd28b0927abd952970123e1c035`，包含 ACP 待审交互失效、模型目录刷新与 Codex 轮次核对。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
 
 ```toml
 [dependencies]
@@ -12,7 +12,7 @@ acp-client = { path = "../acp-client", default-features = false, features = ["ru
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 ```
 
-提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "206ddc0f971e25afeec10cbb345d8877ab4b9da9"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
+推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "647fc4c19b514cd28b0927abd952970123e1c035"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
 
 [可编译的双会话示例](../examples/turnforge.rs)展示了流式输出、延后提交 B、等待 A/B 各自的结果和清理。下面是一轮的核心调用，假设已在 Tokio 本地执行器中取得 `program: &Path` 和 `cwd: &Path`，两者均为可信绝对路径。
 
