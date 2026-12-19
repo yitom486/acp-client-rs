@@ -15,7 +15,7 @@ mod resources;
 pub use resources::{QueuePage, QueuedSubmission, Skill, SkillCatalog};
 mod usage;
 pub use super::forms::{Field, FormAnswer};
-pub use events::{ToolActivity, ToolEvent, ToolInfo};
+pub use events::{Detail, ToolActivity, ToolEvent, ToolInfo, TurnDetail};
 pub use history::{HistoryContent, HistoryItem, Pages, TurnSummary};
 pub use input::InputModalities;
 pub use models::{Model, list_models};

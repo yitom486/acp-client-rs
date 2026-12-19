@@ -215,6 +215,9 @@ impl Conversation {
             let method = string(&msg["method"])?;
             let params = &msg["params"];
             let matches = params["threadId"] == *thread && params["turnId"] == turn;
+            if matches {
+                self.config.detail(thread, &turn, method, &msg);
+            }
             if msg.get("id").is_some() {
                 requests.add(&self.config, msg, thread, &turn)?;
             } else if method == "serverRequest/resolved" && params["threadId"] == *thread {
@@ -367,6 +370,9 @@ async fn begin(
                 msg["method"].as_str(),
                 Some(
                     "thread/tokenUsage/updated"
+                        | "turn/plan/updated"
+                        | "turn/diff/updated"
+                        | "item/reasoning/summaryTextDelta"
                         | "item/agentMessage/delta"
                         | "item/started"
                         | "item/completed"

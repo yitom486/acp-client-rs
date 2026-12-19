@@ -475,6 +475,19 @@ fn main() {
                 if text == "delayed" {
                     std::thread::sleep(Duration::from_millis(180));
                 }
+                if text == "details" {
+                    for key in ["other", "saved"] {
+                        send(
+                            json!({"method":"turn/diff/updated","params":{"threadId":key,"turnId":turn,"diff":"patch"}}),
+                        );
+                        send(
+                            json!({"method":"item/reasoning/summaryTextDelta","params":{"threadId":key,"turnId":turn,"itemId":"reason","summaryIndex":1,"delta":"summary"}}),
+                        );
+                        send(
+                            json!({"method":"item/reasoning/textDelta","params":{"threadId":key,"turnId":turn,"delta":"private"}}),
+                        );
+                    }
+                }
                 if text == "bad" {
                     ok(&json!(999), json!({}));
                     continue;

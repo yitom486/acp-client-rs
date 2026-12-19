@@ -581,3 +581,32 @@ async fn native_skills_and_experimental_queue_keep_scope_and_real_receipts() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn details_keep_early_public_summary_and_diff_separate_from_text() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cfg = fixture(dir, "normal").with_turn_details(move |e| {
+        assert_eq!((e.thread_id, e.turn_id), ("saved", "t1"));
+        let value = match e.detail {
+            Detail::Diff { diff } => diff,
+            Detail::Summary {
+                item_id: "reason",
+                index: 1,
+                delta,
+            } => delta,
+            _ => panic!("unexpected event"),
+        };
+        tx.send(value.to_owned()).unwrap();
+    });
+    with_session(cfg, dir, OpenMode::New, async |chat| {
+        let mut text = String::new();
+        chat.prompt("details", |s| text.push_str(s)).await?;
+        assert_eq!(text, "details");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["patch", "summary"]);
+}

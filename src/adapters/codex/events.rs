@@ -171,3 +171,86 @@ pub(super) fn observe_children(
         events.child(id, Some(status), spawn);
     }
 }
+
+/// Opt-in, sensitive native detail. Never broadcast or mixed into assistant text.
+pub struct TurnDetail<'a> {
+    /// Matched active thread.
+    pub thread_id: &'a str,
+    /// Matched active turn.
+    pub turn_id: &'a str,
+    /// Only public summary deltas, aggregate patches and interaction identifiers.
+    pub detail: Detail<'a>,
+}
+
+/// Native data without a lossless general ACP mapping.
+#[non_exhaustive]
+pub enum Detail<'a> {
+    /// Replacement snapshot of the whole turn's unified diff, not a delta.
+    Diff {
+        /// May contain private file content.
+        diff: &'a str,
+    },
+    /// Public reasoning summary only.
+    Summary {
+        /// Reasoning item.
+        item_id: &'a str,
+        /// Zero-based summary part.
+        index: u64,
+        /// Incremental public text.
+        delta: &'a str,
+    },
+    /// A scoped server request. Observing it cannot grant permission.
+    Interaction {
+        /// Native RPC method.
+        method: &'a str,
+        /// Original JSON-RPC ID.
+        request_id: &'a Value,
+    },
+}
+
+impl super::Config {
+    /// Observe matched live detail synchronously. Do not log patches or block the reader.
+    pub fn with_turn_details(
+        mut self,
+        send: impl Fn(TurnDetail<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.details = Some(Box::new(send));
+        self
+    }
+    pub(super) fn detail(&self, thread_id: &str, turn_id: &str, method: &str, msg: &Value) {
+        let Some(send) = &self.details else { return };
+        let p = &msg["params"];
+        let detail = if let Some(request_id) = msg.get("id") {
+            Detail::Interaction { method, request_id }
+        } else {
+            match method {
+                "turn/diff/updated" => {
+                    let Some(diff) = p["diff"].as_str() else {
+                        return;
+                    };
+                    Detail::Diff { diff }
+                }
+                "item/reasoning/summaryTextDelta" => {
+                    let (Some(item_id), Some(index), Some(delta)) = (
+                        p["itemId"].as_str(),
+                        p["summaryIndex"].as_u64(),
+                        p["delta"].as_str(),
+                    ) else {
+                        return;
+                    };
+                    Detail::Summary {
+                        item_id,
+                        index,
+                        delta,
+                    }
+                }
+                _ => return,
+            }
+        };
+        send(TurnDetail {
+            thread_id,
+            turn_id,
+            detail,
+        });
+    }
+}

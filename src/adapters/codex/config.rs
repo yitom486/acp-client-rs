@@ -77,6 +77,7 @@ pub struct Config {
     pub(super) structured_forms: Option<super::structured::Handler>,
     pub(super) openai_forms: Option<Callback<McpForm, FormAnswer>>,
     pub(super) urls: Option<crate::adapters::elicitation::Handler>,
+    pub(super) details: Option<Box<dyn Fn(super::TurnDetail<'_>) + Send + Sync>>,
     pub(super) events: Option<Box<dyn Fn(ToolEvent) + Send + Sync>>,
     trusted: HashSet<(String, String)>,
 }
@@ -102,6 +103,7 @@ impl Default for Config {
             openai_forms: None,
             urls: None,
             events: None,
+            details: None,
             trusted: HashSet::new(),
         }
     }
