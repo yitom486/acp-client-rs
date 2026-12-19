@@ -155,6 +155,20 @@ impl Runtime {
     pub fn capabilities(&self) -> CapabilitySnapshot {
         CapabilitySnapshot::new(self.protocol, self.dialect)
     }
+
+    /// Project a real ACP initialize response from stdio::probe without a session.
+    /// A declaration alone does not establish current model availability.
+    pub fn negotiated_capabilities(
+        &self,
+        agent: &super::AgentCapabilities,
+    ) -> Result<CapabilitySnapshot, crate::Error> {
+        if self.protocol != Protocol::Acp {
+            return Err(crate::Error::MethodNotFound);
+        }
+        let mut snapshot = self.capabilities();
+        snapshot.handshake(agent, false);
+        Ok(snapshot)
+    }
 }
 impl CapabilitySnapshot {
     fn new(protocol: Protocol, dialect: Option<Dialect>) -> Self {
@@ -220,10 +234,7 @@ impl CapabilitySnapshot {
             self.local(f, true);
         }
     }
-    pub(super) fn acp(c: &stdio::Conversation) -> Self {
-        let mut s = Self::new(Protocol::Acp, Some(c.dialect()));
-        s.attached(c.is_attached());
-        let a = &c.info().agent_capabilities;
+    fn handshake(&mut self, a: &super::AgentCapabilities, attached: bool) {
         let life = &a.session_capabilities;
         let p = &a.prompt_capabilities;
         for (f, v) in [
@@ -240,8 +251,18 @@ impl CapabilitySnapshot {
             (Auth, a.auth.status.is_some()),
             (Quota, a.quota.is_some()),
         ] {
-            s.advertised(f, v);
+            let available = if v && !attached {
+                Support::Unknown
+            } else {
+                v.into()
+            };
+            self.evidence.insert(f, (v.into(), available));
         }
+    }
+    pub(super) fn acp(c: &stdio::Conversation) -> Self {
+        let mut s = Self::new(Protocol::Acp, Some(c.dialect()));
+        s.attached(c.is_attached());
+        s.handshake(&c.info().agent_capabilities, true);
         s.config = c.config_options().to_vec();
         (s.model, s.model_choices) = selection(c, Category::Model);
         (s.thinking, s.thinking_choices) = selection(c, Category::ThoughtLevel);
@@ -310,7 +331,20 @@ impl CapabilitySnapshot {
         if let Some(models) = c.cached_models() {
             s.model_choices = Some(models.iter().map(|m| m.model.clone()).collect());
             s.local(Models, true);
-            s.local(SelectModel, models.iter().any(|m| !m.efforts.is_empty()));
+            // The unified selector requires a unique model and an advertised default.
+            let mut counts = BTreeMap::new();
+            for model in models {
+                *counts.entry(&model.model).or_insert(0usize) += 1;
+            }
+            s.local(
+                SelectModel,
+                models.iter().any(|m| {
+                    counts[&m.model] == 1
+                        && m.default_effort
+                            .as_ref()
+                            .is_some_and(|e| m.efforts.contains(e))
+                }),
+            );
             let mut matching = models
                 .iter()
                 .filter(|m| m.id == c.model() || m.model == c.model());
@@ -336,9 +370,7 @@ impl CapabilitySnapshot {
         let mut s = Self::new(if c.pi { Protocol::Pi } else { Protocol::Claude }, None);
         s.attached(c.live());
         s.model = c.model.clone();
-        if !c.models.is_empty() {
-            s.model_choices = Some(c.models.clone());
-        }
+        s.model_choices = c.models.clone();
         s.thinking = c.thinking.clone();
         if c.commands_known {
             s.commands = Some(c.commands.clone());
@@ -354,9 +386,9 @@ impl CapabilitySnapshot {
             s.local(Compact, true);
             s.local(Steer, true);
         }
-        if !c.models.is_empty() {
+        if let Some(models) = &c.models {
             s.local(Models, true);
-            s.local(SelectModel, true);
+            s.local(SelectModel, !models.is_empty());
         }
         s.local(Approval, c.tools.reviewer.is_some());
         s.local(FileCheckpoint, c.tools.checkpoints);

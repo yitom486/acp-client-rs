@@ -25,7 +25,7 @@ pub(super) struct Settings {
     pub thinking: Option<String>,
     pub image: Option<bool>,
     pub model: Option<String>,
-    pub models: Vec<String>,
+    pub models: Option<Vec<String>>,
 }
 
 struct Opening<'a> {
@@ -81,7 +81,7 @@ pub(super) struct Chat {
     pub usage: Option<Usage>,
     pub reason: StopReason,
     pub model: Option<String>,
-    pub models: Vec<String>,
+    pub models: Option<Vec<String>>,
 }
 
 impl Chat {
@@ -481,19 +481,18 @@ impl Chat {
         Ok(self.commands.clone())
     }
     pub async fn model_ids(&mut self) -> Result<Vec<String>, Error> {
-        if self.pi && self.models.is_empty() {
+        if self.pi && self.models.as_ref().is_none_or(Vec::is_empty) {
             let data = self.control("get_available_models", json!({})).await?;
-            self.models = data["models"]
-                .as_array()
-                .ok_or(Error::InvalidResponse)?
-                .iter()
-                .map(|m| pi::model_id(m).ok_or(Error::InvalidResponse))
-                .collect::<Result<_, _>>()?;
+            self.models = Some(
+                data["models"]
+                    .as_array()
+                    .ok_or(Error::InvalidResponse)?
+                    .iter()
+                    .map(|m| pi::model_id(m).ok_or(Error::InvalidResponse))
+                    .collect::<Result<_, _>>()?,
+            );
         }
-        if self.models.is_empty() {
-            return Err(Error::MethodNotFound);
-        }
-        Ok(self.models.clone())
+        self.models.clone().ok_or(Error::MethodNotFound)
     }
     pub async fn select(&mut self, id: &str) -> Result<(), Error> {
         if self.model_ids().await?.iter().filter(|m| *m == id).count() != 1 {

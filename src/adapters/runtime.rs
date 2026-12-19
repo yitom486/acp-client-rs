@@ -33,9 +33,9 @@ pub use agent_client_protocol::v1::schema::{
     CloseSessionRequest, CloseSessionResponse, ListSessionsRequest, ListSessionsResponse,
     LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
     PromptResponse, QuotaStatusRequest, QuotaStatusResponse, ResumeSessionRequest,
-    ResumeSessionResponse, SessionArchiveFilter, SessionCapabilities, SessionId, SessionInfo,
-    SessionNotification, SessionUpdate, StopReason, UnarchiveSessionRequest,
-    UnarchiveSessionResponse, Usage,
+    ResumeSessionResponse, SessionArchiveFilter, SessionCapabilities, SessionConfigOptionValue,
+    SessionId, SessionInfo, SessionNotification, SessionUpdate, StopReason,
+    UnarchiveSessionRequest, UnarchiveSessionResponse, Usage,
 };
 #[cfg(feature = "runtimes")]
 pub use session::{Controls, Launch, Session, Turn, UsageSnapshot};

@@ -1395,6 +1395,100 @@ async fn tracked_codex_and_acp_keep_native_ids_and_reject_unavailable_steer() {
 }
 
 #[tokio::test]
+async fn handshake_only_projection_never_claims_a_live_model() {
+    use acp_client::adapters::{
+        runtime::{Feature, Support},
+        stdio,
+    };
+    for runtime in BUILTINS {
+        let exe = Path::new(env!("CARGO_BIN_EXE_runtime-test-agent"));
+        if runtime.protocol == Protocol::Acp {
+            let response = stdio::probe(runtime.acp_config(exe).unwrap(), Default::default())
+                .await
+                .unwrap();
+            let caps = runtime
+                .negotiated_capabilities(&response.agent_capabilities)
+                .unwrap();
+            let load = caps.get(Feature::Load);
+            assert_eq!(load.declared, Support::Yes);
+            assert_eq!(load.available, Support::Unknown);
+            assert_eq!(caps.get(Feature::Image).available, Support::No);
+            assert!(caps.model.is_none());
+        } else {
+            assert!(matches!(
+                runtime.negotiated_capabilities(&Default::default()),
+                Err(Error::MethodNotFound)
+            ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn explicit_empty_model_list_is_distinct_from_absent_command_catalog() {
+    use acp_client::adapters::runtime::{Feature, Support};
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("missing-commands"), "").unwrap();
+    let mut c = launch("claude")
+        .open(tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+    assert!(c.model_ids().await.unwrap().is_empty());
+    assert_eq!(c.command_names().await.unwrap(), None);
+    let caps = c.capabilities();
+    assert_eq!(caps.model_choices, Some(vec![]));
+    assert_eq!(caps.get(Feature::SelectModel).available, Support::No);
+    assert_eq!(caps.get(Feature::Commands).available, Support::Unknown);
+    assert_eq!(c.set_mode("plan").await, Err(Error::MethodNotFound));
+    c.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn unrecognized_catalog_entries_do_not_imply_an_empty_catalog() {
+    use acp_client::adapters::runtime::{Feature, Support};
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("unknown-catalog"), "").unwrap();
+    let mut c = launch("claude")
+        .open(tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+    assert_eq!(c.command_names().await.unwrap(), None);
+    let caps = c.capabilities();
+    assert_eq!(caps.model_choices, None);
+    assert_eq!(caps.get(Feature::SelectModel).available, Support::Unknown);
+    assert_eq!(caps.get(Feature::Commands).available, Support::Unknown);
+    c.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn modes_use_the_advertised_acp_method_and_refresh_the_snapshot() {
+    use acp_client::adapters::{runtime::Session, stdio};
+    for mode in ["legacy", "dual"] {
+        let tmp = tempdir().unwrap();
+        let config = stdio::AcpAgentConfig::new(env!("CARGO_BIN_EXE_acp-test-agent"))
+            .arg(tmp.path().to_str().unwrap())
+            .arg(mode);
+        let mut session = Session::from(
+            stdio::Connection::open(config, tmp.path(), OpenMode::New, stdio::Limits::default())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(session.capabilities().mode.as_deref(), Some("read"));
+        session.set_mode("plan").await.unwrap();
+        assert_eq!(session.capabilities().mode.as_deref(), Some("plan"));
+        session.disconnect().await.unwrap();
+        let log = std::fs::read_to_string(tmp.path().join("events")).unwrap();
+        assert_eq!(
+            log.matches("session/set_mode").count(),
+            usize::from(mode == "legacy")
+        );
+        assert_eq!(
+            log.matches("session/set_config_option").count(),
+            usize::from(mode == "dual")
+        );
+    }
+}
+
+#[tokio::test]
 async fn capability_evidence_keeps_unknown_separate_from_unsupported() {
     use acp_client::adapters::runtime::{Feature::*, Support::*};
     let initial = lookup("opencode").unwrap().capabilities();
@@ -1430,6 +1524,8 @@ async fn capability_evidence_keeps_unknown_separate_from_unsupported() {
     assert_eq!(chat.capabilities().get(Audio).available, Unknown);
     chat.model_ids().await.unwrap();
     assert_eq!(chat.capabilities().get(Audio).available, No);
+    assert_eq!(chat.capabilities().get(SelectModel).available, No);
+    assert_eq!(chat.select_model("big").await, Err(Error::Configuration));
     chat.codex_mut()
         .unwrap()
         .select_model("big", "high")

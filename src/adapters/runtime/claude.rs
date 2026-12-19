@@ -61,21 +61,24 @@ pub(super) async fn open(
                 }
                 let data = &msg["response"]["response"];
                 if let Some(commands) = data["commands"].as_array() {
-                    settings.commands_known = true;
                     settings.commands = commands
                         .iter()
                         .filter_map(|c| c["name"].as_str().or_else(|| c.as_str()))
+                        .filter(|v| !v.is_empty())
                         .map(str::to_owned)
                         .collect();
+                    settings.commands_known = commands.is_empty() || !settings.commands.is_empty();
                 }
                 settings.model = data["model"].as_str().map(str::to_owned);
                 if let Some(models) = data["models"].as_array() {
-                    settings.models = models
+                    let ids: Vec<_> = models
                         .iter()
                         .filter_map(|m| m["value"].as_str().or_else(|| m["id"].as_str()))
                         .filter(|v| !v.is_empty())
                         .map(str::to_owned)
                         .collect();
+                    // An unrecognized wire format is not an explicit empty catalog.
+                    settings.models = (models.is_empty() || !ids.is_empty()).then_some(ids);
                 }
                 return Ok((process, id));
             }

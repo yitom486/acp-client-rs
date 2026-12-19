@@ -452,6 +452,16 @@ fn claude(msg: &Value, id: &str) {
             } else {
                 "fixture"
             };
+            if std::path::Path::new("unknown-catalog").exists() {
+                return send(
+                    json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success","response":{"models":[{}],"commands":[{}]}}}),
+                );
+            }
+            if std::path::Path::new("missing-commands").exists() {
+                return send(
+                    json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success","response":{"models":[]}}}),
+                );
+            }
             send(
                 json!({"type":"control_response","response":{"request_id":msg["request_id"],"subtype":"success","response":{"models":[{"value":"b"}],"commands":[{"name":command}]}}}),
             );

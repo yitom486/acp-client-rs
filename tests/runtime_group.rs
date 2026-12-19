@@ -676,6 +676,37 @@ async fn dropped_or_disconnected_dynamic_turn_is_not_replayed() {
     let _ = g.disconnect().await;
 }
 #[tokio::test]
+async fn config_is_scoped_to_the_idle_route_while_a_sibling_runs() {
+    let tmp = tempdir().unwrap();
+    let mut g = group("opencode", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let (mut handle, run) = g.start_turn(prompt(&a, "hold")).unwrap();
+    let (result, ()) = tokio::join!(run, async {
+        wait_for_activity(&mut handle).await;
+        assert_eq!(g.set_mode(&a, "plan").await, Err(Error::SessionAlreadyOpen));
+        assert_eq!(
+            g.set_config_option(&a, "llm", "b").await,
+            Err(Error::SessionAlreadyOpen)
+        );
+        g.set_config_option(&b, "llm", "b").await.unwrap();
+        assert_eq!(g.capabilities(&b).unwrap().model.as_deref(), Some("b"));
+        assert_eq!(g.capabilities(&a).unwrap().model.as_deref(), Some("a"));
+        handle.cancel();
+    });
+    assert_eq!(result.err(), Some(Error::Cancelled));
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn group_controls_share_model_and_thinking_validation() {
     for (name, target) in [("opencode", "b"), ("claude", "b"), ("pi", "org/b")] {
         let tmp = tempdir().unwrap();

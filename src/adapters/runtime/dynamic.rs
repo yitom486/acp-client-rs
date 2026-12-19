@@ -167,6 +167,24 @@ impl SessionGroup<'_> {
         self.with_target(id, async |target| target.set_thinking(value).await)
             .await
     }
+    /// Change the mode of a single idle ACP session.
+    pub async fn set_mode(&mut self, id: &SessionId, mode: &str) -> Result<(), Error> {
+        self.run_acp(id, async |chat| chat.set_mode(mode).await)
+            .await
+    }
+    /// Apply a declared config option only to the selected idle ACP session.
+    pub async fn set_config_option(
+        &mut self,
+        id: &SessionId,
+        key: &str,
+        value: impl Into<stdio::SessionConfigOptionValue>,
+    ) -> Result<(), Error> {
+        let value = value.into();
+        self.run_acp(id, async move |chat| {
+            chat.set_config_option(key, value).await
+        })
+        .await
+    }
     /// Query registered commands. None means the catalog has not arrived.
     pub async fn command_names(&mut self, id: &SessionId) -> Result<Option<Vec<String>>, Error> {
         self.with_target(id, async |target| target.command_names().await)

@@ -110,6 +110,7 @@ impl Target<'_> {
                 .available_commands()
                 .map(|list| list.iter().map(|cmd| cmd.name.clone()).collect())),
             Self::Codex(_) => Err(Error::MethodNotFound),
+            Self::Native(c) if !c.pi && !c.commands_known => Ok(None),
             Self::Native(c) => c.command_names().await.map(Some),
         }
     }
@@ -136,6 +137,25 @@ impl Session {
     /// Use a native level or an advertised ACP thought-level ID. Claude accepts a numeric token budget.
     pub async fn set_thinking(&mut self, value: &str) -> Result<(), Error> {
         self.with_target(async |target| target.set_thinking(value).await)
+            .await
+    }
+    /// Apply an advertised mode through the ACP config or legacy mode API.
+    pub async fn set_mode(&mut self, mode: &str) -> Result<(), Error> {
+        self.acp_mut()
+            .ok_or(Error::MethodNotFound)?
+            .run(async |chat| chat.set_mode(mode).await)
+            .await
+    }
+    /// Apply an advertised ACP setting. Native protocol controls stay separate.
+    pub async fn set_config_option(
+        &mut self,
+        id: &str,
+        value: impl Into<stdio::SessionConfigOptionValue>,
+    ) -> Result<(), Error> {
+        let value = value.into();
+        self.acp_mut()
+            .ok_or(Error::MethodNotFound)?
+            .run(async move |chat| chat.set_config_option(id, value).await)
             .await
     }
     /// Latest command names. ACP returns None until a snapshot arrives. Pi queries the CLI.
