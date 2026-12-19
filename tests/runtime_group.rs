@@ -321,3 +321,78 @@ async fn initial_option_and_system_prompt_require_advertised_capabilities() {
     assert_eq!(g.session_ids(), [id]);
     g.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn unarchive_checks_archived_workspace_and_correlates_the_reply() {
+    let tmp = tempdir().unwrap();
+    let cwd = tmp.path();
+    let launch = Launch::new(
+        lookup("codex").unwrap(),
+        Path::new(env!("CARGO_BIN_EXE_codex-test-server")),
+    );
+    let req = || UnarchiveSessionRequest::new("second");
+    let tag: agent_client_protocol::v1::schema::Meta =
+        serde_json::from_str(r#"{"test":"archive"}"#).unwrap();
+    assert_eq!(
+        launch
+            .unarchive_session(cwd, req().meta(Some(tag.clone())))
+            .await
+            .unwrap_err(),
+        Error::Configuration
+    );
+    assert_eq!(
+        launch
+            .unarchive_session(cwd, UnarchiveSessionRequest::new(" "))
+            .await
+            .unwrap_err(),
+        Error::EmptySessionId
+    );
+    assert!(!cwd.join("log").exists());
+    fs::write(cwd.join("mode"), "unarchive").unwrap();
+    assert_eq!(
+        launch
+            .unarchive_session(cwd, UnarchiveSessionRequest::new("missing"))
+            .await
+            .unwrap_err(),
+        Error::ResourceNotFound
+    );
+    assert!(
+        !fs::read_to_string(cwd.join("log"))
+            .unwrap()
+            .contains("thread/unarchive")
+    );
+    launch.unarchive_session(cwd, req()).await.unwrap();
+    for mode in ["unarchive-wrong-id", "unarchive-wrong-cwd"] {
+        fs::write(cwd.join("mode"), mode).unwrap();
+        assert_eq!(
+            launch.unarchive_session(cwd, req()).await.unwrap_err(),
+            Error::SessionMismatch
+        );
+    }
+    let log = fs::read_to_string(cwd.join("log")).unwrap();
+    assert_eq!(log.matches("thread/unarchive").count(), 3);
+    assert!(!log.contains("thread/start") && !log.contains("thread/resume"));
+    let program = Path::new(env!("CARGO_BIN_EXE_runtime-test-agent"));
+    let acp = Launch::new(lookup("opencode").unwrap(), program);
+    let response = acp
+        .unarchive_session(
+            cwd,
+            UnarchiveSessionRequest::new("persisted").meta(Some(tag.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.meta, Some(tag));
+    assert_eq!(
+        acp.unarchive_session(cwd, req()).await.unwrap_err(),
+        Error::ResourceNotFound
+    );
+    for name in ["claude", "pi"] {
+        assert_eq!(
+            Launch::new(lookup(name).unwrap(), program)
+                .unarchive_session(cwd, req())
+                .await
+                .unwrap_err(),
+            Error::MethodNotFound
+        );
+    }
+}

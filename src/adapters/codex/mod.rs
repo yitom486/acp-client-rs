@@ -9,7 +9,7 @@ mod history;
 mod input;
 mod lifecycle;
 mod models;
-pub use lifecycle::list_sessions;
+pub use lifecycle::{list_sessions, unarchive};
 mod recovery;
 mod usage;
 pub use super::forms::{Field, FormAnswer};

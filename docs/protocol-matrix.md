@@ -28,7 +28,7 @@
 | `session/fork` | 分支 | forkSession | fork / fork_at | 按末尾或已授权的游标分支 |
 | `session/rewind` | 回退 | rewindSession | rewind | 只接受活动轮次已公布且可回退的游标，要求通知和回执 |
 | `session/archive` | 归档 | 原生协议另有映射 | archive | 按 archive 声明，结束本地会话 |
-| `session/unarchive` | 取消归档 | 通用 | unarchive | 按 archive 声明，独立连接 |
+| `session/unarchive` | 取消归档 | 通用 | Launch::unarchive_session / stdio::unarchive | 统一入口检查工作区归档列表，Codex 使用 thread/unarchive |
 | `session/close` | 关闭 | closeSession | SessionGroup::close_session / close | 释放远端会话，不自动删除历史 |
 | `session/delete` | 删除 | deleteSession | delete | 需要 delete，不能以归档代替 |
 | `session/update` | 会话更新通知 | subscribeSession | on_update / subscribe | 按下文说明过滤和映射 |

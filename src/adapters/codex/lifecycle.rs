@@ -21,6 +21,27 @@ pub async fn list_sessions(
     .await
 }
 
+/// Unarchive a saved thread in this workspace. Never resume or create a thread.
+pub async fn unarchive(config: &Config, cwd: &Path, id: &str) -> Result<(), Error> {
+    if id.trim().is_empty() {
+        return Err(Error::EmptySessionId);
+    }
+    inspect(config, cwd, async |wire, _| {
+        sessions::require_archived(async |cursor| {
+            let page = list_on(wire, cwd, true, cursor.as_deref()).await?;
+            Ok((page.sessions.iter().any(|s| s.id == id), page.next_cursor))
+        })
+        .await?;
+        let reply = wire.rpc("thread/unarchive", json!({"threadId":id})).await?;
+        let thread = &reply["thread"];
+        if string(&thread["id"])? != id || Path::new(string(&thread["cwd"])?) != cwd {
+            return Err(Error::SessionMismatch);
+        }
+        Ok(())
+    })
+    .await
+}
+
 pub(super) async fn list_on(
     wire: &mut Wire,
     cwd: &Path,

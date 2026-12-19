@@ -88,7 +88,23 @@ fn main() {
                     );
                 }
             }
+            "thread/unarchive" => {
+                assert_eq!(p, &json!({"threadId":"second"}));
+                let mut cwd = std::env::current_dir().unwrap();
+                if mode == "unarchive-wrong-cwd" {
+                    cwd.push("other");
+                }
+                let tid = if mode == "unarchive-wrong-id" {
+                    "other"
+                } else {
+                    "second"
+                };
+                ok(id, json!({"thread":{"id":tid,"cwd":cwd}}));
+            }
             "thread/list" => {
+                if mode.starts_with("unarchive") {
+                    assert_eq!(p["archived"], true);
+                }
                 assert_eq!(p["cwd"], json!(std::env::current_dir().unwrap()));
                 let first = p["cursor"].is_null();
                 ok(

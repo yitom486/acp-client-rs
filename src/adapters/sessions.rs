@@ -50,3 +50,23 @@ pub(super) fn validate_page<'a>(
     }
     Ok(())
 }
+
+/// Only mutate an archived ID after a matching workspace-filtered listing.
+#[cfg(feature = "codex")]
+pub(super) async fn require_archived(
+    mut page: impl AsyncFnMut(Option<String>) -> Result<(bool, Option<String>), Error>,
+) -> Result<(), Error> {
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    loop {
+        let (found, next) = page(cursor).await?;
+        if found {
+            return Ok(());
+        }
+        let next = next.ok_or(Error::ResourceNotFound)?;
+        if !seen.insert(next.clone()) {
+            return Err(Error::InvalidResponse);
+        }
+        cursor = Some(next);
+    }
+}

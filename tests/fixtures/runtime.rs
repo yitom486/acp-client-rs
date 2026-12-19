@@ -115,6 +115,7 @@ fn acp(msg: &Value, pending: &mut Value) {
             json!({"protocolVersion":1,"authMethods":[{"id":"local","name":"Local"}],"agentCapabilities":{"loadSession":true,
         "auth":{"status":{},"logout":{}},"quota":{},"providers":{},"sessionCapabilities":{"fork":{},"status":{},"title":{},"options":{},"archive":{},"close":{},"list":{}}}})
         }
+        "session/list" if msg["params"]["cursor"] == "page2" => json!({"sessions":[]}),
         "session/list" => {
             json!({"sessions":[{"sessionId":"persisted","cwd":msg["params"]["cwd"],"title":"saved","_meta":{"kept":true}}],"nextCursor":"page2"})
         }
@@ -148,7 +149,8 @@ fn acp(msg: &Value, pending: &mut Value) {
             json!({})
         }
         "auth/status" => json!({"state":"authenticated"}),
-        "logout" | "session/unarchive" => json!({}),
+        "logout" => json!({}),
+        "session/unarchive" => json!({"_meta":msg["params"]["_meta"]}),
         "quota/status" => json!({"pools":[]}),
         "session/options" => json!({"configOptions":options("a")}),
         "session/status" => json!({"status":"open"}),

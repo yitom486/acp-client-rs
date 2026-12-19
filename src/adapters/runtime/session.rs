@@ -148,6 +148,51 @@ impl<'a> Launch<'a> {
         config.program = self.program.to_owned();
         codex::Conversation::open(config, cwd, mode).await
     }
+    fn codex_config(&self) -> codex::Config {
+        let mut config = codex::Config::default();
+        config.program = self.program.to_owned();
+        config.limits = self.limits;
+        config
+    }
+
+    /// Unarchive an explicitly authorized, listed session on a fresh connection.
+    /// No prompt is sent. On ambiguous errors check the archive before retrying.
+    pub async fn unarchive_session(
+        &self,
+        cwd: &Path,
+        request: super::UnarchiveSessionRequest,
+    ) -> Result<super::UnarchiveSessionResponse, Error> {
+        if !cwd.is_absolute() {
+            return Err(Error::RelativeDirectory);
+        }
+        if !self.program.is_absolute() {
+            return Err(Error::Configuration);
+        }
+        let id = request.session_id.0.as_ref();
+        if id.trim().is_empty() {
+            return Err(Error::EmptySessionId);
+        }
+        match self.runtime.protocol {
+            Protocol::Acp => {
+                stdio::unarchive_session(
+                    self.runtime.acp_config(self.program)?,
+                    cwd,
+                    request,
+                    self.limits,
+                )
+                .await
+            }
+            Protocol::Codex => {
+                if request.meta.is_some() {
+                    return Err(Error::Configuration);
+                }
+                let config = self.codex_config();
+                codex::unarchive(&config, cwd, id).await?;
+                Ok(super::UnarchiveSessionResponse::new())
+            }
+            _ => Err(Error::MethodNotFound),
+        }
+    }
     /// Read one page without starting a conversation.
     pub async fn list_sessions(
         &self,
@@ -170,9 +215,7 @@ impl<'a> Launch<'a> {
                 .await
             }
             Protocol::Codex => {
-                let mut config = codex::Config::default();
-                config.program = self.program.to_owned();
-                config.limits = self.limits;
+                let config = self.codex_config();
                 codex::list_sessions(&config, cwd, archived, cursor).await
             }
             _ => Err(Error::MethodNotFound),

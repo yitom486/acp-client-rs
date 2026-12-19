@@ -90,6 +90,45 @@ pub(crate) async fn list_page(
         .map_err(|_| Error::Disconnected)?
 }
 
+#[cfg(feature = "runtimes")]
+pub(crate) async fn unarchive_session(
+    agent: AcpAgentConfig,
+    cwd: &Path,
+    request: agent_client_protocol::v1::schema::UnarchiveSessionRequest,
+    limits: Limits,
+) -> Result<agent_client_protocol::v1::schema::UnarchiveSessionResponse, Error> {
+    Client
+        .v1()
+        .connect_with(AcpAgent::new(agent), async move |cx| {
+            Ok(timeout(limits.setup, async {
+                let backend = AcpV1::initialize(cx).await?;
+                sessions::require_archived(async |cursor| {
+                    let req = ListSessionsRequest::new()
+                        .archived(SessionArchiveFilter::Only)
+                        .cursor(cursor);
+                    let page = backend.list_page(cwd, req).await?;
+                    Ok((
+                        page.sessions
+                            .iter()
+                            .any(|s| s.session_id == request.session_id),
+                        page.next_cursor,
+                    ))
+                })
+                .await?;
+                backend
+                    .connection
+                    .send_request(request)
+                    .block_task()
+                    .await
+                    .map_err(classify)
+            })
+            .await
+            .unwrap_or(Err(Error::TimedOut)))
+        })
+        .await
+        .map_err(|_| Error::Disconnected)?
+}
+
 impl AcpV1 {
     pub(super) async fn list_page(
         &self,

@@ -83,6 +83,7 @@ async fn compare(agent: &'static Runtime, exe: &Path, cwd: &Path) -> Result<(), 
 | `release` | 移除本地订阅 | 取消有效线程订阅 | 停止单个进程 |
 
 - `agent_capabilities()` 对 ACP 返回原始握手能力，首次握手前返回 `None`。原生协议只映射可确认的能力。具体模型仍可能限制输入类型。选择恢复方式时分别检查 `session_capabilities.resume` 和 `load_session`。两种恢复都不会自行替换成新会话。
+- `Launch::unarchive_session(cwd, UnarchiveSessionRequest::new(id))` 在独立连接上分页查找指定工作区内的归档记录，匹配后才取消归档，不新建或恢复会话。标准 ACP 需要声明列表和归档能力，保留请求和响应的 `_meta`。Codex 拒绝请求元数据，校验返回的线程 ID 和工作目录。超时、断线或回执不符时先重新查询实际结果。显式授权仍由宿主负责。
 - `session_ids()` 列出本地绑定的会话。`list_sessions(ListSessionsRequest::new())` 分页查询工作区内持久化会话。已打开组会复用连接，首次打开前使用临时连接。Codex 支持分别列出活跃或已归档的记录。
 - `prompt_many` 是本库的并发方法。每个元素仍是一次独立的 `session/prompt`，不增加协议方法。传入固定长度数组，结果按输入顺序返回。重复 ID、未知目标或请求格式错误会在发送前拒绝。连接故障可能影响整组，单轮错误保留在相应结果中。
 - 先取得 `let cancel = group.cancellation();`，在另一个任务或通知回调中调用 `cancel.cancel(CancelNotification::new(id))?`。返回 `true` 表示信号已送达，仍需等待对应的 `PromptResponse`。没有正在运行的轮次时返回 `false`。Claude 和 Pi 中断后要释放原进程再严格恢复。

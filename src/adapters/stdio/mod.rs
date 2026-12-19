@@ -20,7 +20,7 @@ pub use group::SessionGroup;
 mod host;
 mod lifecycle;
 #[cfg(feature = "runtimes")]
-pub(crate) use lifecycle::list_page;
+pub(crate) use lifecycle::{list_page, unarchive_session};
 pub use lifecycle::{list_sessions, probe};
 mod modes;
 mod notifications;

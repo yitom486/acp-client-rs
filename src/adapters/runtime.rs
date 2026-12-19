@@ -21,7 +21,8 @@ pub use agent_client_protocol::v1::schema::{
     ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
     NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
     ResumeSessionResponse, SessionArchiveFilter, SessionCapabilities, SessionId, SessionInfo,
-    SessionNotification, SessionUpdate, StopReason, Usage,
+    SessionNotification, SessionUpdate, StopReason, UnarchiveSessionRequest,
+    UnarchiveSessionResponse, Usage,
 };
 #[cfg(feature = "runtimes")]
 pub use session::{Controls, Launch, Session, Turn};
