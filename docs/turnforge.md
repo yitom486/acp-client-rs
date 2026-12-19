@@ -4,7 +4,7 @@ TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统�
 
 ## 最小接入
 
-原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。建议新接入锁定 `bbeb93f5cfa73dbcfcdb7674aa37dee8e3bd3bb7`，包含 ACP 待审交互失效、模型目录刷新、Codex 轮次核对、文件变更回调、Claude 任务快照与中断确认修复，以及统一的 MCP 就绪检查。详见[原生 CLI 实测](cli-validation.md)。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+建议新接入锁定 `d980a0a324d49cdb2b8acffb7e85cdd43ee9b7b0`，包含统一 MCP 检查、Claude 动态服务配置与 Pi 显式配置目录。详见[原生 CLI 实测](cli-validation.md)。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
 
 ```toml
 [dependencies]
@@ -12,7 +12,7 @@ acp-client = { path = "../acp-client", default-features = false, features = ["ru
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 ```
 
-推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "bbeb93f5cfa73dbcfcdb7674aa37dee8e3bd3bb7"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
+推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "d980a0a324d49cdb2b8acffb7e85cdd43ee9b7b0"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
 
 [可编译的双会话示例](../examples/turnforge.rs)展示了流式输出、延后提交 B、等待 A/B 各自的结果和清理。下面是一轮的核心调用，假设已在 Tokio 本地执行器中取得 `program: &Path` 和 `cwd: &Path`，两者均为可信绝对路径。
 
@@ -111,7 +111,7 @@ Codex 和 Pi 的空闲会话可显式调用 `session.refresh_model_ids().await` 
 | Slash Commands | 🟡 `command_names`、`Session::wait_for_command_names` | 等待首份目录仅用于 ACP。Claude 使用初始化目录和 `commands_changed`，Pi 主动查询。Codex Skills 不等于命令。 |
 | 有序多模态 | 🟡 `PromptRequest::new(id, blocks)` | 原顺序校验。ACP 按声明接受图片、音频、嵌入资源和资源链接。Codex 图片、音频核实模型。Claude 文本与图片，Pi 要求非空文本在图片前。 |
 | 任意本地文件路径 | ❌ `Feature::File` | 不自动读取、上传或重排文件。宿主授权后按模型能力构造资源或媒体块。 |
-| MCP、发现及撤销 | 🟡 `Session` 和 `SessionGroup` 的 `require_mcp_tool`、`ensure_mcp`、`monitor_mcp` | 组方法首参传 `&SessionId`。Codex 走线程原生检查，标准 ACP 需要同一传输的发现证据。权限与服务管理见[绑定规范](bindings.md#mcp-管理边界)。 |
+| MCP、发现及撤销 | 🟡 `Session` 和 `SessionGroup` 的 `require_mcp_tool`、`ensure_mcp`、`monitor_mcp` | 组方法首参传 `&SessionId`。Codex 和 Claude 可检查原生目录，标准 ACP 需要同一传输的发现证据。Pi 仅通过 `NativeTools::with_pi_mcp` 启用受信任配置。权限与服务管理见[绑定规范](bindings.md#mcp-管理边界)。 |
 | Skills | 🟡 Codex `Conversation::skills(force_reload)`、`SessionEvent::SkillsChanged` | 当前工作区目录摘要，保留启用状态及错误数量。 |
 | 公开的后台活动 | 🟡 `subscribe`、`children`、`tasks` | 子会话和 Claude 任务各自保留最近 256 个标识。没有通用后台任务控制、完整历史或自动接管。 |
 | 原生 Code Mode、PTC | ❌ `Feature::CodeMode` / `Ptc` | 当前绑定没有可验证的调用入口。⚪ 可选 Code Mode 和调度由 TurnForge 负责。 |

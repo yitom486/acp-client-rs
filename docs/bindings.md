@@ -50,14 +50,14 @@
 
 MCP [协议版本](https://modelcontextprotocol.io/docs/2026-07-28/learn/versioning)按日期标记，SDK 包版本独立演进。联测用官方 SDK 的 `ClientLifecycleMode::Discover` 指定 `2026-07-28`，再用各 CLI 自身的协议实现分别测试。[联测记录](cli-validation.md#turnforge-mcp-联测)列出传输与限制。
 
-用 `NewSessionRequest::new(cwd).mcp_servers(servers)` 向组传入服务，单会话使用 `Launch::open_codex` 的 `Config` 或 `Launch::open_acp` 的 `SessionOptions`。已有会话可在空闲时登记必须具备的工具。下例针对 Codex 线程。
+用 `NewSessionRequest::new(cwd).mcp_servers(servers)` 给标准 ACP、Codex 和 Claude 会话组传入服务。单会话使用 `Launch::open_codex` 的 `Config`、`Launch::open_acp` 的 `SessionOptions` 或 `Launch::open_native` 的 `NativeTools::with_claude_mcp_servers`。Pi 使用独立的配置目录。空闲时可登记必需的工具，下例适用于 Codex 和已配置服务的 Claude 会话。
 
 ```rust
 group.require_mcp_tool(&id, "turnforge-memory", "memory_search").await?;
 group.ensure_mcp(&id).await?;
 ```
 
-`Session` 省略第一个会话 ID 参数。登记后每轮发送前都会核验。未登记任何要求时，`ensure_mcp` 成功不代表发现了工具。Codex 通过原生状态查询检查，调用 `monitor_mcp` 返回 `MethodNotFound`。Claude 和 Pi 当前接入返回 `UnsupportedMcp`。
+`Session` 省略第一个会话 ID 参数。登记后每轮发送前都会核验。未登记任何要求时，`ensure_mcp` 成功不代表发现了工具。Codex 与 Claude 通过原生状态查询检查，调用 `monitor_mcp` 返回 `MethodNotFound`。Pi 无此项发现能力。
 
 标准 ACP 使用 `group.monitor_mcp(&id, server).await?` 获取监视器。只在能够观察 **该会话真实使用的 MCP 传输** 时登记。若 CLI 内部持有连接，宿主独立建立的 rmcp 探测连接只能验证服务可达，不能把它的结果登记给 CLI。此时让 CLI 自行发现，按实际调用核对结果。若业务必须在发送前证明工具就绪而证据不足，应停止发送。
 
@@ -79,7 +79,30 @@ Claude 的[原生分支](runtimes.md#claude-分支)由宿主另开会话并重�
 
 [Claude Code CLI](https://code.claude.com/docs/en/cli-reference) 可按 ID 恢复会话。[Pi RPC](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md) 提供 `new_session` 和按文件切换的 `switch_session`。切换当前会话与同时路由多个会话的请求、通知和取消属于不同操作。
 
-当前实现选择每个会话独立进程，允许不同会话并发。两者均支持新建、按完整 UUID 恢复、提问和取消。发送后取消会丢弃该进程，继续前需释放并严格恢复。统一入口尚未提供这两个后端的远端列表、历史加载或远端关闭，传入非空 MCP 服务列表会返回 `UnsupportedMcp`。这些是当前接入范围，不能据此推断 CLI 的其他模式也缺少相关功能。
+两个后端都按会话启动独立进程，支持新建、按完整 UUID 恢复、提问和取消。发送后取消会丢弃该进程，继续前需释放并严格恢复。统一入口尚未提供这两个后端的远端列表、历史加载或远端关闭。
+
+**Claude** 保留 `--strict-mcp-config`。通过 stream-json 的 `mcp_set_servers` 传递 stdio 或 Streamable HTTP 服务，参数、请求头和服务环境变量不写入 Claude 启动参数。服务名只接受 ASCII 字母、数字、连字符和下划线，不能含双下划线。打开时检查 `added`、`errors` 和 `mcp_status`。已连接只表示服务可达。通过 `require_mcp_tool` 指定工具后，提示发送前再次检查目录。工具缺失时返回 `McpUnavailable`，本次轮次为 `NotSent`。恢复、分支时由宿主重新提供配置和权限。
+
+```rust
+let tools = NativeTools::default()
+    .with_claude_mcp_servers(servers)?
+    .with_claude_reviewer(review);
+let mut chat = launch.open_native(cwd, OpenMode::New, tools).await?;
+chat.require_mcp_tool("turnforge-memory", "memory_search").await?;
+chat.ensure_mcp().await?;
+```
+
+`review` 要核对当前身份、会话、完整工具名和输入。Claude 的示例工具名是 `mcp__turnforge-memory__memory_search`。回调只接收 CLI 发来的请求，实际执行前仍由服务端鉴权。会话组用 `with_native_tools` 注册回调，服务描述只放在组的 SDK 请求里。
+
+**Pi** 1.8.0 通过 `mcp.json` 加载服务，没有在 RPC 请求中配置单会话服务的入口。默认禁用 MCP。启用时由宿主提供受信任的 Pi 配置目录和完整工具名。配置目录应包含对应的模型、账户、会话以及服务配置。客户端只为该子进程指定 `PI_CODING_AGENT_DIR`，不写入或复制凭据。注意 Pi 还可能加载可信项目的 `.pi/mcp.json`。配置目录和工作区都必须属于当前授权范围。
+
+```rust
+let tools = NativeTools::default()
+    .with_pi_mcp(profile, &["mcp__turnforge_memory__memory_search"])?;
+let chat = launch.open_native(cwd, OpenMode::New, tools).await?;
+```
+
+Pi 的工具名使用下划线规范化。联测配置使用 `exposure: "direct"`、`autoEnableCodemode: false` 和 `protocol: "2026-07-28"`。工具选择只限制模型看到的目录，无法代替服务端授权。Pi 不支持宿主逐次审批、`require_mcp_tool` 或 `ensure_mcp`。传入非空 ACP 服务列表仍返回 `UnsupportedMcp`。能力快照的 `Mcp` 表示可配置接入，启用后缺少就绪证据时保持 Unknown。
 
 ## 替换客户端时的验收
 
