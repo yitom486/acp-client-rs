@@ -4,7 +4,7 @@ TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统�
 
 ## 最小接入
 
-原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。建议新接入锁定 `edb3ee42a664b28f150ee5138dc3d42eab27606d`，包含 ACP 待审交互失效、模型目录刷新、Codex 轮次核对、文件变更回调和 Claude 任务快照。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。建议新接入锁定 `d0bd13ed4dded57af5fecf28a3ea3f4f786ef1a3`，包含 ACP 待审交互失效、模型目录刷新、Codex 轮次核对、文件变更回调、Claude 任务快照与中断确认修复。详见[原生 CLI 实测](cli-validation.md)。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
 
 ```toml
 [dependencies]
@@ -12,7 +12,7 @@ acp-client = { path = "../acp-client", default-features = false, features = ["ru
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 ```
 
-推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "edb3ee42a664b28f150ee5138dc3d42eab27606d"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
+推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "d0bd13ed4dded57af5fecf28a3ea3f4f786ef1a3"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
 
 [可编译的双会话示例](../examples/turnforge.rs)展示了流式输出、延后提交 B、等待 A/B 各自的结果和清理。下面是一轮的核心调用，假设已在 Tokio 本地执行器中取得 `program: &Path` 和 `cwd: &Path`，两者均为可信绝对路径。
 
@@ -141,7 +141,7 @@ Codex 和 Pi 的空闲会话可显式调用 `session.refresh_model_ids().await` 
 | 智能体 | 本轮追加 | 原生下一轮及客户端边界 |
 | --- | --- | --- |
 | Codex | ✅ `turn/steer`，多模态起始可组合追加，校验当前 turn。纯文本起始而将要追加媒体时先查 `input_modalities()` | 🟡 实验性待执行项查询和删除，未暴露新建排队请求。参见 [App Server](https://developers.openai.com/codex/app-server/)。 |
-| Claude Code | ❌ | 🟡 [2.1.346 已有回环验证](runtimes.md#排队和轮中追加)观察到 queued、用户消息 ID 和先后两个结果。没有验证按 ID 查撤、开始回执与最终结果的一一关联。 |
+| Claude Code | ❌ | 🟡 [2.1.346 实测](runtimes.md#排队和轮中追加)可按 UUID 观察入队、开始、完成与撤回。多条消息可能合并成一个结果，未提供逐消息独立结算接口。 |
 | Pi | ✅ 多模态起始与 `steer` 可组合，文本在图片之前 | 🟡 [原生命令](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc-commands.md)区分 steer 和 follow_up，clear_queue 作用于队列。[生命周期事件](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/rpc.md)不足以按每条 follow_up 独立结算。普通 prompt 意外收到 queued 时记录证据并停止，禁止重发。 |
 | OpenCode | ❌ | ⚪ 原生 ACP 入口未暴露独立队列，宿主排队 |
 | Copilot | ❌ | ⚪ 原生 ACP 入口未暴露独立队列，宿主排队 |

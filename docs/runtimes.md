@@ -1,6 +1,6 @@
 # 按运行时 ID 接入智能体
 
-所有智能体由同一个 `acp-client` crate 管理。[内置目录](../src/adapters/runtime/catalog.rs)只收录 CLI 自带的协议。客户端直接启动指定版本的可执行文件，经标准输入输出通信，不启动额外的转换进程，也不安装软件。
+所有智能体由同一个 `acp-client` crate 管理。[内置目录](../src/adapters/runtime/catalog.rs)只收录 CLI 自带的协议。客户端直接启动指定版本的可执行文件，经标准输入输出通信，不启动额外的转换进程，也不安装软件。各版本的恢复、并发、取消、图片顺序和用量结果见[原生 CLI 实测](cli-validation.md)。
 
 ## 选择和启动
 
@@ -238,7 +238,11 @@ printf '在分支里继续\n' | ACP_FORK_FROM_ID="<父会话 UUID>" cargo run --
 
 ### 排队和轮中追加
 
-Claude Code 2.1.346 对回环模型的一轮请求已开始后，向同一进程再提交第二条 `user` 消息。CLI 先将其标为 `queued`，在首轮 `result` 之后才开始第二轮，最终返回两个独立的结果和用户消息 ID。因此 Claude 的 `controls().steer` 保持关闭，`prompt_steerable` 在发送前返回 `MethodNotFound`。需要排队时由宿主保存下一条输入，等待当前轮完成后再发起独立提问。
+Claude Code 2.1.346 在首轮执行中又收到一条带 UUID 的 `user` 时，会先发出 `queued`，首轮结束后执行下一轮。这次得到两个独立结果。多条消息同时排队时，行为有区别。
+
+[队列实测](cli-validation.md)在 A 执行时依次发送 B、C、D。三条都收到 `command_lifecycle` 的 `queued`，由 `command_uuid` 关联。用 `cancel_async_message` 指定 C 的 `message_uuid`，收到 `cancelled: true` 及 C 的 `cancelled` 事件。A 完成后，B、D 各自有 `started` 和 `completed`，但只触发一次合并推理，唯一的后续 `result.user_message_uuid` 指向 D。C 没有进入模型请求。
+
+这是原生协议测试。客户端保持 `controls().steer` 关闭，`prompt_steerable` 在发送前返回 `MethodNotFound`。如需逐消息结算，由宿主保存待发输入，等待当前轮结束后逐条发起。
 
 ## Claude 文件检查点
 
