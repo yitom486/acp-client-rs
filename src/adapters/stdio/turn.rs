@@ -35,7 +35,7 @@ impl Conversation {
             while self.host.state.commands.is_none() {
                 let stream = &mut self.route.as_mut().ok_or(Error::SessionClosed)?.stream;
                 match next(stream, None, &Idle::new(None), None).await? {
-                    Event::Commands(list) => self.host.state.commands(list),
+                    Event::Snapshot(update) => self.host.state.update(*update),
                     Event::Done(_) => {
                         self.route = None;
                         return Err(Error::SessionClosed);
@@ -143,7 +143,7 @@ impl Conversation {
             )
             .await?
             {
-                Event::Commands(list) => self.host.state.commands(list),
+                Event::Snapshot(update) => self.host.state.update(*update),
                 Event::Done(_) => {
                     self.route = None;
                     return Err(Error::SessionClosed);
@@ -206,9 +206,9 @@ impl Conversation {
                         .events
                         .publish(crate::adapters::events::SessionEvent::Output { bytes });
                 }
-                Event::Commands(list) => {
+                Event::Snapshot(update) => {
                     idle.reset();
-                    self.host.state.commands(list);
+                    self.host.state.update(*update);
                 }
                 Event::Activity => idle.reset(),
                 Event::Other => {}
@@ -277,7 +277,7 @@ async fn await_cancel(stream: &mut Stream, grace: std::time::Duration) -> Result
 enum Event {
     Text(Box<ContentChunk>),
     Done(StopReason),
-    Commands(Vec<AvailableCommand>),
+    Snapshot(Box<SessionUpdate>),
     Activity,
     Other,
 }
@@ -404,14 +404,18 @@ async fn decode(
                 } else if let Some(s) = state.as_ref() {
                     s.events.update(|| SessionUpdate::AgentMessageChunk(chunk));
                 }
-            } else if let SessionUpdate::AvailableCommandsUpdate(snapshot) = note.update {
-                if let Some(s) = state.as_ref() {
-                    s.events
-                        .update(|| SessionUpdate::AvailableCommandsUpdate(snapshot.clone()));
-                }
-                event = Event::Commands(snapshot.available_commands);
             } else if let Some(state) = state.as_mut() {
                 state.update(note.update);
+            } else if matches!(
+                &note.update,
+                SessionUpdate::AvailableCommandsUpdate(_)
+                    | SessionUpdate::ConfigOptionUpdate(_)
+                    | SessionUpdate::CurrentModeUpdate(_)
+                    | SessionUpdate::UsageUpdate(_)
+            ) {
+                // Keep session state while waiting for commands or draining queued history.
+                // Never enable approval or file callbacks outside a live turn.
+                event = Event::Snapshot(Box::new(note.update));
             }
             Ok(())
         })

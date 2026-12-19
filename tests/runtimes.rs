@@ -846,3 +846,62 @@ async fn notices_are_negotiated_separately_from_assistant_text() {
         chat.disconnect().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn command_discovery_preserves_early_state_without_replaying_text() {
+    use agent_client_protocol::v1::schema::SessionUpdate;
+    let dir = tempdir().unwrap();
+    std::fs::write(dir.path().join("initial-commands"), "").unwrap();
+    let mut chat = launch("opencode")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    chat.on_update(move |note| tx.send(note.update).unwrap());
+    let names = chat
+        .wait_for_command_names(Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(names, Some(vec!["compact".to_owned()]));
+    assert_eq!(
+        chat.wait_for_command_names(Duration::ZERO).await.unwrap(),
+        names
+    );
+    assert_eq!(chat.model(), Some("b"));
+    assert_eq!(
+        chat.acp_mut().unwrap().conversation().context_usage(),
+        Some((7, 100))
+    );
+    assert!(chat.controls().compact);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(SessionUpdate::ConfigOptionUpdate(_))
+    ));
+    assert!(matches!(rx.try_recv(), Ok(SessionUpdate::UsageUpdate(_))));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(SessionUpdate::AvailableCommandsUpdate(_))
+    ));
+    assert!(rx.try_recv().is_err());
+    let mut output = String::new();
+    chat.prompt("fresh", |s| output.push_str(s)).await.unwrap();
+    assert_eq!(output, "fresh");
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_command_announcement_is_optional_and_does_not_close_the_session() {
+    let dir = tempdir().unwrap();
+    let mut chat = launch("opencode")
+        .open(dir.path(), OpenMode::New)
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.wait_for_command_names(Duration::from_millis(10))
+            .await
+            .unwrap(),
+        None
+    );
+    chat.prompt("still open", |_| {}).await.unwrap();
+    chat.disconnect().await.unwrap();
+}

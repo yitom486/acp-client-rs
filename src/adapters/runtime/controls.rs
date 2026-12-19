@@ -78,6 +78,24 @@ impl Session {
             Backend::Native(c) => c.command_names().await.map(Some),
         }
     }
+    /// Wait up to acp_wait for the first ACP command snapshot without sending a prompt.
+    /// A missing announcement returns None. An empty announcement returns Some(vec![]).
+    /// Native backends use command_names with their usual control deadlines.
+    pub async fn wait_for_command_names(
+        &mut self,
+        acp_wait: std::time::Duration,
+    ) -> Result<Option<Vec<String>>, Error> {
+        if let Backend::Acp(c) = &mut self.0 {
+            match c
+                .run(async |chat| chat.wait_for_commands(acp_wait).await.map(|_| ()))
+                .await
+            {
+                Err(Error::TimedOut) => return Ok(None),
+                result => result?,
+            }
+        }
+        self.command_names().await
+    }
     /// Model reported by the CLI or explicitly selected for the next turn.
     pub fn model(&self) -> Option<&str> {
         match &self.0 {

@@ -278,6 +278,22 @@ fn acp(msg: &Value, pending: &mut Value) {
         _ => return,
     };
     send(json!({"jsonrpc":"2.0","id":id,"result":result}));
+    if msg["method"] == "session/new"
+        && std::path::Path::new(msg["params"]["cwd"].as_str().unwrap())
+            .join("initial-commands")
+            .exists()
+    {
+        for update in [
+            json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}),
+            json!({"sessionUpdate":"config_option_update","configOptions":options("b")}),
+            json!({"sessionUpdate":"usage_update","used":7,"size":100}),
+            json!({"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact"}]}),
+        ] {
+            send(
+                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":ID,"update":update}}),
+            );
+        }
+    }
 }
 fn pi(msg: &Value) {
     let id = &msg["id"];

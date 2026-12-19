@@ -58,7 +58,7 @@ impl State {
         Ok(())
     }
 
-    pub fn commands(&mut self, commands: Vec<AvailableCommand>) {
+    fn commands(&mut self, commands: Vec<AvailableCommand>) {
         let count = commands.len();
         self.commands = Some(commands);
         self.events.publish(SessionEvent::CommandsChanged { count });
@@ -67,7 +67,8 @@ impl State {
         self.dialect.observe(&update, &self.events);
         if matches!(
             update,
-            SessionUpdate::CursorUpdate(_)
+            SessionUpdate::AvailableCommandsUpdate(_)
+                | SessionUpdate::CursorUpdate(_)
                 | SessionUpdate::SessionRewound(_)
                 | SessionUpdate::SessionInfoUpdate(_)
                 | SessionUpdate::PromptSuggestionsUpdate(_)
@@ -83,6 +84,10 @@ impl State {
             self.events.update(|| update.clone());
         }
         let event = match update {
+            SessionUpdate::AvailableCommandsUpdate(snapshot) => {
+                self.commands(snapshot.available_commands);
+                return;
+            }
             SessionUpdate::CursorUpdate(u) => {
                 self.cursors.update(u);
                 return;

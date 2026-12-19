@@ -152,7 +152,7 @@ println!("{:?}", reply.stop_reason);
 
 - `prompt_acp` 校验会话 ID。请求级 `_meta` 暂不支持。使用 `on_update` 接收正文、工具进度及可用的计划、命令、配置和上下文更新。工具事件保留关联 ID、名称、类别和状态，省略原始参数与结果。该回调同步执行，可能包含敏感信息。只关心进度时使用 `subscribe()`，慢订阅者可检测丢失的事件。
 - `PromptResponse.usage` 按本轮提供，用量缺失时保持未知。Codex 从已知基线计算差额，Claude 读取最终结果，Pi 汇总本轮各助手步骤。缓存和推理用量为分项，不重复相加。账户配额与上下文占用单独查询。
-- `controls()` 显示当前可调用的操作。原生 CLI 仍可能拒绝。用 `model_ids()`、`model()`、`select_model()` 和 `set_thinking()` 管理模型。Pi 使用 `provider/model`，Claude 的思考预算用十进制 token 数，Codex 切换模型使用对端公布的默认强度。命令名通过 `command_names()` 获取。标准 ACP 还可以在 `acp_mut().run` 中等待首份命令快照。
+- `controls()` 显示当前可调用的操作。原生 CLI 仍可能拒绝。用 `model_ids()`、`model()`、`select_model()` 和 `set_thinking()` 管理模型。Pi 使用 `provider/model`，Claude 的思考预算用十进制 token 数，Codex 切换模型使用对端公布的默认强度。命令名通过 `command_names()` 获取。`wait_for_command_names(duration)` 可等待标准 ACP 的首份快照，不发送提示。超时返回 `None`，明确的空列表返回 `Some(vec![])`。等待中保留配置、模式和上下文用量，过滤历史文本。原生入口沿用 `command_names()` 及各自的控制请求时限。
 - 统一入口保留 `acp_mut()` 和 `codex_mut()` 供高级操作使用。`Launch::list_sessions`、`fork`、`fork_at`、`rewind`、`archive`、`delete` 和 `close` 适用于支持相应操作的 ACP 与 Codex。ACP 使用实时游标，Codex 使用轮次 ID。回退只改变会话历史，外部操作仍然有效。回退后会清空本地 ACP 游标，等对端重新公布。
 - Codex 的 `rewind_target(n)` 只读预览最近 `n` 轮中最早的轮次 ID，包含失败和中断的持久化轮次。`n` 从 1 开始，超出历史长度返回 `ResourceNotFound`。确认后调用 `rewind(&id)` 删除该轮及之后的历史。预览不会锁住历史，若其他客户端仍在写入，请先重新核对。
 - Codex 的 `fork_at(id)` 包含指定轮次，`fork_before(id)` 排除该轮。后者按时间倒序分页查找上一轮，用 `lastTurnId` 创建分支。找不到目标时返回 `ResourceNotFound`，目标为首轮时返回 `MethodNotFound`。两种情况均不创建分支。
