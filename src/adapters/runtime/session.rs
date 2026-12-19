@@ -74,8 +74,29 @@ impl<'a> Launch<'a> {
             return Err(Error::Configuration);
         }
         Ok(Session(Backend::Native(Box::new(
-            native::Chat::open(self, cwd, mode, tools).await?,
+            native::Chat::open(self, cwd, mode, tools, None).await?,
         ))))
+    }
+    /// Open a new Claude process inheriting the authorized parent's saved history.
+    /// Do not treat the new ID as durable until a prompt has completed.
+    pub async fn fork_claude(
+        self,
+        cwd: &Path,
+        parent: &str,
+        tools: super::NativeTools,
+    ) -> Result<Session, Error> {
+        if self.runtime.protocol != Protocol::Claude {
+            return Err(Error::MethodNotFound);
+        }
+        if !self.program.is_absolute()
+            || parent.len() != 36
+            || uuid::Uuid::try_parse(parent).is_err()
+        {
+            return Err(Error::Configuration);
+        }
+        let chat =
+            native::Chat::open(self, cwd, OpenMode::New, tools, Some(parent.to_owned())).await?;
+        Ok(Session(Backend::Native(Box::new(chat))))
     }
     /// Pass trusted MCP descriptors, reviewers and limits. Options override launch limits.
     pub async fn open_acp(

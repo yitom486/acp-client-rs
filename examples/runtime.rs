@@ -38,7 +38,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map_or(OpenMode::New, OpenMode::RestoreOnly);
     let prompts = io::stdin().lock().lines().collect::<Result<Vec<_>, _>>()?;
-    let mut session = launch.open(&std::env::current_dir()?, mode).await?;
+    let cwd = std::env::current_dir()?;
+    let mut session = match std::env::var_os("ACP_FORK_FROM_ID") {
+        Some(_) if restore.is_some() => return Err("choose fork or restore".into()),
+        Some(parent) => {
+            launch
+                .fork_claude(
+                    &cwd,
+                    parent.to_str().ok_or("invalid parent")?,
+                    Default::default(),
+                )
+                .await?
+        }
+        None => launch.open(&cwd, mode).await?,
+    };
     eprintln!(
         "{} {:?} {}",
         runtime.id,

@@ -19,26 +19,28 @@ pub(super) async fn open(
     } else {
         "--session-id"
     };
-    let mut process = Process::spawn(
-        program,
-        cwd,
-        &[
-            "--print",
-            "--output-format",
-            "stream-json",
-            "--input-format",
-            "stream-json",
-            "--verbose",
-            "--include-partial-messages",
-            "--permission-prompt-tool",
-            "stdio",
-            "--tools",
-            &settings.tools.names,
-            "--strict-mcp-config",
-            flag,
-            &id,
-        ],
-    )?;
+    let mut args = vec![
+        "--print",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        "--tools",
+        &settings.tools.names,
+        "--strict-mcp-config",
+    ];
+    if let Some(parent) = &settings.fork_parent {
+        if resume.is_some() || parent == &id {
+            return Err(Error::Configuration);
+        }
+        args.extend(["--resume", parent.as_str(), "--fork-session"]);
+    }
+    args.extend([flag, &id]);
+    let mut process = Process::spawn(program, cwd, &args)?;
     let init = json!({
         "type": "control_request", "request_id": "open",
         "request": {"subtype": "initialize"}

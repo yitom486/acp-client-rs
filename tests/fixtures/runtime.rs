@@ -48,6 +48,17 @@ fn main() {
                     args.windows(2)
                         .any(|a| a == ["--input-format", "stream-json"])
                 );
+                if std::path::Path::new("expect-fork").exists() {
+                    let parent = std::fs::read_to_string("expect-fork").unwrap();
+                    assert!(args.windows(2).any(|p| p == ["--resume", &parent]));
+                    assert!(args.iter().any(|s| s == "--fork-session"));
+                    assert_eq!(args[args.len() - 2], "--session-id");
+                    assert_ne!(args.last().unwrap(), &parent);
+                    if std::path::Path::new("wrong-branch").exists() {
+                        send(json!({"type":"system","session_id":parent}));
+                        continue;
+                    }
+                }
                 claude(&msg, args.last().unwrap());
             }
             _ => acp(&msg, &mut pending),

@@ -196,6 +196,16 @@ println!("{:?}", reply.stop_reason);
 
 OpenCode V1 和 V2 共用 `opencode`。旧配置中的 `opencode-v2` 请改为 `opencode`，保留原可执行文件路径。实际版本由路径决定，功能以 ACP 握手和会话响应为准。跨大版本切换前参见[官方迁移说明](https://opencode.ai/docs/migrate-v1/)。
 
+## Claude 分支
+
+用 `Launch::fork_claude(cwd, parent_id, tools)` 从宿主已核准的父会话完整 UUID 启动独立子会话。它直接调用 [Claude Code 的分支参数](https://code.claude.com/docs/en/cli-reference) `--resume <parent> --fork-session --session-id <new>`。工具权限由宿主重新指定。分支返回正在运行的 `Session`，首轮成功前不要把新 ID 当作可恢复的持久记录。原会话无需切换，`Session::fork()` 仍只适用于能立即返回持久分支 ID 的入口。
+
+```sh
+printf '在分支里继续\n' | ACP_FORK_FROM_ID="<父会话 UUID>" cargo run --locked --features runtimes --example runtime -- claude /absolute/path/to/claude
+```
+
+`ACP_FORK_FROM_ID` 与 `ACP_RESTORE_ID` 只用于示例且互斥。Claude Code 2.1.346 在隔离目录和本地模拟模型下验证了父历史继承、分支与父会话分别恢复，以及子会话新增内容不进入父会话。该版本拒绝 TS 使用的 `fork_session` 控制请求，未发送提示就退出的子会话没有保存。
+
 ## 会话与限制
 
 本文的支持范围以当前适配器为准。Claude 和 Pi 的原生能力、进程选择与工具授权边界见[绑定规范](bindings.md#claude-和-pi-的具体边界)。

@@ -981,3 +981,41 @@ async fn claude_compact_instructions_require_advertised_command_and_success() {
     );
     chat.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn claude_fork_opens_an_independent_child_and_checks_its_identity() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path();
+    let parent = "12345678-1234-4321-8321-123456789012";
+    std::fs::write(cwd.join("expect-fork"), parent).unwrap();
+    assert_eq!(
+        launch("pi")
+            .fork_claude(cwd, parent, Default::default())
+            .await
+            .err(),
+        Some(Error::MethodNotFound)
+    );
+    assert_eq!(
+        launch("claude")
+            .fork_claude(cwd, "bad", Default::default())
+            .await
+            .err(),
+        Some(Error::Configuration)
+    );
+    let mut child = launch("claude")
+        .fork_claude(cwd, parent, Default::default())
+        .await
+        .unwrap();
+    assert_ne!(child.opened().id, parent);
+    assert_eq!(child.opened().method, acp_client::Method::New);
+    child.prompt("first", |_| {}).await.unwrap();
+    child.disconnect().await.unwrap();
+    std::fs::write(cwd.join("wrong-branch"), "").unwrap();
+    assert_eq!(
+        launch("claude")
+            .fork_claude(cwd, parent, Default::default())
+            .await
+            .err(),
+        Some(Error::SessionMismatch)
+    );
+}

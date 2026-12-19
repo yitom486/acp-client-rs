@@ -258,7 +258,7 @@ impl SessionGroup<'_> {
                 if launch.runtime.protocol == Protocol::Pi && tools.reviewer.is_some() {
                     return Err(Error::Configuration);
                 }
-                let chat = native::Chat::open(launch, &self.cwd, mode, tools).await?;
+                let chat = native::Chat::open(launch, &self.cwd, mode, tools, None).await?;
                 if chats.iter().any(|c| c.opened.id == chat.opened.id) {
                     let _ = chat.disconnect().await;
                     return Err(Error::SessionMismatch);

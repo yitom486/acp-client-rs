@@ -21,6 +21,7 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct Settings {
     pub tools: super::NativeTools,
+    pub fork_parent: Option<String>,
     pub commands: Vec<String>,
     pub model: Option<String>,
     pub models: Vec<String>,
@@ -83,6 +84,7 @@ impl Chat {
         cwd: &Path,
         mode: OpenMode<'_>,
         tools: super::NativeTools,
+        fork_parent: Option<String>,
     ) -> Result<Self, Error> {
         let pi = launch.runtime.protocol == Protocol::Pi;
         let limits = launch.limits;
@@ -90,6 +92,7 @@ impl Chat {
             launch,
             settings: Settings {
                 tools,
+                fork_parent,
                 ..Default::default()
             },
             process: None,
