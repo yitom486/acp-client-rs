@@ -20,7 +20,7 @@ mod native;
 #[cfg(feature = "runtimes")]
 mod session;
 #[cfg(feature = "runtimes")]
-pub use group::{Cancellation, SessionGroup};
+pub use group::{Cancellation, SessionGroup, SessionState};
 #[cfg(feature = "runtimes")]
 mod tools;
 #[cfg(feature = "runtimes")]

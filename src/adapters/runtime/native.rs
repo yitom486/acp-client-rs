@@ -79,6 +79,9 @@ pub(super) struct Chat {
 }
 
 impl Chat {
+    pub(super) fn live(&self) -> bool {
+        self.process.is_some()
+    }
     pub async fn open(
         launch: Launch<'_>,
         cwd: &Path,

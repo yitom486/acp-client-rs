@@ -89,8 +89,16 @@ impl Peer {
                     finish(thread, "completed");
                 }
             },
-            "turn/interrupt" => {
+            "turn/steer" => {
                 assert_eq!(thread, "c1");
+                assert_eq!(p["expectedTurnId"], "same-turn");
+                assert_eq!(p["input"][0]["text"], "continue");
+                ok(id, json!({"turnId":"same-turn"}));
+                delta(thread, "same-turn", "continued");
+                finish(thread, "completed");
+            }
+            "turn/interrupt" => {
+                assert!(matches!(thread, "c1" | "c2"));
                 assert_eq!(p["turnId"], "same-turn");
                 finish(thread, "interrupted");
                 ok(id, json!({}));

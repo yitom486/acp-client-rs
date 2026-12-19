@@ -124,6 +124,7 @@ impl SessionGroup<'_> {
         &mut self,
         requests: [PromptRequest; N],
     ) -> Result<[Result<PromptResponse, Error>; N], Error> {
+        self.collect_turns();
         if N == 0 {
             return Err(Error::Configuration);
         }
@@ -132,7 +133,7 @@ impl SessionGroup<'_> {
             if request.meta.is_some() {
                 return Err(Error::Configuration);
             }
-            if !seen.insert(&request.session_id) {
+            if self.busy.contains_key(&request.session_id) || !seen.insert(&request.session_id) {
                 return Err(Error::SessionAlreadyOpen);
             }
             crate::prompt::validate(&request.prompt)?;

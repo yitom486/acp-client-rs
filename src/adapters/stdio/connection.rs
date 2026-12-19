@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{Error, OpenMode, OpenedSession, open_session};
 use agent_client_protocol::{AcpAgent, Client};
+use futures_util::{FutureExt, future::Shared};
 use std::{path::Path, pin::Pin};
 use tokio::sync::oneshot;
 
@@ -20,7 +21,7 @@ pub struct Connection {
 }
 
 pub(super) struct Transport {
-    driver: Option<Driver>,
+    driver: Option<Shared<Driver>>,
     stop: oneshot::Sender<()>,
 }
 
@@ -126,7 +127,7 @@ impl Connection {
                 chat,
                 caps,
                 transport: Transport {
-                    driver: Some(driver),
+                    driver: Some(driver.shared()),
                     stop,
                 },
             }),
@@ -202,8 +203,18 @@ impl Conversation {
 }
 
 impl Transport {
+    #[cfg(feature = "runtimes")]
+    pub(super) fn watcher(&self) -> Result<futures_util::future::BoxFuture<'static, Error>, Error> {
+        let driver = self.driver.clone().ok_or(Error::SessionClosed)?;
+        Ok(Box::pin(async move {
+            let _ = driver.await;
+            Error::Disconnected
+        }))
+    }
     pub(super) fn ended(&self) -> bool {
-        self.driver.is_none()
+        self.driver
+            .as_ref()
+            .is_none_or(|driver| driver.peek().is_some())
     }
     pub(super) async fn drive<T>(
         &mut self,

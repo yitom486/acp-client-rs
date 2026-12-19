@@ -21,8 +21,11 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+#[path = "dynamic.rs"]
+mod dynamic;
 #[path = "group_turns.rs"]
 mod turns;
+pub use dynamic::SessionState;
 pub use turns::Cancellation;
 type Sink = Arc<dyn Fn(SessionNotification) + Send + Sync>;
 type Factory<T> = Box<dyn FnMut() -> T + Send + Sync>;
@@ -43,6 +46,7 @@ pub struct SessionGroup<'a> {
     sessions: Sessions,
     sink: Option<Sink>,
     cancel: Cancellation,
+    busy: HashMap<SessionId, dynamic::Slot>,
     acp: Option<Factory<(stdio::SessionOptions, stdio::ClientServices)>>,
     codex: Option<Factory<codex::Config>>,
     tools: Option<Factory<NativeTools>>,
@@ -69,6 +73,7 @@ impl<'a> Launch<'a> {
             sessions,
             sink: None,
             cancel: Cancellation::default(),
+            busy: HashMap::new(),
             acp: None,
             codex: None,
             tools: None,
@@ -105,7 +110,9 @@ impl SessionGroup<'_> {
         mut self,
         f: impl FnMut() -> NativeTools + Send + Sync + 'static,
     ) -> Result<Self, Error> {
-        if !matches!(&self.sessions,Sessions::Native(chats) if chats.is_empty()) {
+        if !self.busy.is_empty()
+            || !matches!(&self.sessions,Sessions::Native(chats) if chats.is_empty())
+        {
             return Err(Error::Configuration);
         }
         self.tools = Some(Box::new(f));
@@ -165,6 +172,7 @@ impl SessionGroup<'_> {
         id: Option<SessionId>,
         method: Method,
     ) -> Result<NewSessionResponse, Error> {
+        self.collect_turns();
         if !req.cwd.is_absolute() || req.additional_directories.iter().any(|p| !p.is_absolute()) {
             return Err(Error::RelativeDirectory);
         }
@@ -256,7 +264,11 @@ impl SessionGroup<'_> {
                 }
                 let tools = self.tools.as_mut().map(|f| f()).unwrap_or_default();
                 let chat = native::Chat::open(launch, &self.cwd, mode, tools, None).await?;
-                if chats.iter().any(|c| c.opened.id == chat.opened.id) {
+                if chats.iter().any(|c| c.opened.id == chat.opened.id)
+                    || self
+                        .busy
+                        .contains_key(&SessionId::new(chat.opened.id.clone()))
+                {
                     let _ = chat.disconnect().await;
                     return Err(Error::SessionMismatch);
                 }
@@ -353,15 +365,20 @@ impl SessionGroup<'_> {
     /// inventory, independent of the provider's persisted session/list pages.
     pub fn session_ids(&self) -> Vec<SessionId> {
         let to_id = |opened: &crate::OpenedSession| SessionId::new(opened.id.clone());
-        match &self.sessions {
+        let mut ids: Vec<_> = match &self.sessions {
             Sessions::Acp(Some(g)) => g.sessions().map(to_id).collect(),
             Sessions::Codex(Some(g)) => g.threads().map(to_id).collect(),
             Sessions::Native(v) => v.iter().map(|c| to_id(&c.opened)).collect(),
             _ => vec![],
-        }
+        };
+        ids.extend(self.busy.keys().cloned());
+        ids
     }
     /// Per-session lifecycle support from the underlying runtime.
     pub fn controls(&self, id: &SessionId) -> Result<Controls, Error> {
+        if let Some(slot) = self.busy.get(id) {
+            return Ok(slot.controls);
+        }
         let key = id.0.as_ref();
         match &self.sessions {
             Sessions::Acp(Some(g)) => Ok(Controls::acp(g.conversation(key)?)),
@@ -376,6 +393,7 @@ impl SessionGroup<'_> {
         id: &SessionId,
         request: super::AuthStatusRequest,
     ) -> Result<super::AuthStatusResponse, Error> {
+        self.idle(id)?;
         let key = id.0.as_ref();
         match &mut self.sessions {
             Sessions::Acp(Some(g)) => {
@@ -399,6 +417,7 @@ impl SessionGroup<'_> {
         id: &SessionId,
         request: super::QuotaStatusRequest,
     ) -> Result<super::QuotaStatusResponse, Error> {
+        self.idle(id)?;
         let key = id.0.as_ref();
         match &mut self.sessions {
             Sessions::Acp(Some(g)) => {
@@ -418,6 +437,9 @@ impl SessionGroup<'_> {
     }
     /// Subscribe to one session's bounded activity stream.
     pub fn subscribe(&self, id: &SessionId) -> Result<Subscription, Error> {
+        if let Some(slot) = self.busy.get(id) {
+            return Ok(slot.events.subscribe());
+        }
         let key = id.0.as_ref();
         match &self.sessions {
             Sessions::Acp(Some(g)) => Ok(g.conversation(key)?.subscribe()),
@@ -428,6 +450,9 @@ impl SessionGroup<'_> {
     }
     /// Latest observed children belonging to this session.
     pub fn children(&self, id: &SessionId) -> Result<Vec<ChildSession>, Error> {
+        if let Some(slot) = self.busy.get(id) {
+            return Ok(slot.events.children());
+        }
         let key = id.0.as_ref();
         match &self.sessions {
             Sessions::Acp(Some(g)) => Ok(g.conversation(key)?.children()),
@@ -442,6 +467,7 @@ impl SessionGroup<'_> {
         &mut self,
         req: CloseSessionRequest,
     ) -> Result<CloseSessionResponse, Error> {
+        self.idle(&req.session_id)?;
         let key = req.session_id.to_string();
         match &mut self.sessions {
             Sessions::Acp(Some(g)) => {
@@ -469,6 +495,7 @@ impl SessionGroup<'_> {
     /// Release a local route without erasing history. Codex unsubscribes live threads.
     /// This also shuts down the per-session Claude or Pi subprocess.
     pub async fn release(&mut self, id: &SessionId) -> Result<(), Error> {
+        self.idle(id)?;
         let key = id.0.as_ref();
         match &mut self.sessions {
             Sessions::Acp(Some(g)) => g.release(key),
@@ -481,7 +508,9 @@ impl SessionGroup<'_> {
         }
     }
     /// Always attempt to stop all processes, including after a failed operation.
-    pub async fn disconnect(self) -> Result<(), Error> {
+    pub async fn disconnect(mut self) -> Result<(), Error> {
+        self.collect_turns();
+        self.busy.clear();
         match self.sessions {
             Sessions::Acp(Some(g)) => g.disconnect().await,
             Sessions::Codex(Some(g)) => g.disconnect().await,

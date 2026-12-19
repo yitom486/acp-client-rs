@@ -83,12 +83,36 @@ impl SessionGroup {
 
     /// Inspect a live session without driving the transport.
     pub fn conversation(&self, id: &str) -> Result<&Conversation, Error> {
-        if !self.usable {
+        if !self.usable || self.transport.ended() || self.backend.disconnected() {
             return Err(Error::SessionClosed);
         }
         let chat = &self.chats[self.index(id).ok_or(Error::ResourceNotFound)?];
         chat.route.as_ref().ok_or(Error::SessionClosed)?;
         Ok(chat)
+    }
+
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn checkout(
+        &mut self,
+        id: &str,
+    ) -> Result<
+        (
+            Conversation,
+            futures_util::future::BoxFuture<'static, Error>,
+        ),
+        Error,
+    > {
+        self.conversation(id)?;
+        let driver = self.transport.watcher()?;
+        let i = self.index(id).ok_or(Error::ResourceNotFound)?;
+        // Reserve the ID until the conversation is returned, including cancelled opens.
+        self.abandoned.insert(id.into());
+        Ok((self.chats.swap_remove(i), driver))
+    }
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn checkin(&mut self, chat: Conversation) {
+        self.abandoned.remove(&chat.opened.id);
+        self.chats.push(chat);
     }
 
     /// Attach an independent session using the original workspace and agent.

@@ -7,6 +7,7 @@ use crate::{
     Error, OpenMode, OpenedSession,
     adapters::events::{Events, SessionEvent},
 };
+use futures_util::{FutureExt, future::Shared};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
@@ -16,12 +17,19 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+#[cfg(feature = "runtimes")]
+type Checkout = (
+    Conversation,
+    futures_util::future::BoxFuture<'static, Error>,
+    Box<dyn FnOnce() + Send>,
+);
 type Destination = mpsc::WeakSender<Value>;
 type Driver = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
 
 #[derive(Default)]
 struct Routes {
     active: HashMap<String, Destination>,
+    dynamic: HashMap<String, Destination>,
     listeners: HashMap<String, Events>,
 }
 
@@ -30,7 +38,7 @@ struct Server {
     writes: mpsc::Sender<Outbound>,
     serial: Arc<AtomicU64>,
     stop: oneshot::Sender<()>,
-    driver: Option<Driver>,
+    driver: Option<Shared<Driver>>,
 }
 
 impl Server {
@@ -43,7 +51,7 @@ impl Server {
         let serial = wire.serial.clone();
         let (writes, rx) = mpsc::channel(16);
         let (stop, stopped) = oneshot::channel();
-        let driver = Box::pin(async move {
+        let driver: Driver = Box::pin(async move {
             tokio::select! {
                 biased;
                 _ = stopped => wire.close().await,
@@ -55,7 +63,7 @@ impl Server {
             writes,
             serial,
             stop,
-            driver: Some(driver),
+            driver: Some(driver.shared()),
         }
     }
 
@@ -201,7 +209,7 @@ async fn pump(
             }
             msg["params"]["threadId"]
                 .as_str()
-                .and_then(|id| registry.active.get(id))
+                .and_then(|id| registry.dynamic.get(id).or_else(|| registry.active.get(id)))
                 .and_then(Destination::upgrade)
         } else {
             let id = msg["id"].as_u64().ok_or(Error::InvalidResponse)?;
@@ -297,12 +305,50 @@ impl ThreadGroup {
 
     /// Inspect one loaded thread, for example to subscribe to child events.
     pub fn conversation(&self, id: &str) -> Result<&Conversation, Error> {
-        if !self.usable || self.server.driver.is_none() {
+        if !self.usable
+            || self
+                .server
+                .driver
+                .as_ref()
+                .is_none_or(|d| d.peek().is_some())
+        {
             return Err(Error::SessionClosed);
         }
         let chat = &self.chats[self.index(id).ok_or(Error::ResourceNotFound)?];
         chat.wire.as_ref().ok_or(Error::SessionClosed)?;
         Ok(chat)
+    }
+
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn checkout(&mut self, id: &str) -> Result<Checkout, Error> {
+        let destination = self
+            .conversation(id)?
+            .wire
+            .as_ref()
+            .and_then(Wire::destination)
+            .ok_or(Error::SessionClosed)?;
+        let driver = self.server.driver.clone().ok_or(Error::SessionClosed)?;
+        let i = self.index(id).ok_or(Error::ResourceNotFound)?;
+        let routes = self.server.routes.clone();
+        {
+            let mut registry = routes.lock().unwrap();
+            registry.active.remove(id);
+            registry.dynamic.insert(id.into(), destination);
+        }
+        self.abandoned.insert(id.into());
+        let key = id.to_owned();
+        Ok((
+            self.chats.swap_remove(i),
+            Box::pin(async move { driver.await.err().unwrap_or(Error::Disconnected) }),
+            Box::new(move || {
+                routes.lock().unwrap().dynamic.remove(&key);
+            }),
+        ))
+    }
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn checkin(&mut self, chat: Conversation) {
+        self.abandoned.remove(&chat.opened.id);
+        self.chats.push(chat);
     }
 
     /// Start or resume another thread. Configuration is supplied afresh for each
@@ -312,7 +358,13 @@ impl ThreadGroup {
         config: Config,
         mode: OpenMode<'_>,
     ) -> Result<OpenedSession, Error> {
-        if !self.usable || self.server.driver.is_none() {
+        if !self.usable
+            || self
+                .server
+                .driver
+                .as_ref()
+                .is_none_or(|d| d.peek().is_some())
+        {
             return Err(Error::SessionClosed);
         }
         if config.program != self.program
@@ -389,7 +441,13 @@ impl ThreadGroup {
         ids: [&str; N],
         run: impl AsyncFnOnce([&mut Conversation; N]) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        if !self.usable || self.server.driver.is_none() {
+        if !self.usable
+            || self
+                .server
+                .driver
+                .as_ref()
+                .is_none_or(|d| d.peek().is_some())
+        {
             return Err(Error::SessionClosed);
         }
         if N == 0 {

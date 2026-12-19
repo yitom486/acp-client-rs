@@ -428,3 +428,123 @@ async fn group_queries_use_only_the_selected_attached_session() {
         g.disconnect().await.unwrap();
     }
 }
+
+async fn wait_for_activity(handle: &mut TurnHandle) {
+    while !handle.snapshot().running {
+        handle
+            .changed()
+            .await
+            .expect("turn ended before first output");
+    }
+}
+#[tokio::test]
+async fn submit_during_an_existing_turn_then_release_just_one_route() {
+    for name in ["codex", "pi", "opencode", "claude"] {
+        let tmp = tempdir().unwrap();
+        let mut g = group(name, tmp.path());
+        let a = g
+            .new_session(NewSessionRequest::new(tmp.path()))
+            .await
+            .unwrap()
+            .session_id;
+        let (mut ha, first) = g.start_turn(prompt(&a, "hold")).unwrap();
+        let other = async {
+            wait_for_activity(&mut ha).await;
+            assert_eq!(g.session_state(&a), SessionState::Busy);
+            assert!(matches!(
+                g.start_turn(prompt(&a, "duplicate")),
+                Err(Error::SessionAlreadyOpen)
+            ));
+            let b = g
+                .new_session(NewSessionRequest::new(tmp.path()))
+                .await
+                .unwrap()
+                .session_id;
+            assert_eq!(g.session_state(&b), SessionState::Ready);
+            assert_eq!(g.session_ids().len(), 2);
+            if name == "codex" || name == "pi" {
+                let (mut hb, second) = g.start_turn(prompt(&b, "hold")).unwrap();
+                let (result, ()) = tokio::join!(second, async {
+                    wait_for_activity(&mut hb).await;
+                    assert!(hb.cancel());
+                });
+                assert_eq!(result.err(), Some(Error::Cancelled));
+                assert_eq!(hb.snapshot().outcome, Outcome::Cancelled);
+                assert!(!hb.cancel());
+                g.release(&b).await.unwrap();
+                assert_eq!(g.session_state(&b), SessionState::Missing);
+                ha.steer(if name == "pi" { "append" } else { "continue" })
+                    .await
+                    .unwrap();
+            } else {
+                let (_, second) = g.start_turn(prompt(&b, "independent")).unwrap();
+                second.await.unwrap();
+                g.release(&b).await.unwrap();
+                assert!(ha.cancel());
+            }
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(first, other) })
+                .await
+                .unwrap();
+        if name == "codex" || name == "pi" {
+            assert_eq!(result.unwrap().execution.outcome, Outcome::Completed);
+            let (_, next) = g.start_turn(prompt(&a, "next")).unwrap();
+            assert!(!ha.cancel());
+            assert_eq!(ha.steer("expired").await, Err(Error::SessionClosed));
+            next.await.unwrap();
+        } else {
+            assert_eq!(result.err(), Some(Error::Cancelled));
+        }
+        g.release(&a).await.unwrap();
+        g.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn dropped_or_disconnected_dynamic_turn_is_not_replayed() {
+    for name in ["codex", "opencode", "pi"] {
+        let tmp = tempdir().unwrap();
+        let mut g = group(name, tmp.path());
+        let a = g
+            .new_session(NewSessionRequest::new(tmp.path()))
+            .await
+            .unwrap()
+            .session_id;
+        let (unsent, run) = g.start_turn(prompt(&a, "drop")).unwrap();
+        drop(run);
+        assert_eq!(unsent.snapshot().outcome, Outcome::NotSent);
+        assert_eq!(g.session_state(&a), SessionState::Ready);
+        let (mut started, mut run) = g.start_turn(prompt(&a, "hold")).unwrap();
+        tokio::select! {
+            _=wait_for_activity(&mut started)=>(),
+            reply=&mut run=>panic!("unexpected reply {reply:?}"),
+        }
+        drop(run);
+        assert_eq!(started.snapshot().outcome, Outcome::Unknown);
+        assert_eq!(g.session_state(&a), SessionState::Invalid);
+        assert!(matches!(
+            g.start_turn(prompt(&a, "resend")),
+            Err(Error::SessionClosed)
+        ));
+        g.release(&a).await.unwrap();
+        g.disconnect().await.unwrap();
+    }
+    let tmp = tempdir().unwrap();
+    let mut g = group("codex", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let (lost, run) = g.start_turn(prompt(&a, "exit")).unwrap();
+    assert!(run.await.is_err());
+    assert_eq!(lost.snapshot().outcome, Outcome::Unknown);
+    assert_eq!(g.session_state(&b), SessionState::Invalid);
+    let _ = g.disconnect().await;
+}
