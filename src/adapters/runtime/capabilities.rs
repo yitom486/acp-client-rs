@@ -236,6 +236,12 @@ impl CapabilitySnapshot {
     fn local(&mut self, f: Feature, value: bool) {
         self.evidence.entry(f).or_default().1 = value.into();
     }
+    pub(super) fn with_native_observer(mut self, enabled: bool) -> Self {
+        if enabled && matches!(self.protocol, Protocol::Acp | Protocol::Codex) {
+            self.local(ToolDiffs, true);
+        }
+        self
+    }
     fn attached(&mut self, live: bool) {
         self.live = live;
         for f in [New, Cancel, CancelConfirmation] {
@@ -334,7 +340,10 @@ impl CapabilitySnapshot {
         s.local(Questions, config.has_questions());
         s.local(Forms, config.has_forms());
         s.local(Approval, config.has_reviewer());
-        s.local(ToolDiffs, config.has_turn_details());
+        s.local(
+            ToolDiffs,
+            config.has_turn_details() || c.events.observer.is_some(),
+        );
         if c.token_usage().is_some() {
             s.local(Tokens, true);
         }

@@ -219,7 +219,14 @@ pub(super) async fn turn(
                     Some("grep" | "find") => Some(ToolKind::Search),
                     _ => None,
                 };
-                out.events.tool(id.into(), name, kind, start, status);
+                out.events.tool(
+                    id.into(),
+                    name,
+                    kind,
+                    start,
+                    status,
+                    super::ToolPayload::Pi(&msg),
+                );
             }
             "extension_ui_request" => {
                 let id = msg["id"].as_str().ok_or(Error::InvalidResponse)?;

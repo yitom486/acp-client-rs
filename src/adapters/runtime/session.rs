@@ -348,15 +348,18 @@ impl Session {
             return Err(Error::SessionMismatch);
         }
         let (handle, control) = Control::new(&req, self.controls().steer, steering)?;
+        let finish = handle.completion(self.events_mut());
         let run = async move {
-            match &mut self.0 {
+            let result = match &mut self.0 {
                 Backend::Acp(c) => {
                     c.run(async move |chat| control.run(Target::Acp(chat), req).await)
                         .await
                 }
                 Backend::Codex(c) => control.run(Target::Codex(c), req).await,
                 Backend::Native(c) => control.run(Target::Native(c), req).await,
-            }
+            };
+            finish(&result);
+            result
         };
         Ok((handle, Box::pin(run)))
     }
@@ -439,12 +442,32 @@ impl Session {
     /// Replace the synchronous live ACP update sink. Do not block it or log private content.
     pub fn on_update(&mut self, send: impl Fn(SessionNotification) + Send + Sync + 'static) {
         let id = self.opened().id.clone();
-        let events = match &mut self.0 {
+        self.events_mut().on_update(id, send);
+    }
+    /// Replace the opt-in synchronous observer for live updates and sensitive tool data.
+    /// Keep it nonblocking. See [super::NativePayload] for scope and completion semantics.
+    pub fn on_native_event(
+        &mut self,
+        send: impl Fn(super::NativeEvent<'_>) + Send + Sync + 'static,
+    ) {
+        let protocol = match &self.0 {
+            Backend::Acp(_) => Protocol::Acp,
+            Backend::Codex(_) => Protocol::Codex,
+            Backend::Native(c) if c.pi => Protocol::Pi,
+            Backend::Native(_) => Protocol::Claude,
+        };
+        self.events_mut().observer = Some(super::NativeSink {
+            session: self.opened().id.clone(),
+            protocol,
+            send: std::sync::Arc::new(send),
+        });
+    }
+    fn events_mut(&mut self) -> &mut crate::adapters::events::Events {
+        match &mut self.0 {
             Backend::Acp(c) => c.conversation_mut().events_mut(),
             Backend::Codex(c) => &mut c.events,
             Backend::Native(c) => &mut c.events,
-        };
-        events.on_update(id, send);
+        }
     }
     /// Run an ACP-shaped turn locally. Attach on_update first for streamed content.
     /// Only confirmed cancellation becomes a cancelled stop reason.

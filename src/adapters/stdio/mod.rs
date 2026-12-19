@@ -124,7 +124,7 @@ impl Conversation {
     }
     /// Whether the host explicitly enabled private diff delivery.
     pub fn has_tool_diffs(&self) -> bool {
-        self.host.services.diffs.is_some()
+        self.host.services.diffs.is_some() || self.host.state.events.has_native_observer()
     }
     /// Whether an explicit Cursor question handler is installed.
     pub fn accepts_questions(&self) -> bool {

@@ -1,4 +1,6 @@
 //! Bounded, per-conversation observation. No task or background reader is started.
+#[cfg(feature = "runtimes")]
+use super::runtime::{NativePayload, NativeSink, NativeTool, ToolPayload};
 use agent_client_protocol::v1::schema::{
     SessionNotification, SessionUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
 };
@@ -195,12 +197,14 @@ pub struct Execution {
 }
 
 #[derive(Clone)]
-pub(super) struct Events(
-    broadcast::Sender<SessionEvent>,
-    Option<UpdateSink>,
-    Arc<std::sync::Mutex<Activity>>,
-    pub(super) Option<std::sync::Weak<tokio::sync::watch::Sender<Execution>>>,
-);
+pub(super) struct Events {
+    broadcast: broadcast::Sender<SessionEvent>,
+    updates: Option<UpdateSink>,
+    activity: Arc<std::sync::Mutex<Activity>>,
+    pub(super) progress: Option<std::sync::Weak<tokio::sync::watch::Sender<Execution>>>,
+    #[cfg(feature = "runtimes")]
+    pub(super) observer: Option<NativeSink>,
+}
 #[derive(Clone)]
 struct UpdateSink {
     session: String,
@@ -208,12 +212,19 @@ struct UpdateSink {
 }
 impl Default for Events {
     fn default() -> Self {
-        Self(broadcast::channel(64).0, None, Default::default(), None)
+        Self {
+            broadcast: broadcast::channel(64).0,
+            updates: None,
+            activity: Default::default(),
+            progress: None,
+            #[cfg(feature = "runtimes")]
+            observer: None,
+        }
     }
 }
 impl Events {
     pub fn record(&self, f: impl FnOnce(&mut Execution)) {
-        if let Some(tx) = self.3.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(tx) = self.progress.as_ref().and_then(std::sync::Weak::upgrade) {
             tx.send_modify(f);
         }
     }
@@ -241,19 +252,19 @@ impl Events {
     }
 
     pub fn children(&self) -> Vec<ChildSession> {
-        self.2.lock().unwrap().children.clone()
+        self.activity.lock().unwrap().children.clone()
     }
     #[cfg(feature = "runtimes")]
     pub fn has_tasks(&self) -> bool {
-        !self.2.lock().unwrap().tasks.is_empty()
+        !self.activity.lock().unwrap().tasks.is_empty()
     }
     #[cfg(feature = "runtimes")]
     pub fn tasks(&self) -> Vec<TaskActivity> {
-        self.2.lock().unwrap().tasks.clone()
+        self.activity.lock().unwrap().tasks.clone()
     }
     #[cfg(feature = "runtimes")]
     pub fn task(&self, mut task: TaskActivity) {
-        let mut activity = self.2.lock().unwrap();
+        let mut activity = self.activity.lock().unwrap();
         let tasks = &mut activity.tasks;
         if let Some(index) = tasks.iter().position(|t| t.task_id == task.task_id) {
             let old = &tasks[index];
@@ -291,7 +302,7 @@ impl Events {
         if id.trim().is_empty() || id.len() > 1024 {
             return;
         }
-        let mut activity = self.2.lock().unwrap();
+        let mut activity = self.activity.lock().unwrap();
         let children = &mut activity.children;
         let mut child = if let Some(index) = children.iter().position(|c| c.id == id) {
             children.remove(index)
@@ -321,10 +332,10 @@ impl Events {
     }
     #[cfg(feature = "stdio")]
     pub(super) fn weak(&self) -> broadcast::WeakSender<SessionEvent> {
-        self.0.downgrade()
+        self.broadcast.downgrade()
     }
     pub fn subscribe(&self) -> Subscription {
-        self.0.subscribe()
+        self.broadcast.subscribe()
     }
     #[cfg(feature = "runtimes")]
     pub fn on_update(
@@ -332,13 +343,43 @@ impl Events {
         session: String,
         send: impl Fn(SessionNotification) + Send + Sync + 'static,
     ) {
-        self.1 = Some(UpdateSink {
+        self.updates = Some(UpdateSink {
             session,
             send: Arc::new(send),
         });
     }
+    #[cfg(feature = "runtimes")]
+    pub fn native(&self, payload: NativePayload<'_>) {
+        let Some(sink) = &self.observer else { return };
+        let turn = self
+            .progress
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|tx| tx.borrow().turn_id.clone());
+        sink.emit(turn.as_deref(), payload);
+    }
+    pub fn has_native_observer(&self) -> bool {
+        #[cfg(feature = "runtimes")]
+        {
+            self.observer.is_some()
+        }
+        #[cfg(not(feature = "runtimes"))]
+        {
+            false
+        }
+    }
     pub fn update(&self, build: impl FnOnce() -> SessionUpdate) {
-        if let Some(sink) = &self.1 {
+        #[cfg(feature = "runtimes")]
+        if self.observer.is_some() {
+            let update = build();
+            self.native(NativePayload::Update(&update));
+            self.redacted(|| update);
+            return;
+        }
+        self.redacted(build);
+    }
+    fn redacted(&self, build: impl FnOnce() -> SessionUpdate) {
+        if let Some(sink) = &self.updates {
             (sink.send)(SessionNotification::new(sink.session.clone(), build()));
         }
     }
@@ -358,9 +399,28 @@ impl Events {
         kind: Option<ToolKind>,
         start: bool,
         status: Option<ToolCallStatus>,
+        #[cfg(feature = "runtimes")] source: ToolPayload<'_>,
     ) {
         self.record(|s| s.running = true);
-        self.update(|| {
+        #[cfg(feature = "runtimes")]
+        if let Some(sink) = &self.observer {
+            let turn_id = match &source {
+                ToolPayload::Codex { event, .. } => Some(event.turn_id.as_str()),
+                _ => None,
+            };
+            sink.emit(
+                turn_id,
+                NativePayload::Tool(NativeTool {
+                    id: &id,
+                    name,
+                    kind,
+                    start,
+                    status,
+                    source,
+                }),
+            );
+        }
+        self.redacted(|| {
             if start {
                 SessionUpdate::ToolCall(
                     ToolCall::new(id.clone(), name.unwrap_or("Tool"))
@@ -388,7 +448,14 @@ impl Events {
         self.publish(event);
     }
     pub fn publish(&self, event: SessionEvent) {
-        let _ = self.0.send(event);
+        #[cfg(feature = "runtimes")]
+        if !matches!(
+            event,
+            SessionEvent::Tool { .. } | SessionEvent::Output { .. }
+        ) {
+            self.native(NativePayload::Activity(&event));
+        }
+        let _ = self.broadcast.send(event);
     }
 }
 

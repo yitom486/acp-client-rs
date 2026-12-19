@@ -27,7 +27,26 @@ mod dynamic;
 mod turns;
 pub use dynamic::SessionState;
 pub use turns::Cancellation;
-type Sink = Arc<dyn Fn(SessionNotification) + Send + Sync>;
+#[derive(Clone, Default)]
+struct Sink {
+    update: Option<Arc<dyn Fn(SessionNotification) + Send + Sync>>,
+    native: Option<(Protocol, super::native_event::Handler)>,
+}
+impl Sink {
+    fn install(&self, id: &SessionId, events: &mut crate::adapters::events::Events) {
+        if let Some(send) = self.update.clone() {
+            events.on_update(id.to_string(), move |update| send(update));
+        }
+        events.observer = self
+            .native
+            .as_ref()
+            .map(|(protocol, send)| super::NativeSink {
+                session: id.to_string(),
+                protocol: *protocol,
+                send: send.clone(),
+            });
+    }
+}
 type Factory<T> = Box<dyn FnMut() -> T + Send + Sync>;
 
 enum Sessions {
@@ -44,7 +63,7 @@ pub struct SessionGroup<'a> {
     launch: Launch<'a>,
     cwd: PathBuf,
     sessions: Sessions,
-    sink: Option<Sink>,
+    sink: Sink,
     cancel: Cancellation,
     busy: HashMap<SessionId, dynamic::Slot>,
     acp: Option<Factory<(stdio::SessionOptions, stdio::ClientServices)>>,
@@ -71,7 +90,7 @@ impl<'a> Launch<'a> {
             launch: self,
             cwd: cwd.into(),
             sessions,
-            sink: None,
+            sink: Sink::default(),
             cancel: Cancellation::default(),
             busy: HashMap::new(),
             acp: None,

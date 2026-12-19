@@ -141,17 +141,17 @@ impl State {
                 self.events.usage(u);
                 return;
             }
-            SessionUpdate::ToolCall(t) => ToolEvent {
+            SessionUpdate::ToolCall(ref t) => ToolEvent {
                 id: t.tool_call_id.to_string(),
                 update: false,
-                name: t.name,
+                name: t.name.clone(),
                 kind: Some(t.kind),
                 status: Some(t.status),
             },
-            SessionUpdate::ToolCallUpdate(t) => ToolEvent {
+            SessionUpdate::ToolCallUpdate(ref t) => ToolEvent {
                 id: t.tool_call_id.to_string(),
                 update: true,
-                name: t.fields.name,
+                name: t.fields.name.clone(),
                 kind: t.fields.kind,
                 status: t.fields.status,
             },
@@ -163,6 +163,8 @@ impl State {
             event.kind,
             !event.update,
             event.status,
+            #[cfg(feature = "runtimes")]
+            crate::adapters::runtime::ToolPayload::Acp(&update),
         );
         if let Some(sink) = &mut self.sink {
             sink(event);

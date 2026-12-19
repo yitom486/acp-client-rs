@@ -216,7 +216,8 @@ impl Conversation {
             let params = &msg["params"];
             let matches = params["threadId"] == *thread && params["turnId"] == turn;
             if matches {
-                self.config.detail(thread, &turn, method, &msg);
+                self.config
+                    .detail(&self.events, thread, &turn, method, &msg);
             }
             if msg.get("id").is_some() {
                 requests.add(&self.config, msg, thread, &turn)?;
@@ -293,8 +294,21 @@ impl Conversation {
                         ),
                         _ => (None, None, false),
                     };
-                    self.events
-                        .tool(event.item_id.clone(), name, kind, start, event.status());
+                    self.events.tool(
+                        event.item_id.clone(),
+                        name,
+                        kind,
+                        start,
+                        event.status(),
+                        #[cfg(feature = "runtimes")]
+                        crate::adapters::runtime::ToolPayload::Codex {
+                            event: &event,
+                            item: params.get("item").filter(|item| {
+                                matches!(method, "item/started" | "item/completed")
+                                    && item["type"] != "collabAgentToolCall"
+                            }),
+                        },
+                    );
                     if method == "item/completed"
                         && params["item"]["type"] == "commandExecution"
                         && let Some(code) = params["item"]["exitCode"]

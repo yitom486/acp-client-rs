@@ -270,8 +270,17 @@ impl super::Config {
         self.details = Some(Box::new(send));
         self
     }
-    pub(super) fn detail(&self, thread_id: &str, turn_id: &str, method: &str, msg: &Value) {
-        let Some(send) = &self.details else { return };
+    pub(super) fn detail(
+        &self,
+        events: &crate::adapters::events::Events,
+        thread_id: &str,
+        turn_id: &str,
+        method: &str,
+        msg: &Value,
+    ) {
+        if self.details.is_none() && !events.has_native_observer() {
+            return;
+        }
         let p = &msg["params"];
         let detail = if let Some(request_id) = msg.get("id") {
             Detail::Interaction { method, request_id }
@@ -321,10 +330,20 @@ impl super::Config {
                 _ => return,
             }
         };
-        send(TurnDetail {
+        let detail = TurnDetail {
             thread_id,
             turn_id,
             detail,
-        });
+        };
+        #[cfg(feature = "runtimes")]
+        if let Some(sink) = &events.observer {
+            sink.emit(
+                Some(turn_id),
+                crate::adapters::runtime::NativePayload::CodexDetail(&detail),
+            );
+        }
+        if let Some(send) = &self.details {
+            send(detail);
+        }
     }
 }

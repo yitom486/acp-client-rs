@@ -438,7 +438,7 @@ fn pi(msg: &Value) {
         );
     }
     send(
-        json!({"type":"tool_execution_end","toolCallId":"t","toolName":"read","isError":text=="activity"}),
+        json!({"type":"tool_execution_end","toolCallId":"t","toolName":"read","isError":text=="activity","result":{"details":{"diff":"private diff"}}}),
     );
     send(
         json!({"type":"message_end","message":{"role":"assistant","usage":{"input":4,"output":2,"cacheRead":3},"stopReason":"length"}}),
@@ -634,7 +634,7 @@ fn claude(msg: &Value, id: &str) {
                     );
                 }
                 send(
-                    json!({"type":"assistant","session_id":id,"message":{"content":[{"type":"tool_use","id":"t","name":"Read","input":{"secret":true}}]}}),
+                    json!({"type":"assistant","session_id":id,"uuid":"u1","message":{"id":"m1","content":[{"type":"thinking","thinking":"hidden"},{"type":"tool_use","id":"t","name":"Read","input":{"secret":true}}]}}),
                 );
                 for parent in [json!("other"), Value::Null] {
                     send(
@@ -642,7 +642,7 @@ fn claude(msg: &Value, id: &str) {
                     );
                 }
                 send(
-                    json!({"type":"user","session_id":id,"message":{"content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":"secret"}]}}),
+                    json!({"type":"user","session_id":id,"tool_use_result":{"structuredPatch":["private diff"]},"message":{"content":[{"type":"tool_result","tool_use_id":"t","is_error":true,"content":"secret"}]}}),
                 );
                 return send(
                     json!({"type":"result","session_id":id,"subtype":"success","result":"activity"}),

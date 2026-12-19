@@ -640,6 +640,161 @@ async fn acp_diffs_are_opt_in_session_scoped_replacements() {
 }
 
 #[tokio::test]
+async fn native_codex_events_scope_child_and_interaction_data_even_with_same_turn_id() {
+    use acp_client::adapters::{codex::Detail, events::SessionEvent};
+    let tmp = tempdir().unwrap();
+    let mut g = group("codex", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let (send, recv) = std::sync::mpsc::channel();
+    g.on_native_event(move |e| {
+        let kind = match e.payload {
+            NativePayload::Tool(tool) => {
+                let ToolPayload::Codex { item: None, .. } = tool.source else {
+                    panic!("collaboration item leaked");
+                };
+                "collab"
+            }
+            NativePayload::CodexDetail(d) => {
+                let Detail::Interaction { request_id, .. } = d.detail else {
+                    panic!()
+                };
+                assert_eq!(request_id, e.session_id);
+                "interaction"
+            }
+            NativePayload::Activity(SessionEvent::Child { id, .. }) => {
+                assert_eq!(id, "child");
+                "child"
+            }
+            NativePayload::Update(u) => {
+                assert!(!serde_json::to_string(u).unwrap().contains("private"));
+                return;
+            }
+            NativePayload::Finished { .. } => "finished",
+            _ => return,
+        };
+        assert_eq!(e.turn_id, Some("same-turn"));
+        send.send((e.session_id.to_owned(), kind)).unwrap();
+    });
+    let (_, left) = g.start_turn(prompt(&a, "pair")).unwrap();
+    let (_, right) = g.start_turn(prompt(&b, "pair")).unwrap();
+    tokio::try_join!(left, right).unwrap();
+    let rows = recv.try_iter().collect::<Vec<_>>();
+    for sid in ["c1", "c2"] {
+        for kind in ["interaction", "finished"] {
+            assert_eq!(
+                rows.iter().filter(|(s, k)| s == sid && *k == kind).count(),
+                1
+            );
+        }
+    }
+    for kind in ["child", "collab"] {
+        assert!(rows.contains(&("c1".into(), kind)));
+        assert!(!rows.contains(&("c2".into(), kind)));
+    }
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_acp_tools_preserve_sparse_updates_and_isolate_observers() {
+    let tmp = tempdir().unwrap();
+    let mut g = group("opencode", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let install = |g: &mut SessionGroup<'_>| {
+        let (send, recv) = std::sync::mpsc::channel();
+        g.on_native_event(move |event| {
+            assert_eq!(event.protocol, Protocol::Acp);
+            assert!(event.turn_id.is_none());
+            let phase = match event.payload {
+                NativePayload::Tool(tool) => {
+                    assert_eq!(tool.id, "edit");
+                    match tool.source {
+                        ToolPayload::Acp(SessionUpdate::ToolCall(call)) => {
+                            assert!(tool.start);
+                            assert_eq!(call.raw_input.as_ref().unwrap()["token"], "secret");
+                            assert_eq!(call.content.len(), 3);
+                            "start"
+                        }
+                        ToolPayload::Acp(SessionUpdate::ToolCallUpdate(update)) => {
+                            match &update.fields.content {
+                                None => "keep",
+                                Some(c) if c.is_empty() => "clear",
+                                _ => panic!("unexpected diff replacement"),
+                            }
+                        }
+                        _ => panic!("unexpected raw tool"),
+                    }
+                }
+                NativePayload::Finished { result, .. } => {
+                    assert!(result.is_ok());
+                    "finished"
+                }
+                NativePayload::Update(
+                    SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_),
+                ) => panic!("duplicate tool"),
+                _ => return,
+            };
+            send.send((event.session_id.to_owned(), phase)).unwrap();
+        });
+        recv
+    };
+    let first = install(&mut g);
+    assert_eq!(
+        g.capabilities(&a)
+            .unwrap()
+            .get(Feature::ToolDiffs)
+            .available,
+        Support::Yes
+    );
+    let (_, left) = g.start_turn(prompt(&a, "patch")).unwrap();
+    let second = install(&mut g);
+    let (_, right) = g.start_turn(prompt(&b, "patch")).unwrap();
+    let (l, r) = tokio::join!(left, right);
+    l.unwrap();
+    r.unwrap();
+    let expected = |id: &SessionId| {
+        ["start", "keep", "clear", "finished"].map(|phase| (id.to_string(), phase))
+    };
+    assert_eq!(first.try_iter().collect::<Vec<_>>(), expected(&a));
+    assert_eq!(second.try_iter().collect::<Vec<_>>(), expected(&b));
+    for result in g
+        .prompt_many([prompt(&a, "patch"), prompt(&b, "patch")])
+        .await
+        .unwrap()
+    {
+        result.unwrap();
+    }
+    let batch = second.try_iter().collect::<Vec<_>>();
+    assert_eq!(batch.len(), 6);
+    for id in [a, b] {
+        assert!(
+            batch
+                .iter()
+                .filter(|(sid, _)| *sid == id.to_string())
+                .eq(expected(&id)[..3].iter())
+        );
+    }
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn claude_tasks_are_scoped_by_session_and_run_even_after_result() {
     use acp_client::adapters::events::SessionEvent;
     let tmp = tempdir().unwrap();
@@ -655,6 +810,13 @@ async fn claude_tasks_are_scoped_by_session_and_run_even_after_result() {
         .unwrap()
         .session_id;
     let mut events = g.subscribe(&a).unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    g.on_native_event(move |event| {
+        if let NativePayload::Activity(SessionEvent::Task(task)) = event.payload {
+            assert_eq!(task.task_id, "same-task");
+            send.send(event.session_id.to_owned()).unwrap();
+        }
+    });
     let (mut handle, run) = g.start_turn(prompt(&a, "hold-tasks")).unwrap();
     let (result, ()) = tokio::join!(run, async {
         wait_for_activity(&mut handle).await;
@@ -682,6 +844,9 @@ async fn claude_tasks_are_scoped_by_session_and_run_even_after_result() {
             }
         }
         assert_eq!(count, 4);
+        let live = recv.try_iter().collect::<Vec<_>>();
+        assert_eq!(live.iter().filter(|sid| **sid == a.to_string()).count(), 4);
+        assert!(live.contains(&b.to_string()));
         handle.cancel();
     });
     assert_eq!(result.err(), Some(Error::Cancelled));

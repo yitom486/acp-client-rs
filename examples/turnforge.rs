@@ -3,8 +3,8 @@
 use acp_client::{
     Error,
     adapters::runtime::{
-        Launch, NewSessionRequest, PromptRequest, SessionGroup, SessionUpdate, TurnFuture,
-        TurnHandle, lookup,
+        Launch, NativePayload, NewSessionRequest, PromptRequest, SessionGroup, SessionUpdate,
+        TurnFuture, TurnHandle, lookup,
     },
     prompt::ContentBlock,
 };
@@ -28,12 +28,21 @@ async fn exercise(
     a: String,
     b: String,
 ) -> Result<(), Error> {
-    group.on_update(|note| {
-        if let SessionUpdate::AgentMessageChunk(chunk) = note.update
-            && let ContentBlock::Text(t) = chunk.content
-        {
-            // A desktop host would forward these private chunks to its owning view.
-            println!("[{}] {}", note.session_id, t.text);
+    group.on_native_event(|event| {
+        // Forward only the fields needed by the owning view. Never log tool.source.
+        match event.payload {
+            NativePayload::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+                if let ContentBlock::Text(t) = &chunk.content {
+                    println!("[{}] {}", event.session_id, t.text);
+                }
+            }
+            NativePayload::Tool(tool) => {
+                println!("[{}] tool {} {:?}", event.session_id, tool.id, tool.status);
+            }
+            NativePayload::Finished { execution, .. } => {
+                println!("[{}] {:?}", event.session_id, execution.outcome);
+            }
+            _ => {}
         }
     });
     let (mut first, run_a) = submit(group, cwd, a).await?;

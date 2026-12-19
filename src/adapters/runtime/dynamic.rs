@@ -273,7 +273,8 @@ impl SessionGroup<'_> {
             Sessions::Codex(Some(g)) => Snapshot::codex(g.conversation(key)?),
             Sessions::Native(v) => Snapshot::native(&v[index(v, key)?]),
             _ => return Err(Error::ResourceNotFound),
-        })
+        }
+        .with_native_observer(self.sink.native.is_some()))
     }
     /// Latest counters for an idle route. For a dynamic invocation await its TurnReport.
     pub fn usage_snapshot(
@@ -348,9 +349,8 @@ impl SessionGroup<'_> {
         let (restore, returned) = oneshot::channel();
         let mut target = chat.target();
         let events = target.events();
-        if let Some(sink) = self.sink.clone() {
-            events.on_update(id.to_string(), move |update| sink(update));
-        }
+        self.sink.install(&id, events);
+        let finish = handle.completion(events);
         self.busy.insert(
             id,
             Slot {
@@ -373,6 +373,7 @@ impl SessionGroup<'_> {
                 error=driver=>Err(error),
             };
             drop(loan);
+            finish(&result);
             result
         };
         Ok((handle, Box::pin(run)))

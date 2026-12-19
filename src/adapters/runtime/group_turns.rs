@@ -41,17 +41,15 @@ impl Active<'_> {
         self,
         req: PromptRequest,
         mut signal: Signal,
-        sink: Option<Sink>,
+        sink: Sink,
     ) -> Result<PromptResponse, Error> {
         let mut active = self;
-        if let Some(sink) = sink {
-            let events = match &mut active {
-                Active::Acp(chat) => chat.events_mut(),
-                Active::Codex(chat) => &mut chat.events,
-                Active::Native(chat) => &mut chat.events,
-            };
-            events.on_update(req.session_id.to_string(), move |update| sink(update));
-        }
+        let events = match &mut active {
+            Active::Acp(chat) => chat.events_mut(),
+            Active::Codex(chat) => &mut chat.events,
+            Active::Native(chat) => &mut chat.events,
+        };
+        sink.install(&req.session_id, events);
         let cancelled = async {
             let _ = (&mut signal.receiver).await;
         };
@@ -80,7 +78,7 @@ async fn batch<const N: usize>(
     active: [Active<'_>; N],
     requests: [PromptRequest; N],
     handle: Cancellation,
-    sink: Option<Sink>,
+    sink: Sink,
 ) -> Result<[Result<PromptResponse, Error>; N], Error> {
     let turns = active.into_iter().zip(requests).map(|(chat, req)| {
         let (tx, receiver) = oneshot::channel();
@@ -103,7 +101,17 @@ impl SessionGroup<'_> {
     /// All subsequent updates use SDK session/update notifications with the actual
     /// session ID. Keep this synchronous callback nonblocking.
     pub fn on_update(&mut self, send: impl Fn(SessionNotification) + Send + Sync + 'static) {
-        self.sink = Some(Arc::new(send));
+        self.sink.update = Some(Arc::new(send));
+    }
+
+    /// Replace the synchronous observer for future turns, including batches.
+    /// Active turns keep their original observer. Tool data may contain secrets.
+    /// Only start_turn delivers NativePayload::Finished. Keep callbacks nonblocking.
+    pub fn on_native_event(
+        &mut self,
+        send: impl Fn(crate::adapters::runtime::NativeEvent<'_>) + Send + Sync + 'static,
+    ) {
+        self.sink.native = Some((self.launch.runtime.protocol, Arc::new(send)));
     }
 
     /// Clone before borrowing the group for a prompt or batch.

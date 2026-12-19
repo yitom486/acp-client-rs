@@ -23,6 +23,22 @@ pub struct TurnHandle {
     progress: watch::Receiver<Execution>,
 }
 impl TurnHandle {
+    /// Hold only the receipt until completion, without keeping steering open.
+    pub(super) fn completion(
+        &self,
+        events: &Events,
+    ) -> impl FnOnce(&Result<TurnReport, Error>) + use<> {
+        let observer = events
+            .observer
+            .clone()
+            .map(|sink| (sink, self.progress.clone()));
+        move |result| {
+            if let Some((sink, progress)) = observer {
+                let snapshot = progress.borrow().clone();
+                sink.finish(&snapshot, result);
+            }
+        }
+    }
     /// Signal this invocation. Await the result to learn whether cancellation won.
     pub fn cancel(&self) -> bool {
         if self.snapshot().outcome != Outcome::Pending || self.cancel.is_cancelled() {
@@ -130,7 +146,7 @@ impl Control {
         ))
     }
     pub fn track(&self, events: &mut Events) {
-        events.3 = Some(Arc::downgrade(&self.progress));
+        events.progress = Some(Arc::downgrade(&self.progress));
     }
     pub async fn run(
         mut self,

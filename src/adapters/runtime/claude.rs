@@ -274,6 +274,7 @@ pub(super) async fn turn(
                     tool_kind(name),
                     false,
                     Some(crate::adapters::events::ToolCallStatus::InProgress),
+                    super::ToolPayload::ClaudeProgress(&msg),
                 );
             }
             "system" if msg["subtype"] == "compact_boundary" => {
@@ -302,6 +303,12 @@ pub(super) async fn turn(
                 if let Some(blocks) = msg["message"]["content"].as_array() {
                     for b in blocks {
                         use crate::adapters::events::ToolCallStatus as Status;
+                        let payload = |result| super::ToolPayload::Claude {
+                            block: b,
+                            result,
+                            message_id: msg["message"]["id"].as_str(),
+                            uuid: msg["uuid"].as_str(),
+                        };
                         if b["type"] == "tool_use"
                             && msg["type"] == "assistant"
                             && let Some(key) = b["id"].as_str()
@@ -312,6 +319,7 @@ pub(super) async fn turn(
                                 tool_kind(b["name"].as_str()),
                                 true,
                                 Some(Status::InProgress),
+                                payload(None),
                             );
                         }
                         if b["type"] == "tool_result"
@@ -328,6 +336,10 @@ pub(super) async fn turn(
                                 } else {
                                     Status::Completed
                                 }),
+                                payload(
+                                    msg.get("tool_use_result")
+                                        .filter(|v| !v.is_null() && blocks.len() == 1),
+                                ),
                             );
                         }
                     }

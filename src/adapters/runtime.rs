@@ -24,6 +24,12 @@ pub use execution::{TurnFuture, TurnHandle, TurnReport};
 #[cfg(feature = "runtimes")]
 mod native;
 #[cfg(feature = "runtimes")]
+mod native_event;
+#[cfg(feature = "runtimes")]
+pub(super) use native_event::NativeSink;
+#[cfg(feature = "runtimes")]
+pub use native_event::{NativeEvent, NativePayload, NativeTool, ToolPayload};
+#[cfg(feature = "runtimes")]
 mod session;
 #[cfg(feature = "runtimes")]
 pub use group::{Cancellation, SessionGroup, SessionState};

@@ -409,6 +409,9 @@ async fn decode(
     let mut event = Event::Other;
     MatchDispatch::new(dispatch)
         .if_notification(async |note: SessionNotification| {
+            if &note.session_id != session {
+                return Ok(());
+            }
             event = Event::Activity;
             if let Some(services) = services {
                 if let (SessionUpdate::Notice(notice), Some(display)) =
@@ -416,9 +419,7 @@ async fn decode(
                 {
                     display(notice);
                 }
-                if &note.session_id == session {
-                    services.observe_diffs(session, &note.update);
-                }
+                services.observe_diffs(session, &note.update);
             }
             if let Some(s) = state.as_mut()
                 && let Some(notice) = s.dialect.notice(&note.update)

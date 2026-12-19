@@ -388,14 +388,60 @@ async fn long_lived_claude_task_snapshot_is_bounded_after_subscriber_lag() {
 #[tokio::test]
 async fn native_tool_progress_is_scoped_redacted_and_keeps_failure_visible() {
     use acp_client::adapters::events::{ToolCallStatus as Status, ToolKind};
+    use acp_client::adapters::runtime::{NativePayload, ToolPayload};
     for name in ["pi", "claude"] {
         let tmp = tempdir().unwrap();
         let mut chat = launch(name).open(tmp.path(), OpenMode::New).await.unwrap();
         let mut events = chat.subscribe();
         let (send, mut updates) = tokio::sync::mpsc::unbounded_channel();
         chat.on_update(move |note| send.send(note).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = chat.opened().id.clone();
+        chat.on_native_event(move |e| {
+            assert_eq!(e.session_id, session);
+            assert_eq!(e.turn_id, None);
+            assert_eq!(e.protocol, lookup(name).unwrap().protocol);
+            let NativePayload::Tool(t) = e.payload else {
+                return;
+            };
+            assert_eq!(t.id, "t");
+            match t.source {
+                ToolPayload::Pi(frame) if t.start => assert_eq!(frame["args"]["private"], "secret"),
+                ToolPayload::Pi(frame) if t.status == Some(Status::Failed) => {
+                    assert_eq!(frame["result"]["details"]["diff"], "private diff")
+                }
+                ToolPayload::Pi(frame) => assert_eq!(frame["partialResult"]["text"], "secret"),
+                ToolPayload::Claude {
+                    block,
+                    message_id,
+                    uuid,
+                    result,
+                } if t.start => {
+                    assert_eq!(message_id, Some("m1"));
+                    assert_eq!(uuid, Some("u1"));
+                    assert!(result.is_none());
+                    assert_eq!(block["input"]["secret"], true);
+                    assert!(!block.to_string().contains("hidden"));
+                }
+                ToolPayload::ClaudeProgress(frame) => assert_eq!(frame["elapsed_time_seconds"], 1),
+                ToolPayload::Claude { block, result, .. } => {
+                    assert_eq!(block["content"], "secret");
+                    assert_eq!(result.unwrap()["structuredPatch"][0], "private diff");
+                }
+                _ => panic!("unexpected native tool"),
+            }
+            tx.send((t.start, t.status.unwrap())).unwrap();
+        });
         let mut text = String::new();
         chat.prompt("activity", |s| text.push_str(s)).await.unwrap();
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                (true, Status::InProgress),
+                (false, Status::InProgress),
+                (false, Status::Failed)
+            ]
+        );
         assert_eq!(text, "activity");
         let mut statuses = vec![];
         while let Ok(note) = updates.try_recv() {
@@ -1624,6 +1670,16 @@ async fn tracked_turns_preserve_media_steering_and_delivery_boundaries() {
             ],
         )
     };
+    let (tx, rx) = std::sync::mpsc::channel();
+    chat.on_native_event(move |event| {
+        if let acp_client::adapters::runtime::NativePayload::Finished { execution, result } =
+            event.payload
+        {
+            tx.send((execution.outcome, result.err().cloned())).unwrap();
+        }
+    });
+    let (_, dropped) = chat.start_turn(request()).unwrap();
+    drop(dropped);
     let (old, run) = chat.start_turn(request()).unwrap();
     assert_eq!(old.snapshot().delivery, Delivery::NotSent);
     assert!(old.cancel());
@@ -1643,6 +1699,14 @@ async fn tracked_turns_preserve_media_steering_and_delivery_boundaries() {
         .unwrap();
     assert_eq!(run.await.err(), Some(Error::InvalidResponse));
     assert_eq!(lost.snapshot().outcome, Outcome::Unknown);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            (Outcome::NotSent, Some(Error::Cancelled)),
+            (Outcome::Completed, None),
+            (Outcome::Unknown, Some(Error::InvalidResponse)),
+        ]
+    );
     chat.disconnect().await.unwrap();
 }
 
@@ -1989,6 +2053,76 @@ async fn claude_withdrawal_invalidates_the_pending_host_answer() {
     chat.prompt("read", |s| assert_eq!(s, "approved"))
         .await
         .unwrap();
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_native_observer_gets_scoped_patches_and_public_summary() {
+    use acp_client::adapters::{
+        codex::Detail,
+        runtime::{Feature, NativePayload, Support, ToolPayload},
+    };
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("mode"), "normal").unwrap();
+    let mut l = launch("codex");
+    l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+    let mut chat = l.open(tmp.path(), OpenMode::New).await.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    chat.on_native_event(move |e| {
+        assert_eq!(e.session_id, "saved");
+        assert_eq!(e.turn_id, Some("t1"));
+        let value = match e.payload {
+            NativePayload::CodexDetail(d) => match &d.detail {
+                Detail::FileChanges { changes, .. } => {
+                    changes.first().map_or("cleared", |c| c.diff)
+                }
+                Detail::Diff { diff } => diff,
+                Detail::Summary { delta, .. } => delta,
+                _ => panic!("unexpected detail"),
+            },
+            NativePayload::Tool(tool) => {
+                let ToolPayload::Codex {
+                    item: Some(item), ..
+                } = tool.source
+                else {
+                    return;
+                };
+                assert_eq!(item["id"], tool.id);
+                assert_eq!(item["changes"][0]["diff"], "private add");
+                "tool"
+            }
+            NativePayload::Update(SessionUpdate::AgentMessageChunk(chunk)) => {
+                let ContentBlock::Text(t) = &chunk.content else {
+                    panic!()
+                };
+                &t.text
+            }
+            NativePayload::Finished { .. } => "finished",
+            _ => return,
+        };
+        tx.send(value.to_owned()).unwrap();
+    });
+    assert_eq!(
+        chat.capabilities().get(Feature::ToolDiffs).available,
+        Support::Yes
+    );
+    let (_, run) = chat
+        .start_turn(PromptRequest::new("saved", vec!["details".into()]))
+        .unwrap();
+    run.await.unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            "private edit",
+            "cleared",
+            "private add",
+            "tool",
+            "patch",
+            "summary",
+            "details",
+            "finished"
+        ]
+    );
     chat.disconnect().await.unwrap();
 }
 
