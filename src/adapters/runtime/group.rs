@@ -82,6 +82,11 @@ impl<'a> Launch<'a> {
 }
 
 impl SessionGroup<'_> {
+    /// The exact working directory accepted for session creation and recovery.
+    pub fn workspace(&self) -> &Path {
+        &self.cwd
+    }
+
     /// Supply fresh host handlers and limits for each ACP session. MCP descriptors
     /// come from the SDK request. The first session fixes advertised capabilities.
     pub fn with_acp_services(

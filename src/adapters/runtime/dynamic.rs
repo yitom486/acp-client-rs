@@ -214,6 +214,23 @@ impl SessionGroup<'_> {
         })
     }
 
+    /// Check ordered input against the idle route without submitting a prompt.
+    /// Codex media may require a model catalog RPC. This does not reserve the
+    /// route, approve tools, verify credentials or guarantee later acceptance.
+    pub async fn preflight(&mut self, request: &PromptRequest) -> Result<(), Error> {
+        if request.meta.is_some() {
+            return Err(Error::Configuration);
+        }
+        let blocks = &request.prompt;
+        crate::prompt::validate(blocks)?;
+        self.with_target(&request.session_id, async |target| match target {
+            Target::Acp(chat) => chat.check_capabilities(blocks),
+            Target::Codex(chat) => chat.native_input(blocks.clone()).await.map(drop),
+            Target::Native(chat) => chat.prompt_frame(blocks.clone(), "0").map(drop),
+        })
+        .await
+    }
+
     /// Reserve exactly one idle route. Poll the returned future concurrently with
     /// subsequent group operations, e.g. with join!, a LocalSet or FuturesUnordered.
     /// No queue, background turn task, automatic replay or session-ID cancellation.

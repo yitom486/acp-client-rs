@@ -12,7 +12,7 @@ pub struct InputModalities {
 }
 
 impl Conversation {
-    pub(super) async fn native_input(&mut self, blocks: Vec<ContentBlock>) -> Result<Value, Error> {
+    pub(crate) async fn native_input(&mut self, blocks: Vec<ContentBlock>) -> Result<Value, Error> {
         let input = Input::encode(blocks)?;
         let caps = if input.image || input.audio {
             self.input_modalities().await?

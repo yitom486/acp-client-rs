@@ -83,16 +83,9 @@ impl Conversation {
         self.prompt_blocks_until(blocks, pending(), emit).await
     }
 
-    /// As prompt_until, with all input blocks validated before the turn starts.
-    pub async fn prompt_blocks_until(
-        &mut self,
-        blocks: Vec<ContentBlock>,
-        cancel: impl Future<Output = ()>,
-        mut emit: impl FnMut(&str),
-    ) -> Result<StopReason, Error> {
-        crate::prompt::validate(&blocks)?;
+    pub(crate) fn check_capabilities(&self, blocks: &[ContentBlock]) -> Result<(), Error> {
         let caps = self.prompt_capabilities();
-        for block in &blocks {
+        for block in blocks {
             match block {
                 ContentBlock::Image(_) if !caps.image => {
                     return Err(Error::UnsupportedBlock("image"));
@@ -106,6 +99,18 @@ impl Conversation {
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// As prompt_until, with all input blocks validated before the turn starts.
+    pub async fn prompt_blocks_until(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        cancel: impl Future<Output = ()>,
+        mut emit: impl FnMut(&str),
+    ) -> Result<StopReason, Error> {
+        crate::prompt::validate(&blocks)?;
+        self.check_capabilities(&blocks)?;
         let mut cancel = std::pin::pin!(cancel);
         let limits = self.limits;
         let deadline = tokio::time::sleep(limits.turn);

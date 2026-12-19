@@ -438,6 +438,34 @@ async fn wait_for_activity(handle: &mut TurnHandle) {
     }
 }
 #[tokio::test]
+async fn preflight_checks_the_selected_route_without_starting_a_turn() {
+    use agent_client_protocol::v1::schema::AudioContent;
+    for name in ["pi", "claude", "codex", "opencode"] {
+        let tmp = tempdir().unwrap();
+        let mut g = group(name, tmp.path());
+        assert_eq!(g.workspace(), tmp.path());
+        let id = g
+            .new_session(NewSessionRequest::new(tmp.path()))
+            .await
+            .unwrap()
+            .session_id;
+        g.preflight(&prompt(&id, "hold")).await.unwrap();
+        if name == "pi" || name == "claude" {
+            let audio = ContentBlock::Audio(AudioContent::new("eA==", "audio/wav"));
+            let req = PromptRequest::new(id.clone(), vec!["sample".into(), audio]);
+            assert_eq!(
+                g.preflight(&req).await,
+                Err(Error::UnsupportedBlock("audio"))
+            );
+        }
+        assert_eq!(g.session_state(&id), SessionState::Ready);
+        let (_, run) = g.start_turn(prompt(&id, "ok")).unwrap();
+        run.await.unwrap();
+        g.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn identical_thread_ids_on_separate_connections_do_not_share_turn_controls() {
     let left = tempdir().unwrap();
     let right = tempdir().unwrap();

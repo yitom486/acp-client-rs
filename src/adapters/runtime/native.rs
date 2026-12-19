@@ -140,6 +140,21 @@ impl Chat {
         Ok(())
     }
 
+    pub(super) fn prompt_frame(
+        &self,
+        blocks: Vec<ContentBlock>,
+        request: &str,
+    ) -> Result<Value, Error> {
+        if self.image == Some(false) && blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
+            return Err(Error::UnsupportedBlock("image"));
+        }
+        if self.pi {
+            InputFrame::PiPrompt(request).encode(blocks)
+        } else {
+            InputFrame::Claude(&self.opened.id).encode(blocks)
+        }
+    }
+
     pub async fn prompt(
         &mut self,
         blocks: Vec<ContentBlock>,
@@ -150,15 +165,7 @@ impl Chat {
         crate::prompt::validate(&blocks)?;
         self.serial += 1;
         let request = self.serial.to_string();
-        let target = if self.pi {
-            InputFrame::PiPrompt(&request)
-        } else {
-            InputFrame::Claude(&self.opened.id)
-        };
-        if self.image == Some(false) && blocks.iter().any(|b| matches!(b, ContentBlock::Image(_))) {
-            return Err(Error::UnsupportedBlock("image"));
-        }
-        let mut frame = target.encode(blocks)?;
+        let mut frame = self.prompt_frame(blocks, &request)?;
         let checkpoint = self.tools.checkpoints.then(|| Uuid::new_v4().to_string());
         if let Some(key) = &checkpoint {
             frame["uuid"] = json!(key);
