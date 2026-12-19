@@ -1239,3 +1239,39 @@ async fn opencode_compaction_markers_map_to_acp_only_for_that_dialect() {
         chat.disconnect().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn usage_intervals_do_not_mix_cost_context_and_token_totals() {
+    for name in ["opencode", "claude", "pi"] {
+        let tmp = tempdir().unwrap();
+        let mut chat = launch(name).open(tmp.path(), OpenMode::New).await.unwrap();
+        chat.prompt("hi", |_| {}).await.unwrap();
+        let snap = chat.usage_snapshot();
+        assert!(snap.session.is_none());
+        if name == "opencode" {
+            assert!(snap.turn.is_none());
+            assert_eq!(snap.unscoped.unwrap().total_tokens, 100);
+            assert_eq!(snap.context, Some((9, 128)));
+            let cost = snap.session_cost.unwrap();
+            assert_eq!((cost.amount, cost.currency.as_str()), (0.25, "USD"));
+            chat.prompt("again", |_| {}).await.unwrap();
+            assert!(chat.usage_snapshot().unscoped.is_none());
+        } else {
+            let u = snap.turn.unwrap();
+            assert_eq!(
+                (
+                    u.input_tokens,
+                    u.output_tokens,
+                    u.total_tokens,
+                    u.cached_read_tokens
+                ),
+                (7, 2, 9, Some(3))
+            );
+            assert!(snap.unscoped.is_none());
+            if name == "claude" {
+                assert_eq!(snap.unscoped_cost.unwrap().amount, 0.125);
+            }
+        }
+        chat.disconnect().await.unwrap();
+    }
+}

@@ -152,7 +152,7 @@ println!("{:?}", reply.stop_reason);
 ```
 
 - `prompt_acp` 校验会话 ID。请求级 `_meta` 暂不支持。使用 `on_update` 接收正文、工具进度及可用的计划、命令、配置和上下文更新。工具事件保留关联 ID、名称、类别和状态，省略原始参数与结果。该回调同步执行，可能包含敏感信息。只关心进度时使用 `subscribe()`，慢订阅者可检测丢失的事件。
-- `PromptResponse.usage` 按本轮提供，用量缺失时保持未知。Codex 从已知基线计算差额，Claude 读取最终结果，Pi 汇总本轮各助手步骤。缓存和推理用量为分项，不重复相加。账户配额与上下文占用单独查询。
+- `Session::usage_snapshot()` 区分单轮、会话累计、区间未知、最近一次模型调用、上下文和费用。锁定的 schema 1.25.0 v1 将 `PromptResponse.usage` 注释为单轮，但 `Usage` 字段写跨轮累计。保留原响应，标准 ACP 只填 `unscoped`，不做加法。ACP `usage_update` 返回上下文和累计费用（包含原始单位）。Codex 在已知基线上取差额，恢复后的首次观测只能作为基线。改用 `SessionEvent::TokenUsageChanged` 提示刷新，不再把最近模型调用量发布为 ACP 上下文。Claude 读取结果 usage，费用 `total_cost_usd` 单列为区间未确认。Pi 只汇总用量完整的助手步骤。缓存及推理是分项，禁止重复相加。账户配额单独查询。
 - `controls()` 显示当前可调用的操作。原生 CLI 仍可能拒绝。用 `model_ids()`、`model()`、`select_model()` 和 `set_thinking()` 管理模型。Pi 使用 `provider/model`，Claude 的思考预算用十进制 token 数，Codex 切换模型使用对端公布的默认强度。命令名通过 `command_names()` 获取。`wait_for_command_names(duration)` 可等待标准 ACP 的首份快照，不发送提示。超时返回 `None`，明确的空列表返回 `Some(vec![])`。等待中保留配置、模式和上下文用量，过滤历史文本。原生入口沿用 `command_names()` 及各自的控制请求时限。
 - 统一入口保留 `acp_mut()` 和 `codex_mut()` 供高级操作使用。`Launch::list_sessions`、`fork`、`fork_at`、`rewind`、`archive`、`delete` 和 `close` 适用于支持相应操作的 ACP 与 Codex。ACP 使用实时游标，Codex 使用轮次 ID。回退只改变会话历史，外部操作仍然有效。回退后会清空本地 ACP 游标，等对端重新公布。
 - Codex 的 `rewind_target(n)` 只读预览最近 `n` 轮中最早的轮次 ID，包含失败和中断的持久化轮次。`n` 从 1 开始，超出历史长度返回 `ResourceNotFound`。确认后调用 `rewind(&id)` 删除该轮及之后的历史。预览不会锁住历史，若其他客户端仍在写入，请先重新核对。

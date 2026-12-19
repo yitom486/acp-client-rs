@@ -33,6 +33,7 @@ pub(super) struct State {
     pub dialect: super::Dialect,
     compaction_sequence: u64,
     pub commands: Option<Vec<AvailableCommand>>,
+    pub cost: Option<agent_client_protocol::v1::schema::Cost>,
     pub context: Option<(u64, u64)>,
     selected: std::collections::BTreeSet<String>,
     sink: Option<Box<dyn FnMut(ToolEvent) + Send + Sync>>,
@@ -77,6 +78,7 @@ impl State {
         self.cursors.clear();
         self.options = options.to_vec();
         self.context = None;
+        self.cost = None;
         self.commands = None;
         self.usage = None;
         Ok(())
@@ -119,6 +121,7 @@ impl State {
             SessionUpdate::SessionRewound(_) => {
                 self.cursors.clear();
                 self.context = None;
+                self.cost = None;
                 self.usage = None;
                 return;
             }
@@ -134,6 +137,7 @@ impl State {
             }
             SessionUpdate::UsageUpdate(u) => {
                 self.context = Some((u.used, u.size));
+                self.cost = u.cost.clone();
                 self.events.usage(u);
                 return;
             }
@@ -249,6 +253,10 @@ impl Conversation {
     /// Most recent live context occupancy (used tokens, capacity).
     pub fn context_usage(&self) -> Option<(u64, u64)> {
         self.host.state.context
+    }
+    /// Last reported cumulative session cost and its original unit.
+    pub fn session_cost(&self) -> Option<&agent_client_protocol::v1::schema::Cost> {
+        self.host.state.cost.as_ref()
     }
     /// Latest usage snapshot supplied by a prompt response. Never summed locally.
     pub fn token_usage(&self) -> Option<&Usage> {

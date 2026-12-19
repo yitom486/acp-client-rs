@@ -429,12 +429,78 @@ impl Session {
 }
 
 pub(super) fn codex_response(c: &codex::Conversation, reason: StopReason) -> PromptResponse {
-    PromptResponse::new(reason).usage(c.turn_usage().map(|t| {
-        Usage::new(t.total_tokens, t.input_tokens, t.output_tokens)
-            .thought_tokens(t.reasoning_output_tokens)
-            .cached_read_tokens(t.cached_input_tokens)
-            .cached_write_tokens(t.cache_write_input_tokens)
-    }))
+    PromptResponse::new(reason).usage(UsageSnapshot::codex(c).turn)
+}
+
+use agent_client_protocol::v1::schema::Cost;
+
+/// Latest known counters. Never add the snapshots or cache/reasoning subsets together.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+pub struct UsageSnapshot {
+    /// Proven complete turn, including all measured steps.
+    pub turn: Option<Usage>,
+    /// Provider's cumulative session counters.
+    pub session: Option<Usage>,
+    /// Token counts with no unambiguous interval (including ACP v1).
+    pub unscoped: Option<Usage>,
+    /// Explicit context usage and limit. Never inferred from token spending.
+    pub context: Option<(u64, u64)>,
+    /// Model capacity even if current occupancy is unknown.
+    pub context_limit: Option<u64>,
+    /// Latest model invocation, potentially one of many.
+    pub last_call: Option<codex::Tokens>,
+    /// ACP usage_update cumulative cost, with original currency or credits.
+    pub session_cost: Option<Cost>,
+    /// Reported amount whose time interval is not established.
+    pub unscoped_cost: Option<Cost>,
+}
+impl UsageSnapshot {
+    pub(super) fn acp(c: &stdio::Conversation) -> Self {
+        Self {
+            unscoped: c.token_usage().cloned(),
+            context: c.context_usage(),
+            context_limit: c.context_usage().map(|x| x.1),
+            session_cost: c.session_cost().cloned(),
+            ..Self::default()
+        }
+    }
+    pub(super) fn codex(c: &codex::Conversation) -> Self {
+        let counts = |t: &codex::Tokens, delta| {
+            Usage::new(t.total_tokens, t.input_tokens, t.output_tokens)
+                .thought_tokens(t.reasoning_output_tokens)
+                .cached_read_tokens(t.cached_input_tokens)
+                .cached_write_tokens(
+                    c.reported_cache_write(delta)
+                        .then_some(t.cache_write_input_tokens),
+                )
+        };
+        let u = c.token_usage();
+        Self {
+            turn: c.turn_usage().map(|t| counts(&t, true)),
+            session: u.map(|t| counts(&t.total, false)),
+            last_call: u.map(|t| t.last.clone()),
+            context_limit: u.and_then(|t| t.model_context_window),
+            ..Self::default()
+        }
+    }
+    pub(super) fn native(c: &native::Chat) -> Self {
+        Self {
+            turn: c.usage.clone(),
+            unscoped_cost: c.cost_usd.map(|n| Cost::new(n, "USD")),
+            ..Self::default()
+        }
+    }
+}
+impl Session {
+    /// Read the latest observed usage without sending any requests.
+    pub fn usage_snapshot(&self) -> UsageSnapshot {
+        match &self.0 {
+            Backend::Acp(c) => UsageSnapshot::acp(c.conversation()),
+            Backend::Codex(c) => UsageSnapshot::codex(c),
+            Backend::Native(c) => UsageSnapshot::native(c),
+        }
+    }
 }
 
 #[path = "controls.rs"]

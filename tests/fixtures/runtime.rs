@@ -296,7 +296,11 @@ fn acp(msg: &Value, pending: &mut Value) {
                 json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":msg["params"]["sessionId"],"update":{
                 "sessionUpdate":"agent_message_chunk","messageId":"answer","content":msg["params"]["prompt"][0]}}}),
             );
-            json!({"stopReason":"end_turn","_meta":{"scope":"turn"}})
+            if text == "hi" {
+                json!({"stopReason":"end_turn","usage":{"totalTokens":100,"inputTokens":80,"outputTokens":20,"cachedReadTokens":30},"_meta":{"scope":"turn"}})
+            } else {
+                json!({"stopReason":"end_turn","_meta":{"scope":"turn"}})
+            }
         }
         _ => return,
     };
@@ -535,7 +539,7 @@ fn claude(msg: &Value, id: &str) {
                 json!({"type":"user","session_id":id,"message":{"content":[{"type":"tool_result","tool_use_id":"t"}]}}),
             );
             send(
-                json!({"type":"result","session_id":id,"subtype":"success","result":"duplicate","stop_reason":"max_tokens","usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":3}}),
+                json!({"type":"result","session_id":id,"subtype":"success","result":"duplicate","total_cost_usd":0.125,"stop_reason":"max_tokens","usage":{"input_tokens":4,"output_tokens":2,"cache_read_input_tokens":3}}),
             );
         }
         _ => panic!(),

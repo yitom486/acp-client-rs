@@ -243,12 +243,7 @@ impl Conversation {
                 }
                 if method == "thread/tokenUsage/updated" {
                     self.usage.update(&params["tokenUsage"]);
-                    if let Some((used, capacity)) = self.context_usage() {
-                        self.events
-                            .usage(agent_client_protocol::v1::schema::UsageUpdate::new(
-                                used, capacity,
-                            ));
-                    }
+                    self.events.publish(SessionEvent::TokenUsageChanged);
                 }
                 if let Some(event) = ToolEvent::parse(method, params)? {
                     super::events::observe_children(thread, method, &params["item"], &self.events);

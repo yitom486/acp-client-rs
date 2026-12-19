@@ -217,6 +217,9 @@ pub(super) async fn turn(
                 {
                     out.checkpoint = None;
                 }
+                out.cost_usd = msg["total_cost_usd"]
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.);
                 out.usage = super::native::tokens(&msg["usage"], false);
                 out.reason = match msg["subtype"].as_str() {
                     Some("error_max_turns") => super::StopReason::MaxTurnRequests,

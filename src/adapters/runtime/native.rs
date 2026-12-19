@@ -71,6 +71,7 @@ pub(super) struct Chat {
     limits: Limits,
     serial: u64,
     pub events: Events,
+    pub cost_usd: Option<f64>,
     pub usage: Option<Usage>,
     pub reason: StopReason,
     pub model: Option<String>,
@@ -110,6 +111,7 @@ impl Chat {
             limits,
             serial: 0,
             events: Events::default(),
+            cost_usd: None,
             usage: None,
             reason: StopReason::EndTurn,
             tools: backend.settings.tools,
@@ -154,12 +156,14 @@ impl Chat {
         // Taking ownership invalidates the connection on cancellation, timeout, protocol
         // failure or an abandoned future. Never replay an uncertain prompt.
         let mut process = self.process.take().ok_or(Error::SessionClosed)?;
+        self.cost_usd = None;
         self.usage = None;
         self.checkpoint = None;
         let mut output = Output {
             checkpoint,
             emit,
             events: self.events.clone(),
+            cost_usd: None,
             usage: None,
             reason: StopReason::EndTurn,
             remaining: self.limits.text_bytes,
@@ -197,6 +201,7 @@ impl Chat {
             return Err(Error::CancelUnconfirmed);
         }
         self.checkpoint = output.checkpoint;
+        self.cost_usd = output.cost_usd;
         self.usage = output.usage;
         self.reason = output.reason;
         self.process = Some(process);
@@ -208,6 +213,7 @@ pub(super) struct Output<F> {
     pub(super) checkpoint: Option<String>,
     emit: F,
     pub events: Events,
+    pub cost_usd: Option<f64>,
     pub usage: Option<Usage>,
     pub reason: StopReason,
     remaining: usize,

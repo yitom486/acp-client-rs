@@ -1,6 +1,6 @@
 //! Bounded, per-conversation observation. No task or background reader is started.
 use agent_client_protocol::v1::schema::{
-    SessionNotification, SessionUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields, UsageUpdate,
+    SessionNotification, SessionUpdate, ToolCall, ToolCallUpdate, ToolCallUpdateFields,
 };
 pub use agent_client_protocol::v1::schema::{ToolCallStatus, ToolKind};
 use std::sync::Arc;
@@ -62,6 +62,8 @@ pub enum SessionEvent {
         /// Context window size in tokens.
         capacity: u64,
     },
+    /// Codex token counters changed. Read token_usage separately, not as context occupancy.
+    TokenUsageChanged,
     /// Standard ACP replaced its slash-command catalog.
     CommandsChanged {
         /// Number of commands in the new snapshot.
@@ -227,7 +229,8 @@ impl Events {
         });
         self.publish(SessionEvent::Tool { id, status });
     }
-    pub fn usage(&self, snapshot: UsageUpdate) {
+    #[cfg(feature = "stdio")]
+    pub fn usage(&self, snapshot: agent_client_protocol::v1::schema::UsageUpdate) {
         let event = SessionEvent::Context {
             used: snapshot.used,
             capacity: snapshot.size,

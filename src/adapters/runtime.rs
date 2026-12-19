@@ -28,7 +28,7 @@ pub use agent_client_protocol::v1::schema::{
     UnarchiveSessionResponse, Usage,
 };
 #[cfg(feature = "runtimes")]
-pub use session::{Controls, Launch, Session, Turn};
+pub use session::{Controls, Launch, Session, Turn, UsageSnapshot};
 use std::{
     env,
     path::{Path, PathBuf},

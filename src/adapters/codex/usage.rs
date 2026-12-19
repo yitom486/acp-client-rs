@@ -54,6 +54,8 @@ pub(super) struct Meter {
     snapshot: Option<TokenUsage>,
     baseline: Option<Tokens>,
     fresh: bool,
+    reported_write: bool,
+    baseline_write: bool,
 }
 impl Meter {
     pub fn new(fresh: bool) -> Self {
@@ -63,6 +65,8 @@ impl Meter {
         }
     }
     pub fn begin(&mut self) {
+        self.baseline_write = self.fresh || self.reported_write;
+        self.reported_write = false;
         self.baseline = if self.fresh {
             Some(Tokens::default())
         } else {
@@ -71,11 +75,16 @@ impl Meter {
         self.fresh = false;
     }
     pub fn update(&mut self, value: &serde_json::Value) {
+        self.reported_write = value["total"]["cacheWriteInputTokens"].is_u64();
         self.snapshot = serde_json::from_value(value.clone()).ok();
     }
 }
 
 impl super::Conversation {
+    #[cfg(feature = "runtimes")]
+    pub(crate) fn reported_cache_write(&self, delta: bool) -> bool {
+        self.usage.reported_write && (!delta || self.usage.baseline_write)
+    }
     /// Latest server-reported snapshot in the active or most recent turn.
     pub fn token_usage(&self) -> Option<&TokenUsage> {
         self.usage.snapshot.as_ref()
