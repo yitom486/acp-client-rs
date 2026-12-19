@@ -188,6 +188,25 @@ println!("{:?}", reply.stop_reason);
 - `ClientServices` 默认关闭文件与终端服务。可分别注册读写回调。终端的创建、输出、终止、等待和释放必须一起提供。宿主负责验证路径、终端归属、授权、输出限额和断开清理。回调仅在活动轮次运行。测试使用内存数据。
 - `with_provider` 和 `disable_provider` 代表一次明确的提供商操作，在同一连接打开会话前校验目录和协议。后一次设置覆盖前一次。禁用必需提供商会被拒绝。提供商请求可能含敏感请求头，宿主应审核目标并避免记录。
 
+## 不发提示词的能力检查
+
+[capabilities 示例](../examples/capabilities.rs)接收运行时 ID 和可信 CLI 的绝对路径。默认只对标准 ACP 执行 `stdio::probe`，把 initialize 的结果交给 `Runtime::negotiated_capabilities`，随后结束探测连接。握手声明支持某项功能时，`declared` 为 Yes，当前会话的 `available` 仍为 Unknown。不要把一次探测的结果用于其他用户、版本或连接。
+
+```sh
+cargo run --locked --features runtimes --example capabilities -- opencode /absolute/path/to/opencode
+cargo run --locked --features runtimes --example capabilities -- codex-native /absolute/path/to/codex --open
+```
+
+`--open` 在当前目录创建新会话，读取可用目录，然后断连。Codex、Claude 和 Pi 需要此参数。CLI 可能写入会话记录、读取本地配置或访问提供商。示例只打印目录数量和能力状态。目录请求失败会单独报告，不能只靠退出码判断每个功能可用。
+
+这次 Linux 检查的结果如下。除 Antigravity 沿用当前用户的 HOME 外，各 CLI 使用临时 HOME。所有检查都使用临时工作目录，未发起登录、额度查询或模型提问。
+
+| 入口 | 实测范围 |
+| --- | --- |
+| Codex 0.178.0、Claude Code 2.1.346、Pi 1.8.0 | 建会话、读取目录并断连。分别返回 15、5、0 个模型。Claude 和 Pi 分别返回 44、0 个命令。数量仅反映测试时的配置。 |
+| OpenCode 2.5.1、Copilot 1.0.114、Antigravity 1.6.1 | 仅握手。三者都声明支持 load 和图片，未验证登录、具体模型或额度。 |
+| Cursor、DeepSeek | 当前环境未找到 `agent` 和 `dsh`，仅运行仓库内的受控测试。 |
+
 ## 支持矩阵
 
 “受控测试”使用仓库内的脚本化进程验证启动配置、消息往返和恢复。“新建”表示在 Linux 上启动实际程序并打开了会话。“多轮恢复”还用本地模拟模型检查了前两轮输出及重启后的第三轮历史。本轮联调使用临时 HOME、临时工作目录和隔离配置。需要认证表示建会话未完成。未验证真实付费账户、厂商配额或所有版本。

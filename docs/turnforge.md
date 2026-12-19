@@ -4,7 +4,7 @@ TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统�
 
 ## 最小接入
 
-本地联调建议锁定代码提交 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+原有接入基线为 `206ddc0f971e25afeec10cbb345d8877ab4b9da9`。使用下文的握手快照、组内模式与配置接口、批量取消及断线释放修复时，建议锁定 `cae28e8aa553a5f1d3c5b90a26e39b4db80f8911`。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
 
 ```toml
 [dependencies]
@@ -82,7 +82,9 @@ jobs.disconnect().await?;
 | `declared: Support` | 对端握手、模型目录或命令目录给出的证据。原生 RPC 没有声明机制时保留 `Unknown`。 |
 | `available: Support` | 本地路由、当前模型、宿主回调和会话状态可判断的可用性。明确缺少前提为 `No`，证据不足为 `Unknown`。即使为 `Yes`，仍受忙碌、鉴权、额度及远端策略限制。 |
 
-启动前用 `Runtime::capabilities()`。连接后用 `Session::capabilities()` 或 `SessionGroup::capabilities(&id)?`。后两者也不会主动发 RPC。先用 `model_ids().await` 填充可用目录。ACP 的图片声明可能只精确到智能体，无法推出每个模型都支持。不要把空目录、未接收目录、显式拒绝合并。旧 `controls()` 用于快捷判断，`agent_capabilities()` 在原生协议上是局部映射。
+启动前用 `Runtime::capabilities()`。如需在建会话前展示 ACP 声明，可用 [stdio::probe](runtimes.md#不发提示词的能力检查) 的结果调用 `runtime.negotiated_capabilities(&response.agent_capabilities)?`。探测会另启进程，已有会话时直接用 `Session::capabilities()` 或 `SessionGroup::capabilities(&id)?`，这两个方法不会主动发 RPC。ACP 的图片声明可能只精确到智能体，无法推出每个模型都支持。旧 `controls()` 用于快捷判断，`agent_capabilities()` 在原生协议上是局部映射。
+
+用 `model_ids().await` 填充可用目录。快照的 `model_choices` 和 `commands` 为 `None` 表示没有可识别的目录，`Some(vec![])` 表示明确返回空列表。Codex 的统一 `select_model` 需要唯一模型标识和有效的默认推理强度。缺少默认值时，可在原生 `Conversation::select_model` 显式传入该模型支持的强度。
 
 在配置、命令、Skills、账户、用量变化、切换模型、重连及轮次结束后重新取快照。组内运行中的路由返回开跑时的能力快照，实时进展从句柄和回调读取。没有覆盖每个字段的变更推送。
 
@@ -103,14 +105,14 @@ jobs.disconnect().await?;
 | 原生历史与分页 | 🟡 Codex `Conversation::turns` / `items` | 可按 thread / turn 核对持久记录。旧版读取回退用 `with_legacy_fallback` 显式开启。ACP load 的重放范围由对端决定。 |
 | 当前模型与切换 | ✅ 快照 `model` / `model_choices`，`model_ids`、`select_model` | Pi 用 provider/model，Codex 使用默认推理强度，ACP 需唯一模型配置项。 |
 | 推理等级 | 🟡 `thinking` / `thinking_choices`、`set_thinking` | Claude 为十进制 token 预算，Pi 用等级，Codex 依模型目录，ACP 按 ThoughtLevel。没有目录时不编造候选。 |
-| 模式、配置 | 🟡 `mode` / `mode_choices` / `config`，ACP `set_mode`、`set_config_option` | 原生模式和沙箱走各自配置，不冒充 ACP 动态选项。 |
+| 模式、配置 | 🟡 快照 `mode` / `mode_choices` / `config`，`Session::set_mode`、`Session::set_config_option`，组方法首参为 `&id` | 仅空闲 ACP 会话。模式优先使用配置项，旧协议走 session/set_mode。其他协议返回 MethodNotFound，沙箱按原生配置。 |
 | Slash Commands | 🟡 `command_names`、`Session::wait_for_command_names` | 等待首份目录仅用于 ACP。Claude / Pi 走原生目录。Codex Skills 不等于命令。 |
 | 有序多模态 | 🟡 `PromptRequest::new(id, blocks)` | 原顺序校验。ACP 按声明接受图片、音频、嵌入资源和资源链接。Codex 图片、音频核实模型。Claude 文本与图片，Pi 要求非空文本在图片前。 |
 | 任意本地文件路径 | ❌ `Feature::File` | 不自动读取、上传或重排文件。宿主授权后按模型能力构造资源或媒体块。 |
 | MCP、发现及撤销 | 🟡 SDK 请求中的 MCP 配置、`require_mcp_tool`、`ensure_mcp`、`McpMonitor::discovered_tools` / `revoke` | ACP 的 monitor_mcp 由宿主登记已认证传输发现的工具并持有 McpConnection，Codex 走原生检查。按[绑定规范](bindings.md)验证，不能从握手推断某个工具就绪。 |
 | Skills | 🟡 Codex `Conversation::skills(force_reload)`、`SessionEvent::SkillsChanged` | 当前工作区目录摘要，保留启用状态及错误数量。 |
 | 公开的后台活动 | 🟡 `subscribe`、`children` | 保留最近活跃的 256 个子 ID。没有通用后台任务控制、完整历史或自动接管。 |
-| 原生 Code Mode、PTC | ❌ `Feature::CodeMode` / `Ptc` | 当前绑定没有可验证的调用入口。⚪ 可选 Code Mode 和调度由上层负责。 |
+| 原生 Code Mode、PTC | ❌ `Feature::CodeMode` / `Ptc` | 当前绑定没有可验证的调用入口。⚪ 可选 Code Mode 和调度由 TurnForge 负责。 |
 
 ## 动态并发与统一轮次
 
@@ -120,7 +122,8 @@ jobs.disconnect().await?;
 | 单会话、隔离 | ✅ `Session::start_turn` | 同样返回句柄，future 借用 Session 至结束。需要独立身份、沙箱、故障域或单独生命周期时优先使用。 |
 | 取消 B、追加 A | ✅ [TurnHandle](../src/adapters/runtime/execution.rs) 的 `cancel()`、`steer` / `steer_blocks` | 每次调用独立通道，可克隆。取消返回值只表示本地发信。支持追加的旧句柄结束后报 SessionClosed，其他协议报 MethodNotFound。 |
 | 释放与复用 | ✅ 组 `release(&id).await`，最后 `disconnect().await` | 同一 ID 忙时提交、修改或释放返回 SessionAlreadyOpen。先取消并等待该轮结束，再释放。不要丢弃运行中的 future 来表示取消。 |
-| 连接失效 | 🟡 `session_state`、`handle.snapshot()` | 共享 ACP / Codex 进程故障可能影响整组。Claude / Pi 各会话独立进程。单轮失败仍应分别等待其他轮次。 |
+| 批量取消 | ✅ 组 `active_turns()`、`cancel_active()` | 仅覆盖当前动态轮次，包含尚未轮询的 future。返回新增本地取消信号数。逐个等待已取得的 future，核对各自终态再断连，后续新轮次不受影响。 |
+| 连接失效 | 🟡 `session_state`、`handle.snapshot()` | 共享 ACP / Codex 进程故障可能影响整组。保留失效绑定供查询和 `release`，断线后的本地释放无法证明远端已关闭。Claude / Pi 各会话独立进程。单轮失败仍应分别等待其他轮次。 |
 | 固定批次及旧接口 | ✅ `prompt_many`、`prompt`、`prompt_until`、`prompt_blocks_until`、`prompt_steerable`、`prompt_acp` | 仍可使用。批次持有组的可变借用。按会话 ID 的旧 `cancellation()` 不携带轮次代次，不能用于迟到的 UI 请求。 |
 
 **执行器约定**　`start_turn` 同步保留目标，调用方必须持续轮询 future 才会发送和推进协议。它是本地 future，适合 Tokio `LocalSet` + `spawn_local`、`join!` 或本地 `FuturesUnordered`。不要用要求 Send 的 `tokio::spawn` 直接启动。等待 steer 回执时仍要驱动原轮次。避免 `try_join!` 在第一项出错时丢弃其他请求。共享进程应限定在同一信任范围、工作区和握手配置内，不跨租户按字符串 ID 合并。相同原生 ID 在不同组用不同句柄和回调上下文。
