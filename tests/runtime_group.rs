@@ -396,3 +396,35 @@ async fn unarchive_checks_archived_workspace_and_correlates_the_reply() {
         );
     }
 }
+
+#[tokio::test]
+async fn group_queries_use_only_the_selected_attached_session() {
+    use agent_client_protocol::v1::schema::AuthState;
+    for name in ["opencode", "codex"] {
+        let dir = tempdir().unwrap();
+        let mut g = group(name, dir.path());
+        let open = || NewSessionRequest::new(dir.path());
+        g.new_session(open()).await.unwrap();
+        let id = g.new_session(open()).await.unwrap().session_id;
+        assert_eq!(
+            g.quota_status(&SessionId::new("missing"), QuotaStatusRequest::new())
+                .await
+                .err(),
+            Some(Error::ResourceNotFound)
+        );
+        let auth = g.auth_status(&id, AuthStatusRequest::new()).await.unwrap();
+        let quota = g
+            .quota_status(&id, QuotaStatusRequest::new())
+            .await
+            .unwrap();
+        if name == "codex" {
+            assert_eq!(auth.state, AuthState::Unknown);
+            assert_eq!(quota.pools[0].meters[0].used_percent, Some(10.0));
+        } else {
+            assert_eq!(auth.state, AuthState::Authenticated);
+            assert!(quota.pools.is_empty());
+        }
+        assert_eq!(g.session_ids().len(), 2);
+        g.disconnect().await.unwrap();
+    }
+}

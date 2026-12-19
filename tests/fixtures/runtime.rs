@@ -159,10 +159,10 @@ fn acp(msg: &Value, pending: &mut Value) {
             }
             json!({})
         }
-        "auth/status" => json!({"state":"authenticated"}),
+        "auth/status" => json!({"state":"authenticated","_meta":msg["params"]["_meta"]}),
         "logout" => json!({}),
         "session/unarchive" => json!({"_meta":msg["params"]["_meta"]}),
-        "quota/status" => json!({"pools":[]}),
+        "quota/status" => json!({"pools":[],"_meta":msg["params"]["_meta"]}),
         "session/options" => json!({"configOptions":options("a")}),
         "session/status" => json!({"status":"open"}),
         "session/set_title" => json!({"title":msg["params"]["title"]}),

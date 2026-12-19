@@ -1092,3 +1092,97 @@ async fn claude_never_relabels_a_queued_prompt_as_current_turn_steering() {
     chat.prompt("first", |_| {}).await.unwrap();
     chat.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn account_queries_use_current_connection_and_preserve_acp_metadata() {
+    use acp_client::adapters::runtime::{AuthStatusRequest, QuotaStatusRequest};
+    use agent_client_protocol::v1::schema::{AuthState, Meta};
+    let tmp = tempdir().unwrap();
+    let tag: Meta = serde_json::from_str(r#"{"scope":"here"}"#).unwrap();
+    let mut c = launch("opencode")
+        .open(tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+    let status = c
+        .auth_status(AuthStatusRequest::new().meta(tag.clone()))
+        .await
+        .unwrap();
+    assert_eq!(status.state, AuthState::Authenticated);
+    assert_eq!(status.meta, Some(tag.clone()));
+    let quota = c
+        .quota_status(QuotaStatusRequest::new().meta(tag.clone()))
+        .await
+        .unwrap();
+    assert_eq!(quota.meta, Some(tag));
+    assert!(quota.pools.is_empty());
+    c.prompt("after", |_| {}).await.unwrap();
+    c.disconnect().await.unwrap();
+    for name in ["pi", "claude"] {
+        let mut c = launch(name).open(tmp.path(), OpenMode::New).await.unwrap();
+        assert_eq!(
+            c.auth_status(AuthStatusRequest::new()).await.err(),
+            Some(Error::MethodNotFound)
+        );
+        assert_eq!(
+            c.quota_status(QuotaStatusRequest::new()).await.err(),
+            Some(Error::MethodNotFound)
+        );
+        c.disconnect().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn codex_quota_mapping_keeps_windows_without_counting_the_compatibility_view_twice() {
+    use acp_client::adapters::runtime::{AuthStatusRequest, QuotaStatusRequest};
+    use agent_client_protocol::v1::schema::{AuthState, Meta, QuotaPoolState};
+    for mode in ["quota-mapping", "compat-quota", "signed-out"] {
+        let tmp = tempdir().unwrap();
+        std::fs::write(tmp.path().join("mode"), mode).unwrap();
+        let mut c = Launch::new(
+            lookup("codex").unwrap(),
+            Path::new(env!("CARGO_BIN_EXE_codex-test-server")),
+        )
+        .open(tmp.path(), OpenMode::New)
+        .await
+        .unwrap();
+        let a = c.auth_status(AuthStatusRequest::new()).await.unwrap();
+        assert_eq!(
+            a.state,
+            if mode == "signed-out" {
+                AuthState::Unauthenticated
+            } else {
+                AuthState::Authenticated
+            }
+        );
+        assert!(a.accounts.is_empty());
+        assert_eq!(
+            c.quota_status(QuotaStatusRequest::new().meta(Meta::new()))
+                .await
+                .err(),
+            Some(Error::Configuration)
+        );
+        let pools = c
+            .quota_status(QuotaStatusRequest::new())
+            .await
+            .unwrap()
+            .pools;
+        if mode == "quota-mapping" {
+            assert_eq!(pools.len(), 2);
+            assert_eq!(pools[0].pool_id.to_string(), "api");
+            let primary = &pools[0].meters[0];
+            assert_eq!(primary.used_percent, Some(123.0));
+            assert_eq!(primary.window.as_deref(), Some("PT300M"));
+            assert_eq!(primary.resets_at.as_deref(), Some("2023-11-14T22:13:20Z"));
+            assert_eq!(pools[0].state, None);
+            assert_eq!(pools[0].meters[1].used_percent, Some(0.0));
+            assert_eq!(pools[1].state, Some(QuotaPoolState::Unavailable));
+        } else if mode == "compat-quota" {
+            assert_eq!(pools.len(), 1);
+            assert_eq!(pools[0].meters[0].used_percent, Some(7.0));
+        }
+        c.disconnect().await.unwrap();
+        let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
+        assert_eq!(log.matches("account/rateLimits/read").count(), 1);
+        assert_eq!(log.matches("initialize\n").count(), 1);
+    }
+}

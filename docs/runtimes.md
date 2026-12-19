@@ -167,6 +167,15 @@ println!("{:?}", reply.stop_reason);
 
 `prompt_steerable` 在 Codex 和 Pi 上复用 `codex::steering()` 创建的单轮通道。压缩在 Pi 和 Codex 上走专用方法。Pi 和已声明 `compact` 命令的 Claude 可用 `compact_with_instructions("保留尚未通过的测试")` 指定摘要重点。Claude 通过 `/compact` 提交指令，其他不支持自定义指令的入口返回 `MethodNotFound`。Pi 的手动压缩通过 `on_update` 发送同一 ID 的 ACP `CompactionUpdate`，先报告进行中，再报告完成或失败。成功时只在返回非空且未超出文本限额的摘要时填入 `summary`。摘要可能含对话内容，请按会话权限展示。超时或断线无法确认远端结果，不自动重试。OpenCode、Antigravity 和 Claude 仅当命令目录包含 `compact` 时提交 `/compact`，命令正常结束无法证明压缩质量。
 
+## 当前连接的认证和额度
+
+用 `Session::auth_status(AuthStatusRequest::new())` 和 `Session::quota_status(QuotaStatusRequest::new())` 主动查询。共享会话组在请求前传入已绑定的 `&SessionId`，例如 `group.quota_status(&id, QuotaStatusRequest::new()).await?`。两种入口都复用当前连接，不自动登录。配额查询可能访问提供商。
+
+- 标准 ACP 要求握手声明相应能力，保留官方结构及 `_meta`。查询结果与最近一次推送分开保存。响应可能包含账户隐私。
+- Codex 将 `account/read` 的账户存在性映射为认证状态，不刷新凭据，不返回邮箱。没有账户且不要求 OpenAI 登录时，其他提供商的认证状态为 `Unknown`。不接受请求级 `_meta`。
+- Codex 查询所选线程的 `account/rateLimits/read`。优先读取按 ID 列出的配额池，缺失时使用兼容视图，避免重复计入。主次窗口分别保留已用百分比、ISO 8601 时长和 RFC 3339 重置时间，未报告的数值保持未知。达到消费控制上限时标记不可用。单个窗口的百分比不决定整个账户的可用性。
+- Claude 和 Pi 暂无这两个统一查询，返回 `MethodNotFound`。上述映射用受控进程测试，未访问付费账户。
+
 ## 方言与宿主能力
 
 - [协议核对表](protocol-matrix.md)列出当前 SDK 的请求与通知。`ClientServices::on_notice` 显式声明标准会话提示能力，在活动轮次交付非阻塞回调。提示不会进入助手正文。

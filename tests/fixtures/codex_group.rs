@@ -25,6 +25,14 @@ impl Peer {
     pub fn handle(&mut self, method: &str, id: &Value, p: &Value, msg: &Value) {
         let thread = p["threadId"].as_str().unwrap_or_default();
         match method {
+            "account/read" => {
+                assert_eq!(p["refreshToken"], false);
+                ok(id, json!({"account":null,"requiresOpenaiAuth":false}));
+            }
+            "account/rateLimits/read" => {
+                assert_eq!(thread, "c2");
+                ok(id, json!({"rateLimits":{"primary":{"usedPercent":10}}}));
+            }
             "thread/list" => ok(
                 id,
                 json!({"data":[{"id":"persisted","cwd":p["cwd"],"name":"saved"}],"nextCursor":"page2"}),

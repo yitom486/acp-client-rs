@@ -11,7 +11,7 @@ stdio = ["dep:regex", "dep:url", "dep:which", "agent-client-protocol/unstable_se
 codex = ["dep:regex", "dep:url", "dep:which", "tokio/sync", "dep:base64", "dep:mime", "dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
 structured-forms = ["codex", "dep:jsonschema"]
 test-agent = ["stdio"]
-runtimes = ["stdio", "codex", "dep:uuid"]
+runtimes = ["stdio", "codex", "dep:uuid", "dep:chrono"]
 
 [[example]]
 name = "runtime"
@@ -44,6 +44,7 @@ name = "codex"
 required-features = ["codex"]
 
 [dependencies]
+chrono = { version = "0.4.38", default-features = false, features = ["alloc"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 jsonschema = { version = "0.66.1", optional = true, default-features = false }
 regex = { version = "1", optional = true }

@@ -79,7 +79,17 @@ fn main() {
             }
             "account/rateLimits/read" => {
                 assert_eq!(p, &json!({"threadId":"saved"}));
-                if mode == "bad-quota" {
+                if mode == "quota-mapping" {
+                    ok(
+                        id,
+                        json!({"rateLimits":{"primary":{"usedPercent":20}},"rateLimitsByLimitId":{
+                            "api":{"limitId":"api","primary":{"usedPercent":123,"windowDurationMins":300,"resetsAt":1700000000},"secondary":{"usedPercent":0}},
+                            "other":{"limitId":"other","spendControlReached":true}
+                        }}),
+                    );
+                } else if mode == "compat-quota" {
+                    ok(id, json!({"rateLimits":{"primary":{"usedPercent":7}}}));
+                } else if mode == "bad-quota" {
                     ok(id, json!({"rateLimits":{"primary":{}}}));
                 } else {
                     ok(

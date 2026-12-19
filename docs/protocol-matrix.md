@@ -9,8 +9,8 @@
 | `initialize` | 连接 | connect | probe / Connection::open | 核验协议版本和能力 |
 | `authenticate` | 认证 | authenticate | authenticate / open_authenticated | 只接受已公布的代理管理式认证，终端登录交给宿主 |
 | `logout` | 退出 | logout | logout | 按 auth.logout 声明显式调用 |
-| `auth/status` | 账户查询 | 通用 | auth_status | 要求 auth.status，独立连接 |
-| `quota/status` | 配额查询 | getQuota，来源各异 | quota_status | 要求 quota，独立连接 |
+| `auth/status` | 账户查询 | 通用 | auth_status | ACP 要求 auth.status，支持独立连接或当前连接。Codex 映射 account/read |
+| `quota/status` | 配额查询 | getQuota，来源各异 | quota_status | ACP 要求 quota，支持独立连接或当前连接。Codex 按线程读取额度 |
 | `providers/list` | 提供商查询 | 通用 | list_providers | 要求 providers |
 | `providers/set` | 设置提供商 | 通用 | ClientServices::with_provider | 开会话前校验 ID、协议和请求头 |
 | `providers/disable` | 停用提供商 | 通用 | ClientServices::disable_provider | 拒绝停用必需项 |

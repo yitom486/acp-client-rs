@@ -19,9 +19,10 @@ pub use group::{Cancellation, SessionGroup};
 mod tools;
 #[cfg(feature = "runtimes")]
 pub use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse,
-    ListSessionsRequest, ListSessionsResponse, LoadSessionRequest, LoadSessionResponse,
-    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, ResumeSessionRequest,
+    AgentCapabilities, AuthStatusRequest, AuthStatusResponse, CancelNotification,
+    CloseSessionRequest, CloseSessionResponse, ListSessionsRequest, ListSessionsResponse,
+    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, QuotaStatusRequest, QuotaStatusResponse, ResumeSessionRequest,
     ResumeSessionResponse, SessionArchiveFilter, SessionCapabilities, SessionId, SessionInfo,
     SessionNotification, SessionUpdate, StopReason, UnarchiveSessionRequest,
     UnarchiveSessionResponse, Usage,

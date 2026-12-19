@@ -184,3 +184,40 @@ pub(super) async fn providers(
         .map_err(classify)?
         .providers)
 }
+
+impl super::Conversation {
+    /// Read the current connection's auth state. May include private account details.
+    pub async fn auth_status(
+        &self,
+        request: AuthStatusRequest,
+    ) -> Result<AuthStatusResponse, Error> {
+        let stream = &self.route.as_ref().ok_or(Error::SessionClosed)?.stream;
+        if self.info().agent_capabilities.auth.status.is_none() {
+            return Err(Error::MethodNotFound);
+        }
+        timeout(
+            self.limits.setup,
+            stream.connection().send_request(request).block_task(),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)?
+        .map_err(classify)
+    }
+    /// Query current quota pools without creating a new process or replacing pushed snapshots.
+    pub async fn quota_status(
+        &self,
+        request: QuotaStatusRequest,
+    ) -> Result<QuotaStatusResponse, Error> {
+        let stream = &self.route.as_ref().ok_or(Error::SessionClosed)?.stream;
+        if self.info().agent_capabilities.quota.is_none() {
+            return Err(Error::MethodNotFound);
+        }
+        timeout(
+            self.limits.setup,
+            stream.connection().send_request(request).block_task(),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)?
+        .map_err(classify)
+    }
+}

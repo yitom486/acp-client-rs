@@ -243,6 +243,9 @@ impl<'a> Launch<'a> {
     }
 }
 
+#[path = "account.rs"]
+mod account;
+
 #[path = "checkpoints.rs"]
 mod checkpoints;
 pub use checkpoints::{FileCheckpoint, FileRewindResult};

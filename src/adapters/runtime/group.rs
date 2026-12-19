@@ -370,6 +370,52 @@ impl SessionGroup<'_> {
             _ => Err(Error::ResourceNotFound),
         }
     }
+    /// Query account status on the selected session's connection. Requires an attached session.
+    pub async fn auth_status(
+        &mut self,
+        id: &SessionId,
+        request: super::AuthStatusRequest,
+    ) -> Result<super::AuthStatusResponse, Error> {
+        let key = id.0.as_ref();
+        match &mut self.sessions {
+            Sessions::Acp(Some(g)) => {
+                g.run(key, async move |c| c.auth_status(request).await)
+                    .await
+            }
+            Sessions::Codex(Some(g)) => {
+                g.run(key, async move |c| c.auth_status_acp(request).await)
+                    .await
+            }
+            Sessions::Native(chats) => {
+                index(chats, key)?;
+                Err(Error::MethodNotFound)
+            }
+            _ => Err(Error::ResourceNotFound),
+        }
+    }
+    /// Query quota for the selected thread's provider. Requires an attached session.
+    pub async fn quota_status(
+        &mut self,
+        id: &SessionId,
+        request: super::QuotaStatusRequest,
+    ) -> Result<super::QuotaStatusResponse, Error> {
+        let key = id.0.as_ref();
+        match &mut self.sessions {
+            Sessions::Acp(Some(g)) => {
+                g.run(key, async move |c| c.quota_status(request).await)
+                    .await
+            }
+            Sessions::Codex(Some(g)) => {
+                g.run(key, async move |c| c.quota_status_acp(request).await)
+                    .await
+            }
+            Sessions::Native(chats) => {
+                index(chats, key)?;
+                Err(Error::MethodNotFound)
+            }
+            _ => Err(Error::ResourceNotFound),
+        }
+    }
     /// Subscribe to one session's bounded activity stream.
     pub fn subscribe(&self, id: &SessionId) -> Result<Subscription, Error> {
         let key = id.0.as_ref();
