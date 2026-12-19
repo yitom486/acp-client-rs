@@ -8,7 +8,8 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-const root = process.env.MCP_TEST_SDK;
+const business = process.argv[2] === "lexdistill";
+const root = business ? process.argv[3] : process.env.MCP_TEST_SDK;
 const pkg = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8"));
 assert.equal(pkg.name, "@modelcontextprotocol/sdk");
 assert.equal(pkg.version, "1.32.0");
@@ -103,7 +104,8 @@ async function agent() {
   const { SSEClientTransport } = await sdk("client/sse");
   const sessionId = "shared-id";
   const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
-  let client, original;
+  const tool = business ? "mistakes.list" : "echo";
+  let client, original, held;
   for await (const line of lines) {
     const { method, params, id } = JSON.parse(line);
     let result = {};
@@ -113,13 +115,19 @@ async function agent() {
       }};
     } else if (method === "session/new" || method === "session/load") {
       const [server] = params.mcpServers;
-      assert.equal(server.name, "shared");
+      assert.equal(server.name, business ? "lexdistill-session" : "shared");
+      const restoring = business && process.argv[4] === "restore";
+      if (business) {
+        assert.ok(!client);
+        assert.equal(method, restoring ? "session/load" : "session/new");
+        if (restoring) assert.equal(params.sessionId, sessionId);
+      }
       if (client) {
         assert.equal(method, "session/load");
         assert.equal(params.sessionId, sessionId);
         assert.deepEqual(server, original);
         await client.close();
-      } else {
+      } else if (!restoring) {
         assert.equal(method, "session/new");
         original = server;
         result = { sessionId };
@@ -134,14 +142,29 @@ async function agent() {
         send({ id, error: { code: -32000, message: "Authentication required" } });
         continue;
       }
-      assert.equal((await client.listTools()).tools[0].name, "echo");
+      const list = await client.listTools();
+      assert.deepEqual(list.tools.map(t => t.name), [tool]);
+      assert.ok(!list.nextCursor);
+    } else if (business && method === "session/cancel") {
+      assert.equal(params.sessionId, sessionId);
+      assert.notEqual(held, undefined);
+      send({ id: held, result: { stopReason: "cancelled" } });
+      held = undefined;
+      continue;
     } else {
       assert.equal(method, "session/prompt");
       assert.equal(params.sessionId, sessionId);
-      const reply = await client.callTool({ name: "echo", arguments: { text: params.prompt[0].text } });
+      const text = params.prompt[0].text;
+      const args = business ? { userId: text, language: "en", limit: 1 } : { text };
+      const reply = await client.callTool({ name: tool, arguments: args });
+      assert.ok(!reply.isError);
       send({ method: "session/update", params: { sessionId, update: {
         sessionUpdate: "agent_message_chunk", content: reply.content[0]
       }}});
+      if (business && text === "import") {
+        held = id;
+        continue;
+      }
       result = { stopReason: "end_turn" };
     }
     send({ id, result });

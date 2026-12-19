@@ -37,8 +37,10 @@ Rust 宿主可用独立连接并发运行会话，并试用附件、审批与恢
 - [原生 MCP 审批](https://github.com/yitom486/lexdistill/blob/39c1748/apps/gateway/src/infrastructure/acp/native-mcp.ts)依赖线程、活动轮次及服务和工具名称。Rust 的 with_mcp_approval 提供一次性决定入口。宿主仍须检查工具归属、实际发现记录与参数，不能用通用表单提交代替审批。
 - [运行时客户端](https://github.com/yitom486/lexdistill/blob/39c1748/apps/gateway/src/infrastructure/acp/client.ts)依赖配置选项和提供商初始化。[会话工具桥](https://github.com/yitom486/lexdistill/blob/39c1748/apps/gateway/src/runtime/mcp/session-tool-bridge.ts)记录工具发现和断线。移植时要保留会话与工具授权之间的绑定。
 
+[本地业务工具联测](migration.md#lexdistill-业务工具联测)在 `1b7fba1` 的会话服务和工具注册表上运行错题查询，已覆盖按凭据发现、会话隔离、撤权时取消提示及更换凭据后的严格恢复。测试用受控 ACP 端点和内存样本。
+
 ## 下一批验收
 
-1. 在 LexDistill 的实际工具桥上绑定经确认的会话、凭据与工具发现。用真实业务调用验证断线、撤权、跨会话隔离和中途取消。
-2. [下游联测](../scripts/downstream.rs)已覆盖双租约、独立取消、主聊与专题隔离、严格恢复及幂等重放。队列饱和、进程复用和取消未确认后的重复提交也已验证。真实应用的临时导入范围与工具桥仍待验证。
+1. 在 LexDistill 完整网关中验证真实 CLI 断线后的凭据轮换、执行中工具的取消和持久化结果。
+2. [下游联测](../scripts/downstream.rs)已覆盖双租约、独立取消、主聊与专题隔离、严格恢复及幂等重放。队列饱和、进程复用和取消未确认后的重复提交也已验证。仍需用实际导入任务核对临时工具授权的范围与释放时机。
 3. 验证已登录账户的真实配额窗口、各种运行时的登录流程及所需扩展。按下游需求接入，再用正式版本做干净安装测试。

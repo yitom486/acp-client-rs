@@ -30,6 +30,16 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 - Linux 本机 OpenCode 2.5.1 读到 model、effort、mode，成功从本地测试配置 local/small 切换到 local/big，再选择 high 并核对回复。Codex CLI 0.178.0 在隔离模型目录切换到允许媒体的模型，模拟 Responses 服务收到目标模型、high、图片和录音，thread/read 回读一致。调用加法工具的一轮包含两次模型请求，最后一次 20 Token，累计 40。另让每个测试 MCP 进程只完成一次加法就退出，同线程两轮分别得到 17、23，调用日志共两条。该实测验证了继续调用的结果。客户端主动重启和严格恢复分支另由受控进程断言。未使用真实付费模型。
 - 有意收紧的行为包括拒绝空白恢复 ID，未知错误或 ID 不符时停止，禁用隐式重试。TS 还支持瞬时失败重试、跨会话恢复调度和厂商扩展。这些能力需要单独对照，不能从当前样本推断完整等价。
 
+## LexDistill 业务工具联测
+
+[可选测试](../tests/lexdistill.rs)在回环地址加载本地工作树 `1b7fba1` 的 `SessionToolBridge`、`ToolRegistry` 和 `MistakesListTool`。需要 Node、Bun 和已安装网关依赖的可信 LexDistill 工作树，包含 MCP SDK 1.32.0。测试会执行该目录中的代码，无需启动生产网关。Rust 库本身不依赖这些程序或 TS 包。
+
+```sh
+LEXDISTILL_ROOT=/path/to/lexdistill cargo test --offline --locked --all-features --test lexdistill -- --ignored
+```
+
+[测试宿主](../tests/fixtures/lexdistill.mjs)使用内存样本，按凭据分别读取实际 `tools/list` 响应。两个受控 ACP 端点共用工作目录、会话 ID 和工具名。主会话与临时会话分别调用 `mistakes.list`，核对用户、业务会话、语言过滤、条数上限和调用记录。临时会话的工具返回后、提示结束前撤销其令牌，核对 HTTP 404、取消回执和禁止重试。主会话可继续查询。关闭连接并更换凭据后，以原 ID 严格恢复，重新发现才可调用。最终主会话共三次查询，临时会话一次。测试没有使用真实学习记录，也未覆盖完整导入流程、真实智能体或执行中的数据库事务取消。
+
 ## 交互与下游联测
 
 - 在 Linux 本机用 Codex CLI 0.178.0 接本地模拟 Responses 服务。同一线程先用 `Never` 再用 `OnRequest`，两轮均得到预期文本。关闭 App Server 后用新进程按原 ID 严格恢复，返回的线程 ID 一致。实际策略字段、审批回调、HTTPS 确认和 `openaiForm` 子集由[受控测试](../tests/codex/interactions.rs)验证。两轮文本探测没有触发真实的工具审批。
@@ -46,9 +56,9 @@ TS 基线为 [v0.4.11 · af62a74](https://github.com/yitom486/acp-client/tree/af
 | --- | --- | --- |
 | 1. 核心会话 | 已覆盖独立连接和共享 ACP 连接 | 新建、严格恢复、显式允许新建、历史隔离和连接关闭已覆盖。独立连接并发隔离已覆盖，已验证双租约调度和同一会话的进程复用。OpenCode 和 Antigravity 已用[双会话示例](../examples/sessions.rs)验证同一连接新建与关闭 |
 | 2. 标准 ACP 对话 | 输入与文本输出已验证 | 受控进程验证五类输入、多轮流式文本、取消、超时、断线后不重发和进程回收。配置、工具事件与用量快照已覆盖，仍需各平台原生实测与非文本内容输出支持 |
-| 3. 宿主能力与 MCP | 标准链路已验证 | 权限策略、会话表单、MCP 配置及 OpenCode 重启后调用已覆盖。支持宿主报告发现和 Codex 按线程检查，已验证本机 HTTP 和 SSE 恢复，仍需验证各厂商工作区约束及下游实际工具桥 |
+| 3. 宿主能力与 MCP | 标准链路已验证 | 权限策略、会话表单、MCP 配置及 OpenCode 重启后调用已覆盖。支持宿主报告发现和 Codex 按线程检查，已验证本机 HTTP 和 SSE 恢复，已验证 LexDistill 会话服务的独立令牌和撤权，仍需验证各厂商工作区约束 |
 | 4. 原生适配器 | Codex 核心与交互链路通过 | 支持图文音频输入、原生提问、标准 MCP 表单、按次工具审批、分页、工具事件、运行中追加文本和已确认支持的媒体、分支、压缩及会话管理。支持轮间切换审批、HTTPS 确认与可选嵌套 openaiForm。旧式历史读取可显式启用 `with_legacy_fallback()`。Claude CLI 的双向 stream-json 单独验证 |
-| 5. 下游接入 | 测试适配器通过 | AgentPools 和 TurnForge 已联测恢复、取消与幂等。已验证持久工具授权，仍需验证 LexDistill 实际工具桥与导入隔离 |
+| 5. 下游接入 | 测试适配器通过 | AgentPools 和 TurnForge 已联测恢复、取消与幂等。已验证持久工具授权与 LexDistill 错题查询，实际导入任务和完整网关生命周期仍待验证 |
 | 6. 分发与替换 | 待决策 | 分平台实测干净安装、新进程启动、内存、首个事件、吞吐和包大小。按真实需要提供 Node 或 Python 绑定。下游用正式版本逐个切换，保留回退路径 |
 
 ## 运行时取舍
