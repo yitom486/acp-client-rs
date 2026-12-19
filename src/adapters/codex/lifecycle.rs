@@ -106,7 +106,7 @@ impl Conversation {
             } else {
                 Error::ResourceNotFound
             })?;
-        self.fork(Some(&previous)).await
+        self.fork(Some(&previous.id)).await
     }
 
     /// Preview the first turn that reverting the latest count saved turns would remove.
@@ -122,26 +122,39 @@ impl Conversation {
             remaining == 0
         })
         .await?
+        .map(|turn| turn.id)
         .ok_or(Error::ResourceNotFound)
+    }
+
+    /// Look up a native turn ID in this thread's paginated history. No prompt
+    /// or legacy full-thread read is sent. Absence never proves non-execution.
+    pub async fn saved_turn(&mut self, turn_id: &str) -> Result<Option<super::TurnSummary>, Error> {
+        if turn_id.trim().is_empty() {
+            return Err(Error::Configuration);
+        }
+        self.find_turn(50, |id| id == turn_id).await
     }
 
     async fn find_turn(
         &mut self,
         limit: u32,
         mut matches: impl FnMut(&str) -> bool,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<super::TurnSummary>, Error> {
         timeout(self.config.limits.setup, async {
             let mut pages = self.turns(limit)?;
             let mut seen = std::collections::HashSet::new();
             while let Some(page) = pages.next_page().await? {
+                let mut found = None;
                 for turn in page {
-                    if seen.contains(&turn.id) {
+                    if !seen.insert(turn.id.clone()) {
                         return Err(Error::InvalidResponse);
                     }
-                    if matches(&turn.id) {
-                        return Ok(Some(turn.id));
+                    if found.is_none() && matches(&turn.id) {
+                        found = Some(turn);
                     }
-                    seen.insert(turn.id);
+                }
+                if found.is_some() {
+                    return Ok(found);
                 }
             }
             Ok(None)

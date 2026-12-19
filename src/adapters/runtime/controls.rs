@@ -222,6 +222,16 @@ impl Session {
         self.with_target(async |target| target.select_model(id).await)
             .await
     }
+    /// Read a Codex turn's saved status in this session. None is inconclusive.
+    pub async fn saved_turn(
+        &mut self,
+        turn_id: &str,
+    ) -> Result<Option<crate::adapters::codex::TurnSummary>, Error> {
+        self.codex_mut()
+            .ok_or(Error::MethodNotFound)?
+            .saved_turn(turn_id)
+            .await
+    }
     /// Preview the Codex turn ID for removing the latest count turns without modifying history.
     pub async fn rewind_target(&mut self, count: u32) -> Result<String, Error> {
         match &mut self.0 {

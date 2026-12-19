@@ -1539,6 +1539,35 @@ async fn capability_evidence_keeps_unknown_separate_from_unsupported() {
 }
 
 #[tokio::test]
+async fn saved_turn_uses_paginated_metadata_only_and_never_guesses() {
+    let tmp = tempdir().unwrap();
+    std::fs::write(tmp.path().join("mode"), "boundary").unwrap();
+    let mut l = launch("codex");
+    l.program = Path::new(env!("CARGO_BIN_EXE_codex-test-server"));
+    let mut chat = l
+        .open(tmp.path(), OpenMode::RestoreOnly("saved"))
+        .await
+        .unwrap();
+    assert_eq!(chat.saved_turn(" ").await, Err(Error::Configuration));
+    let record = chat.saved_turn("t1").await.unwrap().unwrap();
+    assert_eq!(record.status, "completed");
+    assert_eq!(record.id, "t1");
+    assert_eq!(chat.saved_turn("missing").await.unwrap(), None);
+    std::fs::write(tmp.path().join("foreign"), "").unwrap();
+    assert_eq!(chat.saved_turn("t1").await, Err(Error::SessionMismatch));
+    std::fs::write(tmp.path().join("ambiguous"), "").unwrap();
+    assert_eq!(chat.saved_turn("t1").await, Err(Error::InvalidResponse));
+    chat.disconnect().await.unwrap();
+    let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
+    assert_eq!(log.matches("thread/turns/list").count(), 6);
+    assert!(!log.contains("turn/start"));
+    assert!(!log.contains("thread/read"));
+    let mut chat = launch("pi").open(tmp.path(), OpenMode::New).await.unwrap();
+    assert_eq!(chat.saved_turn("t1").await, Err(Error::MethodNotFound));
+    chat.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn native_catalog_refresh_is_atomic_and_reports_only_changes() {
     use acp_client::adapters::runtime::{Feature, Support};
     let tmp = tempdir().unwrap();

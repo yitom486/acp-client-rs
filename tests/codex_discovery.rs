@@ -34,6 +34,15 @@ async fn isolated_native_discovery() {
     with_session(config, tmp.path(), OpenMode::New, async |chat| {
         assert!(chat.queue_page(None, 5).await?.entries.is_empty());
         let _catalog = chat.skills(false).await?;
+        chat.refresh_models().await?;
+        assert!(chat.cached_models().is_some());
+        // Codex 0.178.0 cannot list an unmaterialized thread. Surface the
+        // refusal instead of claiming the turn was absent or not executed.
+        assert_eq!(
+            chat.saved_turn("00000000-0000-4000-8000-000000000001")
+                .await,
+            Err(acp_client::Error::Rpc(-32600))
+        );
         Ok(())
     })
     .await

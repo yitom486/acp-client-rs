@@ -52,6 +52,19 @@ impl Peer {
                 );
             }
             "thread/unsubscribe" => ok(id, json!({"status":"unsubscribed"})),
+            "thread/turns/list" => {
+                assert_eq!(p["itemsView"], "notLoaded");
+                assert_eq!(p["sortDirection"], "desc");
+                let status = match thread {
+                    "c1" => "completed",
+                    "c2" => "interrupted",
+                    _ => panic!("unexpected thread"),
+                };
+                ok(
+                    id,
+                    json!({"threadId":thread,"data":[{"id":"same-turn","status":status}]}),
+                );
+            }
             "turn/start" => match p["input"][0]["text"].as_str().unwrap() {
                 "pair" => {
                     self.pending.push((thread.into(), id.clone()));

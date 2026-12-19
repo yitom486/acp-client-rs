@@ -401,6 +401,20 @@ fn main() {
             "thread/turns/list" if mode == "boundary" => {
                 assert_eq!(p["threadId"], "saved");
                 assert_eq!(p["sortDirection"], "desc");
+                if std::path::Path::new("ambiguous").exists() {
+                    ok(
+                        id,
+                        json!({"data":[{"id":"t1","status":"completed"},{"id":"t1","status":"failed"}]}),
+                    );
+                    continue;
+                }
+                if std::path::Path::new("foreign").exists() {
+                    ok(
+                        id,
+                        json!({"threadId":"other","data":[{"id":"t1","status":"completed"}]}),
+                    );
+                    continue;
+                }
                 let (turns, next) = match p["cursor"].as_str() {
                     None if p["limit"] == 1 => (vec!["t3"], Some("middle")),
                     None => (vec!["t3", "t2"], Some("older")),

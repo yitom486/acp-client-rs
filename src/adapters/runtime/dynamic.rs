@@ -224,6 +224,17 @@ impl SessionGroup<'_> {
         }
     }
 
+    /// Check an idle Codex thread's saved turn status. A missing record is
+    /// inconclusive and must never authorize automatic resubmission.
+    pub async fn saved_turn(
+        &mut self,
+        id: &SessionId,
+        turn_id: &str,
+    ) -> Result<Option<codex::TurnSummary>, Error> {
+        self.run_codex(id, async |chat| chat.saved_turn(turn_id).await)
+            .await
+    }
+
     /// Latest capabilities, or the start snapshot for a busy session.
     pub fn capabilities(
         &mut self,

@@ -676,6 +676,54 @@ async fn dropped_or_disconnected_dynamic_turn_is_not_replayed() {
     let _ = g.disconnect().await;
 }
 #[tokio::test]
+async fn strict_resume_checks_saved_status_by_thread_without_replaying_a_turn() {
+    let tmp = tempdir().unwrap();
+    let mut g = group("codex", tmp.path());
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let (mut handle, mut run) = g.start_turn(prompt(&a, "hold")).unwrap();
+    tokio::select! {
+        _ = wait_for_activity(&mut handle) => (),
+        reply = &mut run => panic!("unexpected reply {reply:?}"),
+    }
+    let turn = handle.snapshot().turn_id.unwrap();
+    assert_eq!(
+        g.saved_turn(&a, &turn).await,
+        Err(Error::SessionAlreadyOpen)
+    );
+    drop(run);
+    assert_eq!(handle.snapshot().outcome, Outcome::Unknown);
+    g.disconnect().await.unwrap();
+
+    let mut restored = group("codex", tmp.path());
+    for (id, expected) in [(&a, "completed"), (&b, "interrupted")] {
+        restored
+            .resume_session(ResumeSessionRequest::new(id.clone(), tmp.path()))
+            .await
+            .unwrap();
+        let record = restored.saved_turn(id, &turn).await.unwrap().unwrap();
+        assert_eq!(record.id, turn);
+        assert_eq!(record.status, expected);
+        assert_eq!(restored.saved_turn(id, "missing").await.unwrap(), None);
+    }
+    assert_eq!(handle.snapshot().outcome, Outcome::Unknown);
+    restored.disconnect().await.unwrap();
+    let log = fs::read_to_string(tmp.path().join("log")).unwrap();
+    assert_eq!(log.matches("turn/start").count(), 1);
+    assert_eq!(log.matches("thread/start").count(), 2);
+    assert_eq!(log.matches("thread/resume").count(), 2);
+    assert!(!log.contains("thread/read"));
+}
+
+#[tokio::test]
 async fn config_is_scoped_to_the_idle_route_while_a_sibling_runs() {
     let tmp = tempdir().unwrap();
     let mut g = group("opencode", tmp.path());

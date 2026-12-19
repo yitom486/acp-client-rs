@@ -104,7 +104,7 @@ Codex 和 Pi 的空闲会话可显式调用 `session.refresh_model_ids().await` 
 | 文件检查点 | 🟡 Claude `file_checkpoint`、`preview_file_rewind`、`rewind_files` | [显式启用](runtimes.md#claude-文件检查点)，先 dry run，再单独确认写入。 |
 | 压缩 | 🟡 `compact`、`compact_with_instructions` | Pi / Codex 专用操作，Claude、OpenCode、Antigravity 依赖命令。自定义指令限 Pi 和有该命令的 Claude。 |
 | 归档、取消归档、删除 | 🟡 `archive`、`Launch::unarchive_session`、`delete` | ACP / Codex 按支持执行，宿主授权，结果不明先查询。 |
-| 原生历史与分页 | 🟡 Codex `Conversation::turns` / `items` | 可按 thread / turn 核对持久记录。旧版读取回退用 `with_legacy_fallback` 显式开启。ACP load 的重放范围由对端决定。 |
+| 原生历史与分页 | 🟡 Codex `Session::saved_turn`、`SessionGroup::saved_turn`、`Conversation::turns` / `items` | 可按 thread / turn 核对持久记录。旧版读取回退用分页读取器的 `with_legacy_fallback` 显式开启。ACP load 的重放范围由对端决定。 |
 | 当前模型与切换 | ✅ 快照 `model` / `model_choices`，`model_ids`、`select_model` | Pi 用 provider/model，Codex 使用默认推理强度，ACP 需唯一模型配置项。 |
 | 推理等级 | 🟡 `thinking` / `thinking_choices`、`set_thinking` | Claude 为十进制 token 预算，Pi 用等级，Codex 依模型目录，ACP 按 ThoughtLevel。没有目录时不编造候选。 |
 | 模式、配置 | 🟡 快照 `mode` / `mode_choices` / `config`，`Session::set_mode`、`Session::set_config_option`，组方法首参为 `&id` | 仅空闲 ACP 会话。模式优先使用配置项，旧协议走 session/set_mode。其他协议返回 MethodNotFound，沙箱按原生配置。 |
@@ -167,6 +167,21 @@ Codex 和 Pi 的空闲会话可显式调用 `session.refresh_model_ids().await` 
 | 🟡 `Outcome::Unknown` 或 `CancelUnconfirmed` | 写后失联、超时、协议异常、运行中丢弃等均可能留下副作用。冻结自动重试，核对历史或请用户决定。仅凭一个 Error 变体不能推断未发送。 |
 
 `Execution` 暴露 session_id、可选 request_id、turn_id 和最近的 message_id。RPC ID 只在对应连接有效，不能充当幂等键。❌ 无通用按请求 ID 查询执行结果的接口。Codex 可按线程和轮次读历史，未找到记录也不能证明未执行。恢复原会话使用 `OpenMode::RestoreOnly(id)` 或明确指定组的 resume / load，校验原 ID 和工作区，失败即停。不要用 RestoreOrCreate 处理不确定轮次。恢复连接不续接已丢失的原请求，也不自动重新提交。
+
+### Codex 断线后核对状态
+
+在相同账号、配置、工作区和原生存储中，严格恢复原线程后再查询。下例的 `execution` 来自原轮次的 `handle.snapshot()`，`group` 已绑定恢复后的空闲线程。
+
+```rust
+let saved = match execution.turn_id.as_deref() {
+    Some(turn_id) => group.saved_turn(&execution.session_id, turn_id).await?,
+    None => None,
+};
+```
+
+单会话用 `session.saved_turn(turn_id).await`。查询在 setup 时限内分页扫描原生轮次元数据，返回 `Option<codex::TurnSummary>`，保留原始 `id` 和 `status`。不读取消息正文，不自动回退到完整 thread/read，不改写原轮次的 `Outcome`。同一轮次 ID 可出现在不同线程。找不到记录、没有轮次 ID、状态无法识别或查询报错时，执行结果仍不确定。即使状态为 completed，也要另行核对需要的正文、工具结果及外部副作用。其他运行时返回 `MethodNotFound`。
+
+Linux 实测 Codex 0.178.0 在第一条用户消息前尚未创建可读历史，查询返回 `Error::Rpc(-32600)`，见[隔离测试](../tests/codex_discovery.rs)。另用临时 HOME 和回环模拟 Responses 服务发送一轮后重启 App Server，严格恢复原线程。按原轮次 ID 查到 `completed`，查询不存在的 ID 得到 `Ok(None)`。模拟服务总共只收到一次模型请求。
 
 ⚪ TurnForge 在轮询前记下逻辑请求，分别持久化证据和最终结果。若宿主进程在写入和记账之间崩溃，仍按未知处理。
 
