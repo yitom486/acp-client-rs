@@ -4,6 +4,7 @@ mod agent;
 mod changes;
 mod files;
 mod report;
+mod shell;
 mod store;
 #[cfg(test)]
 mod tests;

@@ -1,73 +1,6 @@
 use super::*;
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use std::{
-    io::{Read, Write},
-    sync::mpsc::{SyncSender, sync_channel},
-    thread,
-};
-use tokio::sync::mpsc::{Receiver, channel};
+use crate::shell::Shell;
 
-struct Shell {
-    child: Box<dyn Child + Send + Sync>,
-    _master: Box<dyn MasterPty + Send>,
-    keys: SyncSender<Vec<u8>>,
-}
-impl Shell {
-    fn start(root: &Path) -> anyhow::Result<(Self, Receiver<Vec<u8>>)> {
-        let pair = native_pty_system().openpty(PtySize::default())?;
-        let mut cmd = CommandBuilder::new_default_prog();
-        cmd.cwd(root);
-        cmd.env("TERM", "xterm");
-        let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
-        let (out, rx) = channel(32);
-        let (keys, input) = sync_channel::<Vec<u8>>(128);
-        let shell = Self {
-            child: pair.slave.spawn_command(cmd)?,
-            _master: pair.master,
-            keys,
-        };
-        drop(pair.slave);
-        thread::Builder::new()
-            .name("pty-output".into())
-            .spawn(move || {
-                let mut bytes = [0; 8192];
-                loop {
-                    match reader.read(&mut bytes) {
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if out.blocking_send(bytes[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })?;
-        thread::Builder::new()
-            .name("pty-input".into())
-            .spawn(move || {
-                for bytes in input {
-                    if writer
-                        .write_all(&bytes)
-                        .and_then(|_| writer.flush())
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            })?;
-        Ok((shell, rx))
-    }
-}
-impl Drop for Shell {
-    fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
 pub(super) struct Terminal {
     focus: FocusHandle,
     shell: Option<Shell>,
@@ -234,44 +167,5 @@ impl Render for Terminal {
             .child(div().text_size(px(12.)).text_color(rgb(DIM)).child(if self.notice.is_empty(){
                 format!("80 × 24   ·   Page Up / Page Down 浏览历史   ·   回滚 {} 行   ·   Ctrl+Shift+V 粘贴",screen.scrollback())
             }else{self.notice.clone()}))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Duration, Shell, thread};
-    #[test]
-    fn interactive_shell_accepts_input_and_is_reaped() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (shell, mut output) = Shell::start(tmp.path()).unwrap();
-        let command = if cfg!(windows) {
-            "echo FORGE_CHECK > shell-check.txt\r"
-        } else {
-            "printf FORGE_CHECK > shell-check.txt\r"
-        };
-        shell.keys.send(command.as_bytes().to_vec()).unwrap();
-        let start = std::time::Instant::now();
-        loop {
-            while output.try_recv().is_ok() {}
-            if std::fs::read_to_string(tmp.path().join("shell-check.txt"))
-                .is_ok_and(|s| s.contains("FORGE_CHECK"))
-            {
-                break;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(8),
-                "no shell output file"
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
-        drop(shell);
-        while !output.is_closed() {
-            while output.try_recv().is_ok() {}
-            assert!(
-                start.elapsed() < Duration::from_secs(12),
-                "terminal did not shut down"
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
     }
 }

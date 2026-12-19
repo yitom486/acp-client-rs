@@ -1950,6 +1950,7 @@ dependencies = [
  "acp-client",
  "anyhow",
  "directories",
+ "dunce",
  "gpui-kit",
  "ignore",
  "portable-pty",
