@@ -4,7 +4,7 @@ TurnForge 直接依赖本 crate，用 `acp_client::adapters::runtime` 作为统�
 
 ## 最小接入
 
-建议新接入锁定 `d980a0a324d49cdb2b8acffb7e85cdd43ee9b7b0`，包含统一 MCP 检查、Claude 动态服务配置与 Pi 显式配置目录。详见[原生 CLI 实测](cli-validation.md)。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
+建议新接入锁定 `c4cfe96a021d3ad5a9219d685331b5d7bde8b0dd`，包含原生事件推送、工具参数与结果、统一 MCP 检查、Claude 动态服务配置与 Pi 显式配置目录。详见[原生 CLI 实测](cli-validation.md)。相邻检出时使用路径依赖。路径本身不锁定源码版本，需要单独核对检出的提交。
 
 ```toml
 [dependencies]
@@ -12,7 +12,7 @@ acp-client = { path = "../acp-client", default-features = false, features = ["ru
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 ```
 
-推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "d980a0a324d49cdb2b8acffb7e85cdd43ee9b7b0"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
+推荐提交在远端可达后，可把 `path` 换为 `git = "https://github.com/yitom486/acp-client-rs.git", rev = "c4cfe96a021d3ad5a9219d685331b5d7bde8b0dd"`。默认 feature 为空。只用底层协议可选 `stdio` 或 `codex`，统一运行时用 `runtimes`，需要 Codex JSON Schema 表单验证再加 `structured-forms`。不要引入 `test-agent` 到生产。没有新增 Node、Bun、网关或桥接进程依赖。
 
 [可编译的双会话示例](../examples/turnforge.rs)展示了流式输出、延后提交 B、等待 A/B 各自的结果和清理。下面是一轮的核心调用，假设已在 Tokio 本地执行器中取得 `program: &Path` 和 `cwd: &Path`，两者均为可信绝对路径。
 
@@ -20,7 +20,7 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 use acp_client::adapters::runtime::{lookup, Launch, NewSessionRequest, PromptRequest, Feature};
 
 let mut group = Launch::new(lookup("codex-native").unwrap(), program).sessions(cwd)?;
-group.on_update(|_note| { /* 按 note.session_id 分发，完整示例中提取正文 */ });
+group.on_update(|_note| { /* 按 note.session_id 分发。完整示例用 on_native_event 同时提取正文和工具状态 */ });
 let id = group.new_session(NewSessionRequest::new(cwd)).await?.session_id;
 let _image = group.capabilities(&id)?.get(Feature::Image);
 let (handle, run) = group.start_turn(PromptRequest::new(id.clone(), vec!["你好".into()]))?;
@@ -190,18 +190,54 @@ Linux 实测 Codex 0.178.0 在第一条用户消息前尚未创建可读历史�
 | 数据 | 接口与可靠性 |
 | --- | --- |
 | ✅ 正文和结构化更新 | 提交前注册 `on_update`，在同步回调中按 SessionNotification.session_id 接收 AgentMessageChunk、可用的工具、计划和配置更新。不经过可丢失的广播。回调须快速接收并自行保存，断线后没有通用补发，最终结果不含完整正文。 |
+| ✅ 原生事件推送 | `Session::on_native_event` 和 `SessionGroup::on_native_event` 直接接收正文、原生工具、活动、Codex 详情及可用的轮次结果。需要显式注册。 |
 | ✅ 最终结果、错误、中断 | 等待每个 `TurnFuture`，配合 `TurnHandle::snapshot`。没有持久回执，丢弃 future 不保证远端中断。 |
 | 🟡 工具与命令 | ACP `Conversation::on_tool_event`，Codex `Config::with_tool_events` 保留可用的 item / tool ID、线程、轮次、名称、状态、进度、输出和补丁计数。Claude `tool_progress` 与 Pi `tool_execution_update` 映射到 `on_update` 的 ToolCallUpdate 和广播 Tool，保留原 ID，省略工具参数与部分输出。失败看终态 status，退出码仅在收到对应 ShellExit 时可用。 |
-| 🟡 逐工具文件变更 | 标准 ACP 可选 `ClientServices::on_tool_diffs`，Codex 可选 `Config::with_turn_details` 的 `Detail::FileChanges`。文件正文与路径只交给显式开启的专用回调。 |
+| 🟡 逐工具文件变更 | 标准 ACP 可选 `ClientServices::on_tool_diffs`，Codex 可选 `Config::with_turn_details` 的 `Detail::FileChanges`。也可从原生事件回调读取。 |
 | 🟡 思考摘要、原生 Diff、交互 ID | Codex `Config::with_turn_details` 只交付匹配的 thread / turn，`Detail::Summary` 是公开摘要增量，`Diff` 是整轮替换快照，`Interaction` 保留匹配的原始 RPC ID。不要将补丁、正文和交互内容写入通用日志。 |
 | 🟡 进度、重试、子任务、配置、用量 | `subscribe()` 或组 `subscribe(&id)` 的 [SessionEvent](../src/adapters/events.rs) 广播容量为 64，慢读者可收到 Lagged。用 children、capabilities、usage_snapshot、账户和目录查询刷新当前状态。无法由快照重建全部增量、工具输出或重试顺序。 |
 | ✅ 审批和输入 | 专用回调直接等待宿主决定。每个请求使用独立的一次性应答通道，绑定租约、连接代次、会话、轮次和可选原生交互 ID。UI 在应答接收端关闭后丢弃迟到结果，不能交给下一次请求。 |
 
 在组首次打开前通过 `with_acp_services`、`with_codex_config`、`with_native_tools` 工厂为每个会话创建独立回调。工厂本身不接收远端 ID，可在创建时捕获独立的宿主标识，再关联打开结果。共享连接无法归属到会话的扩展不应跨会话路由，改用独立 Session。原生 ID 未提供时保持空缺。
 
+### 原生事件推送
+
+启用 `runtimes`，在提交前注册一次。参考[双会话示例](../examples/turnforge.rs)和[类型定义](../src/adapters/runtime/native_event.rs)。以下示例假设 `group` 已创建，`view` 是宿主的同步接收端。
+
+```rust
+use acp_client::adapters::runtime::NativePayload;
+
+group.on_native_event(move |event| {
+    let key = (event.session_id, event.turn_id);
+    match event.payload {
+        NativePayload::Update(update) => view.update(key, update),
+        NativePayload::Tool(tool) => view.tool(key, tool),
+        NativePayload::Activity(activity) => view.activity(key, activity),
+        NativePayload::CodexDetail(detail) => view.detail(key, detail),
+        NativePayload::Finished { execution, result } => view.finish(key, execution, result),
+        _ => {}
+    }
+});
+```
+
+按宿主连接代次和逻辑请求隔离事件。不同连接可能使用相同的会话 ID，同一连接的不同会话也可能复用轮次或工具 ID。`event.protocol` 给出绑定协议，`turn_id` 在未提供时为 `None`。组回调在提交时绑定，替换回调只影响后续提交。不同会话可以交错，单轮按解析顺序同步交付。回调里只复制必要字段，避免阻塞、写盘或记录原始数据。没有后台读取、缓存或断线补发。
+
+| 来源 | `NativePayload::Tool(tool)` 的 `tool.source` |
+| --- | --- |
+| 标准 ACP | `ToolPayload::Acp` 借用 SDK 原始 `ToolCall` 或 `ToolCallUpdate`，保留可用的 raw_input、raw_output、content、路径和 Diff。 |
+| Codex | `Codex { event, item }` 提供对应的 `ToolEvent` 和可选启动或完成项，包括命令、MCP 参数与结果。协作工具仅交付类型化元数据。补丁替换、公开摘要和交互 ID 走 `CodexDetail`。 |
+| Claude Code | `Claude { block, result, message_id, uuid }` 提供单个 tool_use 或 tool_result。只有能归属到该结果时才附带外层 tool_use_result。顶层进度为 `ClaudeProgress`。 |
+| Pi | `Pi` 提供原生工具执行帧，按需读取 args、partialResult、result 和 isError。 |
+
+`tool.id` 用于关联，`start` 表示启动帧。更新可能省略名称、类型或状态。工具参数、输出和文件内容不可信，可能包含敏感信息。审批仍走原有专用回调。TurnForge 负责决定可向哪个视图交付哪些字段。
+
+- `Update` 与 `on_update` 共享非工具内容，工具单独通过 `Tool` 到达。两条回调同时使用时只从一个入口累计正文和工具次数。
+- `Activity` 包含会话级任务、子智能体、退出码和重试等元数据，省略重复的字节计数和工具状态。连接级账户、额度和 URL 交互通知仍通过 `subscribe` 和专用查询读取。
+- `start_turn` 和单会话 `start_turn_with_steering` 的 future 返回前交付一次 `Finished`。包含错误和实际执行证据，`Unknown` 不能自动重发。提交前校验失败或丢弃 future 没有该通知。旧的 `prompt` 和 `prompt_many` 以返回值为准。
+
 ### 文件变更的接收与替换
 
-`Feature::ToolDiffs` 表示当前会话是否安装了专用接收回调。即使可用，智能体也可能不提供变更。回调同步执行，数据只在本次调用期间借用。按连接、会话、轮次及工具 ID 保存，避免把不同会话的同名工具合并。
+`Feature::ToolDiffs` 表示标准 ACP 或 Codex 会话是否安装了专用接收回调或原生事件回调。即使可用，智能体也可能不提供变更。Claude 和 Pi 的工具结果可能自带补丁，格式由工具决定。回调同步执行，数据只在本次调用期间借用。按连接、会话、轮次及工具 ID 保存，避免把不同会话的同名工具合并。
 
 - 标准 ACP 的 `stdio::ToolDiffSnapshot` 提供 `session_id`、`tool_call_id` 和按原顺序排列的 SDK `Diff` 引用。新增文件可能没有 `old_text`。更新省略 content 时保持原展示，显式替换 content 时以本次差异列表为准，空列表表示清除。SDK 可能忽略无法解析的内容。
 - Codex 的 `Detail::FileChanges` 保留 `item_id` 及每个文件的 `path`、`kind`、`diff`。更新操作可能带 `move_path`。任一项缺少必要字段或操作无法识别时跳过该份列表。单独的 `Detail::Diff` 仍代表整轮补丁。

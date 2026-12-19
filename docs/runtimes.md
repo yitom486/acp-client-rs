@@ -90,6 +90,7 @@ async fn compare(agent: &'static Runtime, exe: &Path, cwd: &Path) -> Result<(), 
 - `prompt_many` 适合固定批次。每个元素仍是一次独立的 `session/prompt`，不增加协议方法。传入固定长度数组，结果按输入顺序返回。重复 ID、未知目标或请求格式错误会在发送前拒绝。连接故障可能影响整组，单轮错误保留在相应结果中。
 - 对于旧的 prompt 和 prompt_many，先取得 `let cancel = group.cancellation();`，在另一个任务或通知回调中调用 `cancel.cancel(CancelNotification::new(id))?`。返回 `true` 表示信号已送达，仍需等待对应的 `PromptResponse`。没有正在运行的轮次时返回 `false`。Claude 和 Pi 中断后要释放原进程再严格恢复。
 - `on_update` 统一接收 SDK 流式通知。`subscribe(&id)` 只观察单个会话的活动，`children(&id)` 查询已观察到的子智能体。共享组通过 `disconnect` 统一清理，不自动归档、删除或重发。
+- 单会话和组都可显式注册 [`on_native_event`](turnforge.md#原生事件推送)，同步接收原生工具参数和结果、正文、任务状态以及 `start_turn` 终态。原生内容可能含敏感信息，按视图权限挑选字段。
 - 需要审批和工具配置时，在首次打开前使用 `with_acp_services`、`with_codex_config` 或 `with_native_tools` 创建每个会话自己的回调。标准 ACP、Codex 和 Claude 的 MCP 描述只通过组的 SDK 请求传入，Pi 通过 `NativeTools::with_pi_mcp` 指定受信任配置。见[原生 MCP 接入](bindings.md#claude-和-pi-的具体边界)。额外目录、系统提示与初始配置项依赖 ACP 握手。原生协议拒绝无法映射的字段。
 - ACP 的打开、列表、关闭和正常提问响应保留可用的 `_meta`。当前 SDK 的有序提问入口只接收内容块。提问和取消的请求级 `_meta` 会返回配置错误。原生协议也拒绝无法传递的请求元数据。
 
