@@ -178,13 +178,66 @@ pub struct TurnDetail<'a> {
     pub thread_id: &'a str,
     /// Matched active turn.
     pub turn_id: &'a str,
-    /// Only public summary deltas, aggregate patches and interaction identifiers.
+    /// Public summary deltas, file changes, aggregate patches or interaction identifiers.
     pub detail: Detail<'a>,
+}
+
+/// Private native patch for one item, with no raw commands or tool output.
+pub struct FileChange<'a> {
+    /// Untrusted path supplied by the CLI.
+    pub path: &'a str,
+    /// Native operation.
+    pub kind: PatchKind<'a>,
+    /// Native patch text, not an ACP old/new text pair.
+    pub diff: &'a str,
+}
+
+/// Operation supplied by Codex for a file change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PatchKind<'a> {
+    /// New file.
+    Add,
+    /// File removal.
+    Delete,
+    /// File edit, optionally including a move.
+    Update {
+        /// Destination supplied by the server.
+        move_path: Option<&'a str>,
+    },
+}
+
+impl<'a> FileChange<'a> {
+    fn parse(value: &'a Value) -> Option<Self> {
+        let kind = &value["kind"];
+        let kind = match kind["type"].as_str()? {
+            "add" => PatchKind::Add,
+            "delete" => PatchKind::Delete,
+            "update" => PatchKind::Update {
+                move_path: match &kind["move_path"] {
+                    Value::Null => None,
+                    path => Some(string(path).ok()?),
+                },
+            },
+            _ => return None,
+        };
+        Some(Self {
+            path: string(&value["path"]).ok()?,
+            kind,
+            diff: value["diff"].as_str()?,
+        })
+    }
 }
 
 /// Native data without a lossless general ACP mapping.
 #[non_exhaustive]
 pub enum Detail<'a> {
+    /// Current file list for one item. Replace the previous list for this ID.
+    FileChanges {
+        /// Native fileChange item, scoped to this thread and turn.
+        item_id: &'a str,
+        /// Ordered, possibly empty changes. Delivery does not prove application.
+        changes: Vec<FileChange<'a>>,
+    },
     /// Replacement snapshot of the whole turn's unified diff, not a delta.
     Diff {
         /// May contain private file content.
@@ -224,6 +277,27 @@ impl super::Config {
             Detail::Interaction { method, request_id }
         } else {
             match method {
+                "item/fileChange/patchUpdated" | "item/started" | "item/completed" => {
+                    let (id, changes) = if method == "item/fileChange/patchUpdated" {
+                        (&p["itemId"], &p["changes"])
+                    } else if p["item"]["type"] == "fileChange" {
+                        (&p["item"]["id"], &p["item"]["changes"])
+                    } else {
+                        return;
+                    };
+                    let (Ok(item_id), Some(list)) = (string(id), changes.as_array()) else {
+                        return;
+                    };
+                    // A partial list could be mistaken for the entire replacement.
+                    let Some(changes) = list
+                        .iter()
+                        .map(FileChange::parse)
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        return;
+                    };
+                    Detail::FileChanges { item_id, changes }
+                }
                 "turn/diff/updated" => {
                     let Some(diff) = p["diff"].as_str() else {
                         return;

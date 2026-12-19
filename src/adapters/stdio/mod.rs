@@ -8,7 +8,7 @@ mod services;
 pub use account::{
     auth_status, authenticate, list_providers, logout, quota_status, session_options, unarchive,
 };
-pub use services::ClientServices;
+pub use services::{ClientServices, ToolDiffSnapshot};
 mod extensions;
 pub use extensions::Question;
 mod dialect;

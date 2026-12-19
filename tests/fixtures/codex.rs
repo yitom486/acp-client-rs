@@ -509,6 +509,19 @@ fn main() {
                 }
                 if text == "details" {
                     for key in ["other", "saved"] {
+                        let edit = json!({"path":"a","kind":{"type":"update","move_path":"b"},"diff":"private edit"});
+                        for changes in [
+                            json!([edit, {}]),
+                            json!([edit,{"path":"c","kind":{"type":"delete"},"diff":"removed"}]),
+                            json!([]),
+                        ] {
+                            send(
+                                json!({"method":"item/fileChange/patchUpdated","params":{"threadId":key,"turnId":turn,"itemId":"edit","changes":changes}}),
+                            );
+                        }
+                        send(
+                            json!({"method":"item/completed","params":{"threadId":key,"turnId":turn,"item":{"type":"fileChange","id":"edit","status":"completed","changes":[{"path":"d","kind":{"type":"add"},"diff":"private add"}]}}}),
+                        );
                         send(
                             json!({"method":"turn/diff/updated","params":{"threadId":key,"turnId":turn,"diff":"patch"}}),
                         );

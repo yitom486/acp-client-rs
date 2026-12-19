@@ -565,6 +565,67 @@ async fn submit_during_an_existing_turn_then_release_just_one_route() {
 }
 
 #[tokio::test]
+async fn acp_diffs_are_opt_in_session_scoped_replacements() {
+    use acp_client::adapters::stdio::ClientServices;
+    let tmp = tempdir().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut first = true;
+    let mut g = group("opencode", tmp.path())
+        .with_acp_services(move || {
+            let mut services = ClientServices::default();
+            if first {
+                first = false;
+                let tx = tx.clone();
+                services = services.on_tool_diffs(move |snapshot| {
+                    assert_eq!(snapshot.tool_call_id.to_string(), "edit");
+                    let texts = snapshot
+                        .diffs
+                        .iter()
+                        .map(|d| (d.old_text.clone(), d.new_text.clone()))
+                        .collect::<Vec<_>>();
+                    tx.send((snapshot.session_id.clone(), texts)).unwrap();
+                });
+            }
+            (Default::default(), services)
+        })
+        .unwrap();
+    g.on_update(|note| {
+        let encoded = serde_json::to_string(&note).unwrap();
+        for private in ["private", "secret", "before", "next.txt"] {
+            assert!(!encoded.contains(private));
+        }
+    });
+    let a = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let b = g
+        .new_session(NewSessionRequest::new(tmp.path()))
+        .await
+        .unwrap()
+        .session_id;
+    let (_, left) = g.start_turn(prompt(&a, "patch")).unwrap();
+    let (_, right) = g.start_turn(prompt(&b, "patch")).unwrap();
+    let (left, right) = tokio::join!(left, right);
+    left.unwrap();
+    right.unwrap();
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        (
+            a.clone(),
+            vec![
+                (Some("before".into()), "secret".into()),
+                (None, "new".into())
+            ]
+        )
+    );
+    assert_eq!(rx.try_recv().unwrap(), (a, vec![]));
+    assert!(rx.try_recv().is_err());
+    g.disconnect().await.unwrap();
+}
+
+#[tokio::test]
 async fn claude_tasks_are_scoped_by_session_and_run_even_after_result() {
     use acp_client::adapters::events::SessionEvent;
     let tmp = tempdir().unwrap();

@@ -401,8 +401,8 @@ async fn decode(
     {
         return Ok(Event::Activity);
     }
-    let (state, notices) = match host {
-        Some((state, services)) => (Some(state), services.notices.as_ref()),
+    let (state, services) = match host {
+        Some((state, services)) => (Some(state), Some(services)),
         None => (None, None),
     };
     let mut state = state;
@@ -410,8 +410,15 @@ async fn decode(
     MatchDispatch::new(dispatch)
         .if_notification(async |note: SessionNotification| {
             event = Event::Activity;
-            if let (SessionUpdate::Notice(notice), Some(display)) = (&note.update, notices) {
-                display(notice);
+            if let Some(services) = services {
+                if let (SessionUpdate::Notice(notice), Some(display)) =
+                    (&note.update, &services.notices)
+                {
+                    display(notice);
+                }
+                if &note.session_id == session {
+                    services.observe_diffs(session, &note.update);
+                }
             }
             if let Some(s) = state.as_mut()
                 && let Some(notice) = s.dialect.notice(&note.update)

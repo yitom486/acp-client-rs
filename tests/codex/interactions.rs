@@ -590,6 +590,26 @@ async fn details_keep_early_public_summary_and_diff_separate_from_text() {
     let cfg = fixture(dir, "normal").with_turn_details(move |e| {
         assert_eq!((e.thread_id, e.turn_id), ("saved", "t1"));
         let value = match e.detail {
+            Detail::FileChanges {
+                item_id: "edit",
+                changes,
+            } => match changes.as_slice() {
+                [edit, removed] => {
+                    assert_eq!(edit.path, "a");
+                    assert!(matches!(
+                        edit.kind,
+                        PatchKind::Update {
+                            move_path: Some("b")
+                        }
+                    ));
+                    assert!(matches!(removed.kind, PatchKind::Delete));
+                    assert_eq!(removed.path, "c");
+                    edit.diff
+                }
+                [add] if matches!(add.kind, PatchKind::Add) => add.diff,
+                [] => "cleared",
+                _ => panic!("incomplete change list"),
+            },
             Detail::Diff { diff } => diff,
             Detail::Summary {
                 item_id: "reason",
@@ -608,5 +628,8 @@ async fn details_keep_early_public_summary_and_diff_separate_from_text() {
     })
     .await
     .unwrap();
-    assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["patch", "summary"]);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        ["private edit", "cleared", "private add", "patch", "summary"]
+    );
 }

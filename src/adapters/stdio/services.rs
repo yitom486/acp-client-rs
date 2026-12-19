@@ -6,6 +6,18 @@ use std::{collections::HashMap, pin::Pin};
 type Response = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send>>;
 type Handler = Box<dyn Fn(&Value) -> Response + Send + Sync>;
 type NoticeHandler = Box<dyn Fn(&Notice) + Send + Sync>;
+type DiffHandler = Box<dyn Fn(ToolDiffSnapshot<'_>) + Send + Sync>;
+
+/// Explicitly requested ACP file content for a single live tool call.
+/// Paths, text and SDK metadata are private, untrusted display data.
+pub struct ToolDiffSnapshot<'a> {
+    /// Session to which the live stream belongs.
+    pub session_id: &'a SessionId,
+    /// Native tool call ID within this session.
+    pub tool_call_id: &'a ToolCallId,
+    /// Ordered SDK diffs. Replace any previous diffs, even when empty.
+    pub diffs: Vec<&'a Diff>,
+}
 
 /// Register handlers for one connection. The host must validate paths, commands, terminal
 /// ownership and limits, and release its resources on cancellation or disconnect.
@@ -16,6 +28,7 @@ pub struct ClientServices {
     pub(crate) initial: Option<Box<(crate::Method, NewSessionRequest)>>,
     pub(super) dialect: super::Dialect,
     pub(super) notices: Option<NoticeHandler>,
+    diffs: Option<DiffHandler>,
     pub(super) plan: Option<super::extensions::PlanHandler>,
     pub(super) questions: Option<super::extensions::Questions>,
     provider: Option<ProviderAction>,
@@ -26,6 +39,39 @@ enum ProviderAction {
     Disable(DisableProviderRequest),
 }
 impl ClientServices {
+    /// Observe live ACP diffs synchronously. Tool updates omitting content leave
+    /// the snapshot unchanged. This grants no permission to read or write files.
+    pub fn on_tool_diffs(
+        mut self,
+        send: impl Fn(ToolDiffSnapshot<'_>) + Send + Sync + 'static,
+    ) -> Self {
+        self.diffs = Some(Box::new(send));
+        self
+    }
+    pub(super) fn observe_diffs(&self, session_id: &SessionId, update: &SessionUpdate) {
+        let Some(send) = &self.diffs else { return };
+        let (tool_call_id, content, replacement) = match update {
+            SessionUpdate::ToolCall(call) => (&call.tool_call_id, &call.content, false),
+            SessionUpdate::ToolCallUpdate(call) if let Some(content) = &call.fields.content => {
+                (&call.tool_call_id, content, true)
+            }
+            _ => return,
+        };
+        let diffs: Vec<_> = content
+            .iter()
+            .filter_map(|block| match block {
+                ToolCallContent::Diff(diff) => Some(diff),
+                _ => None,
+            })
+            .collect();
+        if (replacement || !diffs.is_empty()) && !tool_call_id.0.trim().is_empty() {
+            send(ToolDiffSnapshot {
+                session_id,
+                tool_call_id,
+                diffs,
+            });
+        }
+    }
     pub(super) fn changes_provider(&self) -> bool {
         self.provider.is_some()
     }

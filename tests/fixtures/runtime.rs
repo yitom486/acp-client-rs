@@ -213,6 +213,21 @@ fn acp(msg: &Value, pending: &mut Value) {
                     json!({"jsonrpc":"2.0","method":"cursor/create_plan","id":request_id,"params":{"plan":plan}}),
                 );
             }
+            if text == "patch" {
+                for update in [
+                    json!({"sessionUpdate":"tool_call","toolCallId":"edit","title":"secret","kind":"edit","rawInput":{"token":"secret"},"content":[
+                        {"type":"diff","path":"/private.txt","oldText":"before","newText":"secret"},
+                        {"type":"content","content":{"type":"text","text":"private output"}},
+                        {"type":"diff","path":"/next.txt","newText":"new"}
+                    ]}),
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"in_progress"}),
+                    json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","content":[]}),
+                ] {
+                    send(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":msg["params"]["sessionId"],"update":update}}),
+                    );
+                }
+            }
             if text == "notice-on" || text == "notice-off" {
                 assert_eq!(
                     pending["session"]["notices"].is_object(),
