@@ -1,3 +1,7 @@
+mod review;
+pub(crate) use review::Review;
+mod activity;
+mod controls;
 mod conversation;
 mod navigation;
 use super::*;
@@ -30,73 +34,6 @@ fn logo() -> Div {
         .rounded_lg()
         .bg(rgb(PEACH))
         .child(icon(I::SquareTerminal, SIDE, 20.))
-}
-
-impl Desk {
-    fn diff_view(&self, diff: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .w_full()
-            .min_h_0()
-            .flex_1()
-            .p_5()
-            .gap_3()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(
-                        Button::new("back")
-                            .ghost()
-                            .icon(I::ArrowLeft)
-                            .label("返回对话")
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.changes = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(DIM))
-                            .child("本地 Git 变更 · 包含已有修改"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .id("patch")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_h_0()
-                    .p_3()
-                    .bg(rgb(SIDE))
-                    .rounded_lg()
-                    .font_family(if cfg!(target_os = "windows") {
-                        "Consolas"
-                    } else if cfg!(target_os = "macos") {
-                        "Menlo"
-                    } else {
-                        "DejaVu Sans Mono"
-                    })
-                    .text_size(px(13.))
-                    .children(diff.lines().take(1200).map(|line| {
-                        let color = if line.starts_with('+') {
-                            GREEN
-                        } else if line.starts_with('-') {
-                            0xff9890
-                        } else if line.starts_with("diff ") || line.starts_with("@@") {
-                            PEACH
-                        } else {
-                            FG
-                        };
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(color))
-                            .child(line.chars().take(1000).collect::<String>())
-                            .when(line.chars().nth(1000).is_some(), |el| el.child("…"))
-                    }))
-                    .when(diff.lines().nth(1200).is_some(), |el| {
-                        el.child("… 仅显示前 1200 行。")
-                    }),
-            )
-    }
 }
 
 impl Render for Desk {
@@ -147,7 +84,11 @@ impl Render for Desk {
                                         Button::new("changes")
                                             .outline()
                                             .small()
-                                            .disabled(self.job.is_some() || self.loading_changes)
+                                            .disabled(
+                                                self.job.is_some()
+                                                    || self.loading_changes
+                                                    || self.catalog.is_some(),
+                                            )
                                             .icon(if self.changes.is_some() {
                                                 I::RefreshCw
                                             } else {
@@ -162,10 +103,11 @@ impl Render for Desk {
                                     )
                             }),
                     )
-                    .when_some(self.changes.as_deref(), |el, diff| {
+                    .when_some(self.changes.as_ref(), |el, diff| {
                         el.child(self.diff_view(diff, cx))
                     })
-                    .when(self.changes.is_none(), |el| {
+                    .when(self.catalog.is_some(), |el| el.child(self.model_view(cx)))
+                    .when(self.changes.is_none() && self.catalog.is_none(), |el| {
                         el.child(
                             v_flex()
                                 .w_full()

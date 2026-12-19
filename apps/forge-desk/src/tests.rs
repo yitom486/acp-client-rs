@@ -65,6 +65,7 @@ fn app_server_resume_replay_cancel_and_crash() {
             key: project.key(&id),
             program: program.clone(),
             write,
+            selection: None,
             input: prompt.into(),
             id: request.into(),
         })
@@ -123,6 +124,7 @@ fn unconfirmed_interrupt_keeps_receipt_pending() {
         key: project.key(&id),
         program: fixture(),
         write: false,
+        selection: None,
         input: "hold".into(),
         id: "stall".into(),
     })
@@ -152,6 +154,7 @@ fn slow_consumer_keeps_all_chunks_and_silent_replay_closes() {
         key: workspace.key("stream"),
         program: fixture(),
         write: false,
+        selection: None,
         input: "stream".into(),
         id: "same-request".into(),
     };
@@ -176,4 +179,88 @@ fn slow_consumer_keeps_all_chunks_and_silent_replay_closes() {
     wait_for(|| job.done());
     assert_eq!(events.try_recv(), Err(TryRecvError::Disconnected));
     assert!(job.finish().is_err());
+}
+
+#[test]
+#[ignore = "requires the local codex-test-server"]
+fn catalog_and_dispatch_respect_selection_and_usage() {
+    use crate::report::{Selection, State};
+    let tmp = tempdir().unwrap();
+    let path = tmp.path();
+    fs::write(path.join("mode"), "desk-read").unwrap();
+    let workspace = Workspace::open(path).unwrap();
+    let models = crate::agent::discover(fixture(), workspace.root.clone()).unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].model, "big");
+    assert_eq!(models[0].efforts, ["high"]);
+    let log = || fs::read_to_string(path.join("log")).unwrap();
+    assert!(!log().contains("thread/"));
+    let db = path.join("store");
+    let request = |id: &str, level: &str| Request {
+        db: db.clone(),
+        cwd: workspace.root.clone(),
+        // The peer always returns the same native thread. Both successful
+        // requests therefore belong to one TurnForge conversation.
+        key: workspace.key("models"),
+        program: fixture(),
+        write: false,
+        input: "inspect".into(),
+        id: id.to_string(),
+        selection: Some(Selection {
+            model: "big".into(),
+            effort: Some(level.into()),
+        }),
+    };
+    let (bad, _events) = Job::start(request("invalid", "not-supported")).unwrap();
+    wait_for(|| bad.done());
+    assert!(bad.finish().is_err());
+    assert!(!log().contains("turn/start"));
+    assert!(!workspace.load(&db, "models").unwrap().pending);
+
+    for (id, mismatch) in [("valid", false), ("mismatch", true)] {
+        if mismatch {
+            fs::write(path.join("wrong-selection"), "1").unwrap();
+        }
+        let (job, _events) = Job::start(request(id, "high")).unwrap();
+        wait_for(|| job.done());
+        let report = job.progress().report.unwrap();
+        assert_eq!(job.finish().unwrap(), "inspect");
+        assert_eq!(report.context, Some((25, 200)), "{id}");
+        assert_eq!(report.model, "big");
+        assert_eq!(report.verification_failed, mismatch);
+        assert_eq!(report.steps.len(), 2);
+        assert_eq!(report.steps[0].state, State::Failed);
+        assert_eq!(report.steps[1].state, State::Done);
+        assert_eq!(report.steps[1].files, Some(2));
+        let saved = workspace.load(&db, "models").unwrap();
+        assert_eq!(saved.turns.len(), if mismatch { 2 } else { 1 });
+        assert!(!saved.pending);
+    }
+    assert_eq!(log().matches("thread/resume").count(), 1);
+    assert_eq!(log().matches("turn/start").count(), 2);
+}
+
+#[test]
+fn timeline_drops_raw_output_and_marks_unconfirmed_steps() {
+    use crate::report::{Report, State};
+    use acp_client::adapters::codex::{ToolActivity, ToolEvent};
+    let mut report = Report::default();
+    let event = |id: usize, activity| ToolEvent {
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+        item_id: id.to_string(),
+        activity,
+    };
+    report.record(event(0, ToolActivity::Output("private".into())));
+    report.record(event(0, ToolActivity::Progress("private".into())));
+    assert!(report.steps.is_empty());
+    for id in 0..70 {
+        report.record(event(id, ToolActivity::PatchUpdated(1)));
+    }
+    report.record(event(69, ToolActivity::PatchUpdated(3)));
+    report.finish();
+    assert_eq!(report.steps.len(), 64);
+    assert_eq!(report.omitted, 6);
+    assert_eq!(report.steps.back().unwrap().files, Some(3));
+    assert!(report.steps.iter().all(|s| s.state == State::Unconfirmed));
 }

@@ -349,3 +349,26 @@ async fn owned_native_connection_reuses_one_server_and_releases_it_before_restor
     chat.disconnect().await.unwrap();
     released(dir).await;
 }
+
+#[tokio::test]
+async fn standalone_model_catalog_pages_without_opening_threads() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let config = fixture(dir, "vision");
+    let models = list_models(&config, dir).await.unwrap();
+    assert_eq!(
+        models.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
+        ["different", "fixture-model"]
+    );
+    assert_eq!(
+        log(dir),
+        [
+            "initialize",
+            "initialized",
+            "model/list",
+            "model/list",
+            "eof"
+        ]
+    );
+    released(dir).await;
+}

@@ -10,7 +10,7 @@ publish = false
 acp-client = { version = "=0.1.0", path = "../..", features = ["codex"] }
 turnforge = { git = "https://github.com/yitom486/turnforge", tag = "v0.1.4" }
 gpui-kit = { version = "=1.0.0", features = ["syntect"] }
-tokio = { version = "1", features = ["io-util", "rt", "sync", "time", "process"] }
+tokio = { version = "1", features = ["macros", "io-util", "rt", "sync", "time", "process"] }
 thiserror = "2"
 directories = "6"
 uuid = { version = "1", features = ["v4"] }

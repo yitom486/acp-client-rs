@@ -5,7 +5,7 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 const LIMIT: usize = 128 * 1024;
 
-async fn git(program: &Path, root: &Path, args: &[&str]) -> Result<Option<String>> {
+async fn git(program: &Path, root: &Path, args: &[&str]) -> Result<Option<Output>> {
     let mut command = Command::new(program);
     command
         .current_dir(root)
@@ -39,14 +39,17 @@ async fn git(program: &Path, root: &Path, args: &[&str]) -> Result<Option<String
     let mut bytes = Vec::new();
     let result = timeout(Duration::from_secs(4), async {
         stdout.read_to_end(&mut bytes).await?;
-        if bytes.len() > LIMIT {
+        let truncated = bytes.len() > LIMIT;
+        if truncated {
             child.kill().await?;
             bytes.truncate(LIMIT);
-            bytes.extend_from_slice("\n… 预览已截断，请用 Git 查看全部变更。".as_bytes());
         } else if !child.wait().await?.success() {
             return Ok(None);
         }
-        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        Ok(Some(Output {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            truncated,
+        }))
     })
     .await;
     match result {
@@ -58,7 +61,39 @@ async fn git(program: &Path, root: &Path, args: &[&str]) -> Result<Option<String
     }
 }
 
-pub fn read(root: &Path) -> Result<String> {
+struct Output {
+    text: String,
+    truncated: bool,
+}
+pub struct Section {
+    pub name: &'static str,
+    pub content: Body,
+    pub truncated: bool,
+}
+pub enum Body {
+    Files(Vec<gpui_kit::component::diff::DiffFile>),
+    Text(String),
+}
+fn push_patch(result: &mut Vec<Section>, name: &'static str, output: Output) -> Result<()> {
+    use gpui_kit::component::diff::{DiffFile, DiffParseOptions};
+    let Output { text, truncated } = output;
+    if text.is_empty() {
+        return Ok(());
+    }
+    ensure!(!text.contains('\0'), "无法预览二进制内容");
+    let content =
+        match DiffFile::parse_with(&text, DiffParseOptions::new().truncated_hunks(truncated)) {
+            Ok(files) if !files.is_empty() => Body::Files(files),
+            _ => Body::Text(format!("此补丁无法结构化显示，以下为原始内容。\n\n{text}")),
+        };
+    result.push(Section {
+        name,
+        content,
+        truncated,
+    });
+    Ok(())
+}
+pub fn read(root: &Path) -> Result<Vec<Section>> {
     let program =
         acp_client::adapters::runtime::find_program("git").context("未找到 Git，请检查 PATH。")?;
     tokio::runtime::Builder::new_current_thread()
@@ -77,15 +112,16 @@ pub fn read(root: &Path) -> Result<String> {
                 "--relative",
                 "--ignore-submodules=all",
             ];
-            let mut result = String::new();
+            let mut result = Vec::new();
             if run(&["rev-parse", "--verify", "--quiet", "HEAD"])
                 .await?
                 .is_some()
             {
                 flags.extend(["HEAD", "--", "."]);
-                result = git(&program, root, &flags)
+                let patch = git(&program, root, &flags)
                     .await?
                     .context("读取 Git 补丁失败")?;
+                push_patch(&mut result, "工作区", patch)?;
             } else {
                 let mut cached = flags.clone();
                 cached.extend(["--cached", "--", "."]);
@@ -94,18 +130,16 @@ pub fn read(root: &Path) -> Result<String> {
                     let patch = git(&program, root, &opts)
                         .await?
                         .context("读取 Git 补丁失败")?;
-                    if !patch.is_empty() {
-                        result.push_str(&format!("【{name}】\n{patch}\n"));
-                    }
+                    push_patch(&mut result, name, patch)?;
                 }
             }
-            if !files.is_empty() {
-                result.push_str(&format!("\n【未跟踪文件】\n{files}"));
+            if !files.text.is_empty() {
+                result.push(Section {
+                    name: "未跟踪文件",
+                    content: Body::Text(format!("未跟踪文件（仅列出路径）\n\n{}", files.text)),
+                    truncated: files.truncated,
+                });
             }
-            if result.is_empty() {
-                result.push_str("当前目录没有可显示的变更。");
-            }
-            ensure!(!result.contains('\0'), "无法预览二进制内容");
             Ok(result)
         })
 }
@@ -136,8 +170,15 @@ mod tests {
         fs::write(path.join("lib.rs"), "after\n").unwrap();
         fs::write(path.join("notes"), "untracked content").unwrap();
         let changes = read(path).unwrap();
-        assert!(changes.contains("+before") && changes.contains("+after"));
-        assert!(changes.contains("notes") && !changes.contains("untracked content"));
+        assert_eq!(
+            changes.iter().map(|s| s.name).collect::<Vec<_>>(),
+            ["已暂存", "未暂存", "未跟踪文件"]
+        );
+        assert!(matches!(&changes[0].content,Body::Files(files) if files.len()==1));
+        assert!(matches!(&changes[1].content,Body::Files(files) if files.len()==1));
+        assert!(
+            matches!(&changes[2].content,Body::Text(text) if text.contains("notes")&&!text.contains("untracked content"))
+        );
         run(&[
             "-c",
             "user.name=fixture",
@@ -152,7 +193,21 @@ mod tests {
             "init",
         ]);
         let changes = read(path).unwrap();
-        assert!(changes.contains("-before") && changes.contains("+after"));
-        assert!(!changes.contains("+before"));
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].name, "工作区");
+        let Body::Files(files) = &changes[0].content else {
+            panic!("expected a structured diff")
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].additions(), files[0].deletions()), (1, 1));
+        let lines = files[0]
+            .source_lines()
+            .map(|(_, s)| s.as_ref())
+            .collect::<Vec<&str>>();
+        assert!(lines.contains(&"before") && lines.contains(&"after"));
+        fs::write(path.join("lib.rs"), "long changed line\n".repeat(10000)).unwrap();
+        let changes = read(path).unwrap();
+        assert!(changes[0].truncated);
+        assert!(matches!(&changes[0].content,Body::Files(files) if files.len()==1));
     }
 }

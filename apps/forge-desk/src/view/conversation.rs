@@ -12,6 +12,14 @@ impl Desk {
 
     fn turn_row(&self, ix: usize, desk: Entity<Self>) -> impl IntoElement {
         let active = ix == self.data.turns.len();
+        let show_report = !self.report.model.is_empty()
+            && (active
+                || self
+                    .data
+                    .turns
+                    .get(ix)
+                    .is_some_and(|turn| turn.request == self.report_id));
+        let activity_desk = desk.clone();
         let (question, answer) = match self.data.turns.get(ix) {
             Some(turn) => (turn.input.as_str(), turn.output.as_str()),
             None => (self.question.as_str(), self.partial.as_str()),
@@ -79,6 +87,7 @@ impl Desk {
                         )
                     }),
             )
+            .when(show_report, |el| el.child(self.activity(ix, activity_desk)))
             .when(!answer.is_empty(), |el| {
                 el.child(
                     (if active {
@@ -97,7 +106,11 @@ impl Desk {
 impl Desk {
     pub(super) fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.job.is_some();
-        let blocked = self.workspace.is_none() || self.picking || self.data.pending || self.loading;
+        let blocked = self.workspace.is_none()
+            || self.picking
+            || self.data.pending
+            || self.loading
+            || self.fetching;
         v_flex()
             .w_full()
             .flex_shrink_0()
@@ -132,8 +145,7 @@ impl Desk {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(icon(I::Cpu, DIM, 16.))
-                            .child("Codex")
+                            .child(self.model_trigger(busy || blocked, cx))
                             .child(
                                 Button::new("permission")
                                     .small()

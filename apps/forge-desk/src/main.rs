@@ -2,6 +2,7 @@
 extern crate gpui_kit as gpui;
 mod agent;
 mod changes;
+mod report;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -33,10 +34,16 @@ struct Desk {
     question: String,
     partial: String,
     status: String,
+    selection: Option<report::Selection>,
+    report: report::Report,
+    report_id: String,
+    expanded: bool,
+    catalog: Option<Result<Vec<acp_client::adapters::codex::Model>, String>>,
+    fetching: bool,
     notice: Option<String>,
     loading: bool,
     picking: bool,
-    changes: Option<String>,
+    changes: Option<view::Review>,
     loading_changes: bool,
 }
 
@@ -67,6 +74,12 @@ impl Desk {
             question: String::new(),
             partial: String::new(),
             status: String::new(),
+            selection: None,
+            report: Default::default(),
+            report_id: String::new(),
+            expanded: false,
+            catalog: None,
+            fetching: false,
             notice: None,
             loading: false,
             picking: false,
@@ -134,6 +147,10 @@ impl Desk {
         self.changes = None;
         self.write = false;
         self.selected = id;
+        self.report = report::Report::default();
+        self.expanded = false;
+        self.selection = None;
+        self.catalog = None;
         self.question.clear();
         self.partial.clear();
         self.notice = None;
@@ -191,6 +208,8 @@ impl Desk {
             || self.loading
             || self.data.pending
             || self.picking
+            || self.catalog.is_some()
+            || self.fetching
             || self.changes.is_some()
         {
             return;
@@ -220,9 +239,11 @@ impl Desk {
             key: ws.key(&self.selected),
             program,
             write: self.write,
+            selection: self.selection.clone(),
             input: input.clone(),
             id: Uuid::new_v4().to_string(),
         };
+        let id = request.id.clone();
         let (job, mut events) = match Job::start(request) {
             Err(e) => {
                 self.notice = Some(e.to_string());
@@ -232,9 +253,12 @@ impl Desk {
             Ok(pair) => pair,
         };
         self.job = Some(job);
+        self.report_id = id;
         self.reply = cx.new(|cx| TextViewState::markdown("", cx));
         self.notice = None;
         self.question = input;
+        self.report = report::Report::default();
+        self.expanded = false;
         self.partial.clear();
         self.cancelling = false;
         self.status = "正在连接 Codex".into();
@@ -269,14 +293,17 @@ impl Desk {
             return;
         };
         self.loading_changes = true;
-        self.changes = Some("正在读取本地变更…".into());
+        self.changes = Some(view::Review::message("正在读取本地变更…".into()));
         let task = cx.background_spawn(async move { changes::read(&root) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
                 s.loading_changes = false;
                 if s.changes.is_some() {
-                    s.changes = Some(result.unwrap_or_else(|e| e.to_string()));
+                    s.changes = Some(match result {
+                        Ok(sections) => view::Review::new(sections, cx),
+                        Err(e) => view::Review::message(e.to_string()),
+                    });
                 }
                 cx.notify();
             });
@@ -288,8 +315,13 @@ impl Desk {
     fn apply_progress(&mut self, cx: &mut Context<Self>) {
         let Some(job) = &self.job else { return };
         let update = job.progress();
-        if update.status.is_empty() && update.text.is_empty() {
+        if update.status.is_empty() && update.text.is_empty() && update.report.is_none() {
             return;
+        }
+        if let Some(report) = update.report {
+            self.report = report;
+            let ix = self.data.turns.len();
+            self.transcript_list.remeasure_items(ix..ix + 1);
         }
         if !update.status.is_empty() {
             self.status = update.status;
@@ -310,6 +342,7 @@ impl Desk {
             return;
         };
         self.cancelling = false;
+        self.report.finish();
         self.status.clear();
         let result = job.finish();
         let completed = result.is_ok();

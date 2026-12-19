@@ -64,34 +64,17 @@ impl Conversation {
     /// Fetch all models, including hidden options, once per connection.
     pub async fn models(&mut self) -> Result<&[Model], Error> {
         if self.catalog.is_none() {
-            let list = timeout(self.config.limits.setup, self.fetch_models())
-                .await
-                .map_err(|_| Error::TimedOut)??;
+            let list = timeout(
+                self.config.limits.setup,
+                fetch_models(self.provider.clone(), async |params| {
+                    self.read_rpc("model/list", params).await
+                }),
+            )
+            .await
+            .map_err(|_| Error::TimedOut)??;
             self.catalog = Some(list);
         }
         Ok(self.catalog.as_deref().unwrap_or_default())
-    }
-    async fn fetch_models(&mut self) -> Result<Vec<Model>, Error> {
-        let mut params = json!({"includeHidden":true,"limit":100});
-        if let Some(provider) = &self.provider {
-            params["modelProvider"] = json!(provider);
-        }
-        let mut seen = HashSet::new();
-        let mut models = Vec::new();
-        loop {
-            let page = self.read_rpc("model/list", params.clone()).await?;
-            for model in page["data"].as_array().ok_or(Error::InvalidResponse)? {
-                models.push(Model::parse(model)?);
-            }
-            if page["nextCursor"].is_null() {
-                return Ok(models);
-            }
-            let cursor = string(&page["nextCursor"])?;
-            if !seen.insert(cursor.to_owned()) || seen.len() > 100 {
-                return Err(Error::InvalidResponse);
-            }
-            params["cursor"] = json!(cursor);
-        }
     }
     /// Get the advertised media capabilities of the current selection.
     pub async fn input_modalities(&mut self) -> Result<InputModalities, Error> {
@@ -145,5 +128,43 @@ impl Conversation {
             return Err(Error::Configuration);
         }
         Ok(())
+    }
+}
+
+/// Discover models from the configured provider without creating or restoring a thread.
+/// The caller should hide catalog entries marked hidden in its normal picker.
+pub async fn list_models(
+    config: &super::Config,
+    cwd: &std::path::Path,
+) -> Result<Vec<Model>, Error> {
+    super::account::inspect(config, cwd, async |wire, _| {
+        fetch_models(None, async |params| wire.rpc("model/list", params).await).await
+    })
+    .await
+}
+
+async fn fetch_models(
+    provider: Option<String>,
+    mut rpc: impl AsyncFnMut(Value) -> Result<Value, Error>,
+) -> Result<Vec<Model>, Error> {
+    let mut params = json!({"includeHidden":true,"limit":100});
+    if let Some(provider) = provider {
+        params["modelProvider"] = json!(provider);
+    }
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    loop {
+        let page = rpc(params.clone()).await?;
+        for model in page["data"].as_array().ok_or(Error::InvalidResponse)? {
+            models.push(Model::parse(model)?);
+        }
+        if page["nextCursor"].is_null() {
+            return Ok(models);
+        }
+        let cursor = string(&page["nextCursor"])?;
+        if !seen.insert(cursor.to_owned()) || seen.len() > 100 {
+            return Err(Error::InvalidResponse);
+        }
+        params["cursor"] = json!(cursor);
     }
 }

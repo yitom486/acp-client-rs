@@ -83,7 +83,7 @@ accepted?;
 
 用 `chat.set_mode(id).await?` 在两轮之间切换模式。优先使用唯一的 `Mode` 类配置项。旧式 Agent 可从 `chat.session_modes()` 读取目录，客户端只对已声明的模式调用 `session/set_mode`。请求失败后不会再试另一种协议。模式切换与宿主授权策略相互独立。
 
-**Codex** 可通过 `chat.models().await?` 读取当前提供商的完整目录，包含隐藏模型。使用返回的 `model` 和该模型的 `efforts` 调用 `chat.select_model(model, effort).await?`。新选项从下一轮起生效。该调用只改变本连接的选择。成功完成下一轮后，调用 `chat.verify_selection().await?` 核对线程记录。验证失败时不能据此重发已经执行的提问。目录和线程查询遵循 [App Server 协议](https://developers.openai.com/codex/app-server/)。
+**Codex** 可在开始会话前调用 `codex::list_models(&config, cwd).await?`，只查询默认提供商的分页目录，不创建线程。打开会话后可通过 `chat.models().await?` 读取当前提供商的完整目录，包含隐藏模型。使用返回的 `model` 和该模型的 `efforts` 调用 `chat.select_model(model, effort).await?`。新选项从下一轮起生效。该调用只改变本连接的选择。成功完成下一轮后，调用 `chat.verify_selection().await?` 核对线程记录。验证失败时不能据此重发已经执行的提问。目录和线程查询遵循 [App Server 协议](https://developers.openai.com/codex/app-server/)。
 
 | 读取方法 | 标准 ACP | Codex |
 | --- | --- | --- |

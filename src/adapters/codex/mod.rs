@@ -14,7 +14,7 @@ pub use super::forms::{Field, FormAnswer};
 pub use events::{ToolActivity, ToolEvent, ToolInfo};
 pub use history::{HistoryContent, HistoryItem, Pages, TurnSummary};
 pub use input::InputModalities;
-pub use models::Model;
+pub use models::{Model, list_models};
 pub use usage::{TokenUsage, Tokens};
 mod requests;
 #[cfg(feature = "structured-forms")]

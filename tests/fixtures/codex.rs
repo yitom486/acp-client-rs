@@ -211,9 +211,14 @@ fn main() {
                     "configured" | "desk-write" => "workspaceWrite",
                     _ => "readOnly",
                 };
+                let model = if mode == "desk-read" && p["model"] == "big" {
+                    "big"
+                } else {
+                    "fixture-model"
+                };
                 ok(
                     id,
-                    json!({"thread":{"id":"saved"},"model":"fixture-model","sandbox":{"type":sandbox},"approvalPolicy":p["approvalPolicy"]}),
+                    json!({"thread":{"id":"saved"},"model":model,"sandbox":{"type":sandbox},"approvalPolicy":p["approvalPolicy"]}),
                 );
             }
             "model/list" if mode == "unlisted" => ok(id, json!({"data":[]})),
@@ -241,6 +246,24 @@ fn main() {
                         json!({"data":[{"model":"fixture-model","inputModalities":caps}]}),
                     );
                 }
+            }
+            "model/list" if mode == "desk-read" => ok(
+                id,
+                json!({"data":[
+                    {"model":"hidden","hidden":true},
+                    {"model":"big","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}
+                ]}),
+            ),
+            "thread/read" if mode == "desk-read" => {
+                let model = if std::path::Path::new("wrong-selection").exists() {
+                    "different"
+                } else {
+                    "big"
+                };
+                ok(
+                    id,
+                    json!({"thread":{"id":"saved","model":model,"reasoningEffort":"high"}}),
+                );
             }
             "model/list" if mode == "controls" => ok(
                 id,
@@ -340,6 +363,26 @@ fn main() {
                     continue;
                 }
                 ok(id, json!({"turn":{"id":turn,"status":"inProgress"}}));
+                if mode == "desk-read" && p["model"] == "big" {
+                    assert_eq!(p["effort"], "high");
+                    let usage = |tokens: u64| json!({"totalTokens":tokens,"inputTokens":20,"cachedInputTokens":0,"outputTokens":5,"reasoningOutputTokens":0});
+                    send(
+                        json!({"method":"thread/tokenUsage/updated","params":{"threadId":"saved","turnId":turn,"tokenUsage":{"last":usage(25),"total":usage(500),"modelContextWindow":200}}}),
+                    );
+                    for (key, kind, status) in [
+                        ("cmd", "commandExecution", "failed"),
+                        ("file", "fileChange", "completed"),
+                    ] {
+                        let event = |method: &str, state: &str| json!({"method":method,"params":{"threadId":"saved","turnId":turn,"item":{"id":key,"type":kind,"status":state}}});
+                        send(event("item/started", "inProgress"));
+                        if key == "file" {
+                            send(
+                                json!({"method":"item/fileChange/patchUpdated","params":{"threadId":"saved","turnId":turn,"itemId":key,"changes":[{},{}]}}),
+                            );
+                        }
+                        send(event("item/completed", status));
+                    }
+                }
                 if mode == "plan" {
                     codex_ext::start(text, &turn);
                     continue;
