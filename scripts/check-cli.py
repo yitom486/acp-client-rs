@@ -150,12 +150,18 @@ class Model(http.server.BaseHTTPRequestHandler):
         users = [m for m in messages if m.get("role") == "user"]
         keys = re.findall(r"acpcheck-([a-z]+)", json.dumps(users))
         key = keys[-1] if keys else "aux"
-        if key in ("denied", "approved") and key not in self.server.requested:
+        file_tools = {"denied": "Write", "approved": "Write", "read": "Read", "edit": "Edit"}
+        if self.server.case == "files" and key in file_tools and key not in self.server.requested:
             self.server.requested.add(key)
-            if not any(t.get("name") == "Write" for t in data.get("tools", [])):
+            name = file_tools[key]
+            if not any(t.get("name") == name for t in data.get("tools", [])):
                 return self.send_error(400)
-            args = dict(file_path=str(self.server.cwd / "probe.txt"), content=key)
-            return self.reply(stream(path, data["model"], key, "", "Write", args),
+            args = dict(file_path=str(self.server.cwd / "existing.txt"))
+            if name == "Write":
+                args = dict(file_path=str(self.server.cwd / "probe.txt"), content=key)
+            if name == "Edit":
+                args.update(old_string="before", new_string="after")
+            return self.reply(stream(path, data["model"], key, "", name, args),
                               "text/event-stream")
         if key in ("memory", "revoked"):
             tools = [t.get("function", t).get("name", "") for t in data.get("tools", [])]
@@ -300,8 +306,9 @@ def check(driver, runtime, program, case):
             return (run.returncode == 0 and server.interrupted
                     and [c[0] for c in calls] == ["one", "disconnect"])
         if case == "files":
-            return (run.returncode == 0 and server.requested == {"denied", "approved"}
-                    and [c[0] for c in calls] == ["denied", "approved"])
+            expected = ["denied", "approved", "read", "edit"]
+            return (run.returncode == 0 and server.requested == set(expected)
+                    and [c[0] for c in calls] == expected)
         if case == "mcp":
             return (run.returncode == 0 and server.results == {"memory": True, "revoked": True}
                     and [c[0] for c in calls] == ["memory", "revoked"])

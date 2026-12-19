@@ -87,15 +87,28 @@ async fn files() -> Result<()> {
     let cwd = env::current_dir()?;
     let target = cwd.join("probe.txt");
     assert!(!target.exists());
+    let existing = cwd.join("existing.txt");
+    std::fs::File::create_new(&existing)?;
+    std::fs::write(&existing, "before\n")?;
+    let editable = existing.clone();
     let file = target.clone();
     let reviews = Arc::new(Mutex::new(Vec::new()));
     let log = reviews.clone();
-    let tools = NativeTools::new(&["Write"])?
+    let tools = NativeTools::new(&["Read", "Write", "Edit"])?
         .with_claude_file_checkpointing()
         .with_claude_reviewer(move |r| {
-            assert_eq!(r.tool, "Write");
-            assert_eq!(r.input["file_path"], file.to_str().unwrap());
-            let allow = r.input["content"] == "approved";
+            let allow = match r.tool.as_str() {
+                "Write" => {
+                    assert_eq!(r.input["file_path"], file.to_str().unwrap());
+                    r.input["content"] == "approved"
+                }
+                "Read" | "Edit" => {
+                    assert_eq!(r.input["file_path"], editable.to_str().unwrap());
+                    r.tool == "Read"
+                        || (r.input["old_string"] == "before" && r.input["new_string"] == "after")
+                }
+                _ => false,
+            };
             log.lock().unwrap().push((r.session_id, allow));
             async move { allow }
         });
@@ -113,7 +126,10 @@ async fn files() -> Result<()> {
             assert!(!target.exists());
         }
     }
-    assert_eq!(*reviews.lock().unwrap(), [(id.clone(), false), (id, true)]);
+    assert_eq!(
+        *reviews.lock().unwrap(),
+        [(id.clone(), false), (id.clone(), true)]
+    );
     assert_eq!(std::fs::read_to_string(&target)?, "approved");
     let checkpoint = chat.file_checkpoint().ok_or("unconfirmed checkpoint")?;
     let preview = chat.preview_file_rewind(&checkpoint).await?;
@@ -122,6 +138,23 @@ async fn files() -> Result<()> {
     let result = chat.rewind_files(&checkpoint).await?;
     assert!(result.can_rewind && result.skipped_links.unwrap_or(0) == 0);
     assert!(!target.exists());
+    for key in ["read", "edit"] {
+        let (_, run) = chat.start_turn(PromptRequest::new(
+            id.clone(),
+            vec![format!("acpcheck-{key}").into()],
+        ))?;
+        assert_eq!(run.await?.response.stop_reason, StopReason::EndTurn);
+    }
+    assert_eq!(std::fs::read_to_string(&existing)?, "after\n");
+    let checkpoint = chat
+        .file_checkpoint()
+        .ok_or("unconfirmed edit checkpoint")?;
+    let preview = chat.preview_file_rewind(&checkpoint).await?;
+    assert!(preview.can_rewind);
+    assert_eq!(std::fs::read_to_string(&existing)?, "after\n");
+    let restored = chat.rewind_files(&checkpoint).await?;
+    assert!(restored.can_rewind && restored.skipped_links.unwrap_or(0) == 0);
+    assert_eq!(std::fs::read_to_string(&existing)?, "before\n");
     chat.disconnect().await?;
     Ok(())
 }
@@ -148,7 +181,7 @@ async fn disconnect() -> Result<()> {
     assert_eq!(handle.snapshot().outcome, Outcome::Unknown);
     assert!(!handle.cancel());
     let _ = chat.disconnect().await;
-    let mut restored = launch(Path::new(&program))
+    let restored = launch(Path::new(&program))
         .open(&cwd, OpenMode::RestoreOnly(&id))
         .await?;
     assert_eq!(restored.opened().id, id);
