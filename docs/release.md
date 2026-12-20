@@ -10,9 +10,10 @@
 cargo build --locked --release --lib --features runtimes
 cargo test --locked --all-targets --all-features
 cargo publish --locked --registry crates-io --dry-run --features runtimes
+cargo package --locked --features runtimes
 ```
 
-演练需要访问 crates.io 索引，生成并编译 `target/package/acp-client-<版本>.crate`。看到 `aborting upload due to dry run` 表示已跳过上传。这一步不验证令牌写权限。
+演练需要访问 crates.io 索引。看到 `aborting upload due to dry run` 表示已跳过上传。这一步不验证令牌写权限。另行运行 `cargo package` 生成并校验 `target/package/acp-client-<版本>.crate`，工作流还会核对包内的 Git 提交号。
 
 ## GitHub Actions 演练
 

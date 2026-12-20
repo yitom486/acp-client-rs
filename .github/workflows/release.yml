@@ -58,6 +58,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify packaged sources without uploading to crates.io
         run: cargo publish --dry-run --locked --registry crates-io --features runtimes
+      - name: Build the downloadable archive and verify its source revision
+        env:
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          cargo package --locked --features runtimes
+          crate="acp-client-$VERSION"
+          tar -xOf "target/package/$crate.crate" "$crate/.cargo_vcs_info.json" |
+            jq -e --arg sha "$GITHUB_SHA" '.git.sha1 == $sha and (.git.dirty != true)'
       - uses: actions/upload-artifact@v7
         with:
           name: acp-client-${{ inputs.version }}
