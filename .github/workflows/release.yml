@@ -1,0 +1,86 @@
+name: Prepare or publish crate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version in Cargo.toml, without the v prefix
+        required: true
+        type: string
+      publish:
+        description: Publish to crates.io from the matching version tag after verification
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cargo-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check crate version and publication tag
+        env:
+          VERSION: ${{ inputs.version }}
+          PUBLISH: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "acp-client") | .version')
+          if [[ "$VERSION" != "$version" ]]; then
+            echo "::error::Expected acp-client version $version"
+            exit 1
+          fi
+          if [[ "$PUBLISH" == "true" && "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            echo "::error::Publish from tag v$version only"
+            exit 1
+          fi
+
+  verify:
+    needs: preflight
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify packaged sources without uploading to crates.io
+        run: cargo publish --dry-run --locked --registry crates-io --features runtimes
+      - uses: actions/upload-artifact@v7
+        with:
+          name: acp-client-${{ inputs.version }}
+          path: target/package/acp-client-${{ inputs.version }}.crate
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish && github.ref_type == 'tag'
+    needs: [verify, package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish acp-client to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [[ -z "$CARGO_REGISTRY_TOKEN" ]]; then
+            echo "::error::CARGO_REGISTRY_TOKEN is missing"
+            exit 1
+          fi
+          cargo publish --locked --registry crates-io --features runtimes

@@ -3,7 +3,14 @@ name = "acp-client"
 version = "0.1.0"
 edition = "2024"
 description = "Rust client for agent connections and session control"
-publish = false
+license = "MIT"
+repository = "https://github.com/yitom486/acp-client-rs"
+readme = "README.md"
+publish = ["crates-io"]
+include = ["/src/**", "/examples/**", "/tests/**", "/docs/**", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE-MIT"]
+
+[package.metadata.docs.rs]
+features = ["runtimes", "structured-forms"]
 
 [features]
 default = []
