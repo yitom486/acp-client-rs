@@ -286,9 +286,11 @@ impl Legacy {
         if ["id", "threadId"]
             .iter()
             .any(|key| thread.get(*key).is_some_and(|id| *id != params["threadId"]))
-            || thread
-                .get("cwd")
-                .is_some_and(|cwd| cwd.as_str().map(std::path::Path::new) != Some(&chat.cwd))
+            || thread.get("cwd").is_some_and(|cwd| {
+                cwd.as_str().is_none_or(|path| {
+                    !super::same_workspace(std::path::Path::new(path), &chat.cwd)
+                })
+            })
         {
             return Err(Error::SessionMismatch);
         }

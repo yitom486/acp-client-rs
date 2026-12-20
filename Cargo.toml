@@ -15,9 +15,9 @@ features = ["runtimes", "structured-forms"]
 [features]
 default = []
 stdio = ["dep:tokio-util", "dep:regex", "dep:url", "dep:which", "agent-client-protocol/unstable_session_fork", "agent-client-protocol/unstable_session_archive", "agent-client-protocol/unstable_end_turn_token_usage", "agent-client-protocol/unstable_quota", "agent-client-protocol/unstable_session_options", "agent-client-protocol/unstable_session_status", "agent-client-protocol/unstable_session_rewind", "agent-client-protocol/unstable_llm_providers", "agent-client-protocol/unstable_prompt_suggestions", "tokio/sync", "dep:base64", "dep:mime", "agent-client-protocol/process", "dep:tokio", "dep:futures-util", "dep:serde_json"]
-codex = ["dep:regex", "dep:url", "dep:which", "tokio/sync", "dep:base64", "dep:mime", "dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
+codex = ["dep:windows", "dep:dunce", "dep:regex", "dep:url", "dep:which", "tokio/sync", "dep:base64", "dep:mime", "dep:serde", "dep:tokio", "tokio/process", "tokio/io-util", "dep:process-wrap", "dep:tokio-util", "dep:futures-util", "dep:serde_json"]
 structured-forms = ["codex", "dep:jsonschema"]
-test-agent = ["stdio"]
+test-agent = ["stdio", "windows?/Win32_System_Console", "windows?/Win32_UI_WindowsAndMessaging"]
 runtimes = ["stdio", "codex", "dep:uuid", "dep:chrono"]
 
 [[example]]
@@ -68,7 +68,7 @@ which = { version = "8.0.6", optional = true }
 base64 = { version = "0.23", optional = true }
 mime = { version = "0.3", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"], optional = true }
+process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group", "job-object", "creation-flags", "kill-on-drop"], optional = true }
 tokio-util = { version = "0.7", features = ["codec"], optional = true }
 http = "1"
 serde_json = { version = "1", optional = true }
@@ -76,6 +76,10 @@ tokio = { version = "1", features = ["macros", "time", "rt"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 agent-client-protocol = "=5.9.0"
 thiserror = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Threading"], optional = true }
+dunce = { version = "1.0.5", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

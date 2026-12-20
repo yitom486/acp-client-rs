@@ -42,7 +42,13 @@ impl Process {
         #[cfg(unix)]
         cmd.wrap(ProcessGroup::leader());
         #[cfg(windows)]
-        cmd.wrap(JobObject);
+        {
+            // JobObject sets CREATE_SUSPENDED itself. Register the flags with
+            // process-wrap so they survive that step for both probes and turns.
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.wrap(CreationFlags(CREATE_NO_WINDOW));
+            cmd.wrap(JobObject);
+        }
         let mut child = cmd.spawn().map_err(|_| Error::Disconnected)?;
         let input = child.stdin().take().ok_or(Error::Disconnected)?;
         let stdout = child.stdout().take().ok_or(Error::Disconnected)?;

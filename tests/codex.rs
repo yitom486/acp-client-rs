@@ -49,6 +49,26 @@ async fn released(dir: &Path) {
     .expect("server still running");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn headless_app_server_accepts_normalized_windows_cwd() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    for mode in [OpenMode::New, OpenMode::RestoreOnly("saved")] {
+        with_session(
+            fixture(&dir, "windows-headless"),
+            &dir,
+            mode,
+            async |chat| {
+                assert_eq!(chat.opened().id, "saved");
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn native_threads_preserve_settings_history_and_order() {
     let tmp = tempdir().unwrap();

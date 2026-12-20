@@ -290,9 +290,28 @@ fn main() {
                 } else {
                     "fixture-model"
                 };
+                let thread = if mode == "windows-headless" {
+                    #[cfg(windows)]
+                    {
+                        use windows::Win32::{
+                            System::Console::GetConsoleWindow,
+                            UI::WindowsAndMessaging::IsWindowVisible,
+                        };
+                        // SAFETY: only query our own console. No handle is retained or closed.
+                        let visible = unsafe {
+                            let window = GetConsoleWindow();
+                            !window.is_invalid() && IsWindowVisible(window).as_bool()
+                        };
+                        assert!(!visible, "App Server has a visible console");
+                    }
+                    let cwd = p["cwd"].as_str().unwrap().strip_prefix(r"\\?\").unwrap();
+                    json!({"id":"saved","cwd":cwd})
+                } else {
+                    json!({"id":"saved"})
+                };
                 ok(
                     id,
-                    json!({"thread":{"id":"saved"},"model":model,"sandbox":{"type":sandbox},"approvalPolicy":p["approvalPolicy"]}),
+                    json!({"thread":thread,"model":model,"sandbox":{"type":sandbox},"approvalPolicy":p["approvalPolicy"]}),
                 );
             }
             "model/list" if mode == "unlisted" => ok(id, json!({"data":[]})),

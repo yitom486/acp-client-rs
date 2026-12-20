@@ -52,7 +52,7 @@ impl Conversation {
         else {
             return Err(Error::InvalidResponse);
         };
-        if Path::new(string(&entry["cwd"])?) != self.cwd {
+        if !super::same_workspace(Path::new(string(&entry["cwd"])?), &self.cwd) {
             return Err(Error::SessionMismatch);
         }
         let skills = entry["skills"]

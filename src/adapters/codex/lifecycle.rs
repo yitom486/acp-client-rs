@@ -34,7 +34,9 @@ pub async fn unarchive(config: &Config, cwd: &Path, id: &str) -> Result<(), Erro
         .await?;
         let reply = wire.rpc("thread/unarchive", json!({"threadId":id})).await?;
         let thread = &reply["thread"];
-        if string(&thread["id"])? != id || Path::new(string(&thread["cwd"])?) != cwd {
+        if string(&thread["id"])? != id
+            || !super::same_workspace(Path::new(string(&thread["cwd"])?), cwd)
+        {
             return Err(Error::SessionMismatch);
         }
         Ok(())
@@ -57,7 +59,7 @@ pub(super) async fn list_on(
         .await?;
     let mut sessions = vec![];
     for row in page["data"].as_array().ok_or(Error::InvalidResponse)? {
-        if Path::new(string(&row["cwd"])?) != cwd {
+        if !super::same_workspace(Path::new(string(&row["cwd"])?), cwd) {
             return Err(Error::InvalidResponse);
         }
         let title = match &row["name"] {
@@ -182,7 +184,7 @@ impl Conversation {
         let id = string(&thread["id"])?;
         if id == self.opened.id
             || thread["forkedFromId"] != self.opened.id
-            || Path::new(string(&thread["cwd"])?) != self.cwd
+            || !super::same_workspace(Path::new(string(&thread["cwd"])?), &self.cwd)
         {
             return Err(Error::SessionMismatch);
         }

@@ -74,7 +74,10 @@ impl SessionBackend for Backend<'_> {
         let result = self.wire.rpc(method, params).await?;
         let id = string(&result["thread"]["id"])?;
         if let Some(cwd) = result["thread"].get("cwd")
-            && Path::new(string(cwd)?) != Path::new(string(&self.params["cwd"])?)
+            && !same_workspace(
+                Path::new(string(cwd)?),
+                Path::new(string(&self.params["cwd"])?),
+            )
         {
             return Err(Error::SessionMismatch);
         }
@@ -87,6 +90,24 @@ impl SessionBackend for Backend<'_> {
             .map(str::to_owned);
         Ok(id.to_owned())
     }
+}
+
+// App Server may return a normal drive path for a verbatim Windows cwd.
+// Never resolve a peer-supplied path on disk or change the host's storage key.
+fn same_workspace(reported: &Path, expected: &Path) -> bool {
+    #[cfg(windows)]
+    let (reported, expected) = (dunce::simplified(reported), dunce::simplified(expected));
+    reported == expected
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn app_server_path_prefix_does_not_change_workspace_identity() {
+    let root = Path::new(r"\\?\D:\projects\demo");
+    assert!(same_workspace(Path::new(r"D:\projects\demo"), root));
+    assert!(!same_workspace(Path::new(r"D:\projects\other"), root));
+    assert!(!same_workspace(Path::new(r"E:\projects\demo"), root));
+    assert!(!same_workspace(Path::new(r"projects\demo"), root));
 }
 
 fn string(v: &Value) -> Result<&str, Error> {

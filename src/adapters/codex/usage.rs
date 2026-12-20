@@ -31,7 +31,7 @@ pub struct TokenUsage {
 }
 
 impl Tokens {
-    fn delta(&self, base: &Tokens) -> Option<Self> {
+    fn delta(&self, base: &Tokens, writes_reported: bool) -> Option<Self> {
         Some(Self {
             total_tokens: self.total_tokens.checked_sub(base.total_tokens)?,
             input_tokens: self.input_tokens.checked_sub(base.input_tokens)?,
@@ -39,9 +39,15 @@ impl Tokens {
             cached_input_tokens: self
                 .cached_input_tokens
                 .checked_sub(base.cached_input_tokens)?,
-            cache_write_input_tokens: self
-                .cache_write_input_tokens
-                .checked_sub(base.cache_write_input_tokens)?,
+            // Missing optional counters must not invalidate the other deltas.
+            // The legacy numeric field uses zero for absence. Callers query
+            // reported_cache_write before presenting it.
+            cache_write_input_tokens: if writes_reported {
+                self.cache_write_input_tokens
+                    .checked_sub(base.cache_write_input_tokens)?
+            } else {
+                0
+            },
             reasoning_output_tokens: self
                 .reasoning_output_tokens
                 .checked_sub(base.reasoning_output_tokens)?,
@@ -81,8 +87,9 @@ impl Meter {
 }
 
 impl super::Conversation {
-    #[cfg(feature = "runtimes")]
-    pub(crate) fn reported_cache_write(&self, delta: bool) -> bool {
+    /// True only when the server supplied cache writes for this snapshot
+    /// and, for a turn delta, the starting boundary as well.
+    pub fn reported_cache_write(&self, delta: bool) -> bool {
         self.usage.reported_write && (!delta || self.usage.baseline_write)
     }
     /// Latest server-reported snapshot in the active or most recent turn.
@@ -92,13 +99,39 @@ impl super::Conversation {
     /// Estimate context occupancy using the last invocation, never cumulative spending.
     pub fn context_usage(&self) -> Option<(u64, u64)> {
         let u = self.token_usage()?;
-        Some((u.last.total_tokens, u.model_context_window?))
+        Some((
+            u.last.total_tokens,
+            u.model_context_window.filter(|limit| *limit > 0)?,
+        ))
     }
     /// Difference of cumulative snapshots across a known boundary.
     /// Unknown after restoration or rollback, or when the counters reset.
     pub fn turn_usage(&self) -> Option<Tokens> {
-        self.token_usage()?
-            .total
-            .delta(self.usage.baseline.as_ref()?)
+        self.token_usage()?.total.delta(
+            self.usage.baseline.as_ref()?,
+            self.reported_cache_write(true),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tokens;
+
+    #[test]
+    fn missing_optional_counter_preserves_the_total_but_reset_invalidates_it() {
+        let base = Tokens {
+            total_tokens: 500,
+            cache_write_input_tokens: 12,
+            ..Default::default()
+        };
+        let mut end = Tokens {
+            total_tokens: 620,
+            ..Default::default()
+        };
+        assert_eq!(end.delta(&base, false).unwrap().total_tokens, 120);
+        assert!(end.delta(&base, true).is_none());
+        end.total_tokens = 25;
+        assert!(end.delta(&base, false).is_none());
     }
 }
