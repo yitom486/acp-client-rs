@@ -87,6 +87,23 @@ impl Permissions {
         self
     }
 
+    /// Configured permission mode for this session.
+    pub fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    /// Sorted `(server, tool)` pairs trusted for automatic one-time grants.
+    pub fn trusted_tools(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<_> = self.trusted.iter().cloned().collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// True if a custom reviewer or MCP approval callback was installed.
+    pub fn has_custom_callbacks(&self) -> bool {
+        self.reviewer.is_some() || self.tool_approval.is_some()
+    }
+
     /// Review requests without an automatic decision. Return an advertised option ID
     /// or None to cancel. The future is dropped if the turn or request is cancelled.
     pub fn with_reviewer<F, Fut>(mut self, review: F) -> Self

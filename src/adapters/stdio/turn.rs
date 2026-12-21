@@ -419,6 +419,12 @@ async fn decode(
                 {
                     display(notice);
                 }
+                if let (SessionUpdate::AgentThoughtChunk(chunk), Some(send)) =
+                    (&note.update, &services.thoughts)
+                    && let ContentBlock::Text(text) = &chunk.content
+                {
+                    send(&text.text);
+                }
                 services.observe_diffs(session, &note.update);
             }
             if let Some(s) = state.as_mut()

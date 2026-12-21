@@ -93,6 +93,14 @@ impl Process {
 
         serde_json::from_str(&frame).map_err(|_| Error::InvalidResponse)
     }
+    pub fn is_alive(&mut self) -> bool {
+        self.input.is_some()
+            && self
+                .child
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().flatten().is_none())
+    }
+
     pub async fn close(&mut self) -> Result<(), Error> {
         self.input.take();
         let child = self.child.as_mut().ok_or(Error::SessionClosed)?;

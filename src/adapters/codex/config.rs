@@ -12,7 +12,7 @@ use std::{
 };
 
 /// Workspace access requested from Codex. No unrestricted mode is selected implicitly.
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sandbox {
     /// Request a read-only workspace.
     #[default]
@@ -31,7 +31,7 @@ pub struct Approval {
 }
 
 /// Native Codex approval behavior, independent of the sandbox.
-#[derive(Default)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalPolicy {
     /// Ask on demand and decline when there is no host reviewer.
     #[default]
@@ -41,7 +41,7 @@ pub enum ApprovalPolicy {
 }
 
 /// Opt-in experimental Codex collaboration mode. None leaves the server setting alone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollaborationMode {
     /// Normal execution, including returning from a saved plan.
     Default,
@@ -134,6 +134,29 @@ impl Config {
     pub(super) fn experimental(&self) -> bool {
         self.collaboration_mode.is_some() || self.experimental_queue
     }
+    /// Sorted `(server, tool)` pairs trusted for automatic approval on this thread.
+    pub fn trusted_tools(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<_> = self.trusted.iter().cloned().collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// True if any host callback was pre-installed directly on this config.
+    pub fn has_custom_callbacks(&self) -> bool {
+        #[cfg(feature = "structured-forms")]
+        if self.structured_forms.is_some() {
+            return true;
+        }
+        self.reviewer.is_some()
+            || self.questions.is_some()
+            || self.tool_approval.is_some()
+            || self.forms.is_some()
+            || self.openai_forms.is_some()
+            || self.urls.is_some()
+            || self.details.is_some()
+            || self.events.is_some()
+    }
+
     /// Configure native automatic approval for one exact tool of an explicitly
     /// supplied MCP server. This applies on every invocation in this thread.
     pub fn trust_tool(mut self, server: impl Into<String>, tool: impl Into<String>) -> Self {

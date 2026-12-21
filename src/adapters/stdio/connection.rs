@@ -154,6 +154,19 @@ impl Connection {
         self.chat.opened()
     }
 
+    /// Whether the transport driver is still running and the session route stays attached.
+    /// Performs a single non-blocking poll on the transport driver to detect idle child exits.
+    pub fn is_live(&mut self) -> bool {
+        if !self.chat.is_attached() {
+            return false;
+        }
+        if self.transport.poll_ended() {
+            self.chat.route = None;
+            return false;
+        }
+        true
+    }
+
     /// Drive SDK I/O alongside a host operation. Never automatically replay it.
     /// Await prompt cancellation before attempting to reuse a connection.
     pub async fn run<T>(
@@ -215,6 +228,16 @@ impl Transport {
         self.driver
             .as_ref()
             .is_none_or(|driver| driver.peek().is_some())
+    }
+    pub(super) fn poll_ended(&mut self) -> bool {
+        let Some(driver) = self.driver.as_ref() else {
+            return true;
+        };
+        if driver.peek().is_some() || driver.clone().now_or_never().is_some() {
+            self.driver = None;
+            return true;
+        }
+        false
     }
     pub(super) async fn drive<T>(
         &mut self,

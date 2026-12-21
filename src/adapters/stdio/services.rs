@@ -6,6 +6,7 @@ use std::{collections::HashMap, pin::Pin};
 type Response = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send>>;
 type Handler = Box<dyn Fn(&Value) -> Response + Send + Sync>;
 type NoticeHandler = Box<dyn Fn(&Notice) + Send + Sync>;
+type ThoughtHandler = Box<dyn Fn(&str) + Send + Sync>;
 type DiffHandler = Box<dyn Fn(ToolDiffSnapshot<'_>) + Send + Sync>;
 
 /// Explicitly requested ACP file content for a single live tool call.
@@ -28,6 +29,7 @@ pub struct ClientServices {
     pub(crate) initial: Option<Box<(crate::Method, NewSessionRequest)>>,
     pub(super) dialect: super::Dialect,
     pub(super) notices: Option<NoticeHandler>,
+    pub(super) thoughts: Option<ThoughtHandler>,
     pub(super) diffs: Option<DiffHandler>,
     pub(super) plan: Option<super::extensions::PlanHandler>,
     pub(super) questions: Option<super::extensions::Questions>,
@@ -39,6 +41,13 @@ enum ProviderAction {
     Disable(DisableProviderRequest),
 }
 impl ClientServices {
+    /// Observe only text explicitly published as a live ACP agent thought.
+    /// This stream is separate from assistant output, SDK metadata and replay.
+    pub fn on_agent_thought(mut self, send: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        self.thoughts = Some(Box::new(send));
+        self
+    }
+
     /// Observe live ACP diffs synchronously. Tool updates omitting content leave
     /// the snapshot unchanged. This grants no permission to read or write files.
     pub fn on_tool_diffs(

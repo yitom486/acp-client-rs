@@ -164,6 +164,10 @@ impl Conversation {
     pub fn is_attached(&self) -> bool {
         self.wire.is_some() && !self.ended
     }
+    /// Whether the local wire is still attached and its child process has not exited.
+    pub fn is_live(&mut self) -> bool {
+        !self.ended && self.wire.as_mut().is_some_and(Wire::is_alive)
+    }
     /// Model selected for the next turn. Initially reported by the server.
     pub fn model(&self) -> &str {
         &self.model

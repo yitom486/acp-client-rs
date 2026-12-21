@@ -251,6 +251,24 @@ fn main() {
                         json!({"sessionUpdate":"available_commands_update","availableCommands":[]}),
                     );
                 }
+                if params["prompt"][0]["text"] == "timeline" {
+                    for text in ["公开", "摘要"] {
+                        update(
+                            json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}}),
+                        );
+                    }
+                    update(
+                        json!({"sessionUpdate":"tool_call","toolCallId":"edit","kind":"edit","title":"hidden title",
+                        "status":"in_progress","rawInput":{"command":"secret input"},
+                        "content":[{"type":"diff","path":dir.join("src/demo.rs"),"oldText":"secret old","newText":"secret new"}]}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"completed"}),
+                    );
+                    update(
+                        json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"public reply"}}),
+                    );
+                }
                 update(json!({"sessionUpdate":"usage_update","used":20,"size":128}));
                 update(
                     json!({"sessionUpdate":"tool_call","toolCallId":"call","title":"math","status":"in_progress","rawInput":{"private":true}}),

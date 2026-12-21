@@ -173,6 +173,13 @@ impl Wire {
         }
     }
 
+    pub fn is_alive(&mut self) -> bool {
+        match &mut self.endpoint {
+            Endpoint::Direct(process) => process.is_alive(),
+            Endpoint::Shared { writes, .. } => !writes.is_closed(),
+        }
+    }
+
     pub async fn close(&mut self) -> Result<(), Error> {
         match &mut self.endpoint {
             Endpoint::Direct(process) => process.close().await,
