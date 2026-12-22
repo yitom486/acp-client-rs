@@ -425,6 +425,7 @@ async fn decode(
                 {
                     send(&text.text);
                 }
+                services.observe_title(session, &note.update);
                 services.observe_diffs(session, &note.update);
             }
             if let Some(s) = state.as_mut()

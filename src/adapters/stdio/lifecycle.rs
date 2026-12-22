@@ -40,6 +40,19 @@ pub async fn probe(
         .map_err(|_| Error::Disconnected)?
 }
 
+// Rust canonicalize returns verbatim Windows paths. ACP peers commonly
+// index normal DOS/UNC paths. Preserve device paths that cannot be simplified.
+fn list_root(path: &Path) -> &Path {
+    #[cfg(windows)]
+    {
+        dunce::simplified(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 /// Open a short-lived connection for one page of this workspace. Never creates a session.
 pub async fn list_sessions(
     agent: AcpAgentConfig,
@@ -66,6 +79,52 @@ pub async fn list_sessions(
             .collect(),
         next_cursor: page.next_cursor,
     })
+}
+
+/// Look up one bound session in the workspace, following opaque cursors on
+/// the same connection. The setup deadline covers all pages together.
+pub async fn session_title(
+    agent: AcpAgentConfig,
+    cwd: &Path,
+    id: &str,
+    limits: Limits,
+) -> Result<Option<String>, Error> {
+    sessions::validate(cwd, None)?;
+    if id.trim().is_empty() {
+        return Err(Error::Configuration);
+    }
+    Client
+        .v1()
+        .connect_with(AcpAgent::new(agent), async move |cx| {
+            let read = async {
+                let backend = AcpV1::initialize(cx).await?;
+                let mut cursor = None;
+                let mut seen = std::collections::HashSet::new();
+                loop {
+                    let request = ListSessionsRequest::new().cursor(cursor);
+                    let page = backend.list_page(cwd, request).await?;
+                    if let Some(entry) = page
+                        .sessions
+                        .into_iter()
+                        .find(|s| s.session_id.0.as_ref() == id)
+                    {
+                        return Ok(entry.title);
+                    }
+                    let Some(next) = page.next_cursor else {
+                        return Ok(None);
+                    };
+                    if !seen.insert(next.clone()) {
+                        return Err(Error::InvalidResponse);
+                    }
+                    cursor = Some(next);
+                }
+            };
+            Ok(timeout(limits.setup, read)
+                .await
+                .unwrap_or(Err(Error::TimedOut)))
+        })
+        .await
+        .map_err(|_| Error::Disconnected)?
 }
 
 pub(crate) async fn list_page(
@@ -148,6 +207,7 @@ impl AcpV1 {
         if caps.archive.is_none() {
             request.archived = None;
         }
+        let cwd = list_root(cwd);
         request.cwd = Some(cwd.to_owned());
         let cursor = request.cursor.clone();
         let page = self
@@ -157,7 +217,7 @@ impl AcpV1 {
             .await
             .map_err(classify)?;
         if page.sessions.iter().any(|s| {
-            s.cwd != cwd
+            list_root(&s.cwd) != cwd
                 || s.archived
                     .zip(archived)
                     .is_some_and(|(actual, want)| actual != want)

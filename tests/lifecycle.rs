@@ -46,6 +46,16 @@ async fn list_without_creating_or_resuming_any_session() {
             if cursor.is_some() { None } else { Some("next") }
         );
     }
+    fs::write(dir.join("titled"), "").unwrap();
+    let title = stdio::session_title(
+        agent(dir, "life"),
+        &dir.canonicalize().unwrap(),
+        "second",
+        stdio::Limits::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(title.as_deref(), Some("found"));
     for file in [dir.join("events"), codex_dir.path().join("log")] {
         let log = fs::read_to_string(file).unwrap();
         assert!(

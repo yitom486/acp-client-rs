@@ -173,7 +173,7 @@ impl Approvals {
             .filter(|o| o.kind == PermissionOptionKind::AllowOnce);
         let once = allows
             .next()
-            .filter(|_| allows.next().is_none() && ordinary(&review))
+            .filter(|_| allows.next().is_none() && ordinary(&review, self.policy.mode))
             .map(|o| o.option_id.to_string());
         let mut remember = None;
         if let Some(id) = &once {
@@ -227,7 +227,7 @@ impl Approvals {
 
 // Unknown extension fields, questions and security metadata need host review.
 // Never infer the identity of a trusted tool from a human-readable title.
-fn ordinary(review: &Review) -> bool {
+fn ordinary(review: &Review, mode: PermissionMode) -> bool {
     let params = &review.params;
     if review.is_question()
         || params.get("kind").is_some_and(|v| v != "permission")
@@ -248,6 +248,12 @@ fn ordinary(review: &Review) -> bool {
         if let Some(value) = params.get(key) {
             standard[key] = value.clone();
         }
+    }
+    // Antigravity embeds a tool_call event in the permission request. Its
+    // discriminator is not part of ToolCallUpdate. Accept only this exact
+    // marker for explicit Auto, preserving all other fields for comparison.
+    if mode == PermissionMode::Auto && params["toolCall"]["sessionUpdate"] == "tool_call" {
+        standard["toolCall"]["sessionUpdate"] = Value::from("tool_call");
     }
     standard == *params
 }

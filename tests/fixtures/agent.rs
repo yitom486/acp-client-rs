@@ -146,7 +146,8 @@ fn main() {
                 let first = params["cursor"].is_null();
                 respond(
                     id,
-                    json!({"sessions":[{"cwd":dir,"sessionId":if first{"first"}else{"second"}}],"nextCursor":first.then_some("next")}),
+                    json!({"sessions":[{"cwd":dir,"sessionId":if first{"first"}else{"second"},
+                        "title":dir.join("titled").exists().then_some(if first{"other"}else{"found"})}],"nextCursor":first.then_some("next")}),
                 );
             }
             "session/fork" if mode == "life" => {
@@ -249,6 +250,12 @@ fn main() {
                 if mode == "catalog" {
                     update(
                         json!({"sessionUpdate":"available_commands_update","availableCommands":[]}),
+                    );
+                }
+                if params["prompt"][0]["text"] == "title-test" {
+                    update(json!({"sessionUpdate":"session_info_update","title":"Title\n   demo"}));
+                    update(
+                        json!({"sessionUpdate":"session_info_update","updatedAt":"2026-12-01T12:00:00Z"}),
                     );
                 }
                 if params["prompt"][0]["text"] == "timeline" {

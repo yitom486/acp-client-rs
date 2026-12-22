@@ -2,6 +2,8 @@
 //! The SDK owns the child and its pipes. Nothing is started at import time.
 
 mod account;
+mod controls;
+pub use controls::{AcpControls, Setting};
 mod cursor;
 pub use cursor::SessionCursor;
 mod services;
@@ -21,7 +23,7 @@ mod host;
 mod lifecycle;
 #[cfg(feature = "runtimes")]
 pub(crate) use lifecycle::{list_page, unarchive_session};
-pub use lifecycle::{list_sessions, probe};
+pub use lifecycle::{list_sessions, probe, session_title};
 mod modes;
 mod notifications;
 pub use modes::{SessionMode, SessionModeId, SessionModeState};

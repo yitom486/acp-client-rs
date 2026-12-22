@@ -125,6 +125,19 @@ pub static BUILTINS: &[Runtime] = &[
     ),
 ];
 
+/// Compatibility recipes for hosts with existing standard ACP profiles.
+/// Never part of built-in discovery or alias resolution. In particular an
+/// existing ACP conversation must not be reopened with native Claude.
+pub static LEGACY_ACP: &[Runtime] = &[
+    acp("gemini", Some("gemini"), &["--acp"], Dialect::Standard),
+    acp(
+        "claude-acp",
+        Some("claude-agent-acp"),
+        &[],
+        Dialect::Standard,
+    ),
+];
+
 /// Resolve a known ID or alias. Unknown IDs are never interpreted as commands.
 pub fn lookup(id: &str) -> Option<&'static Runtime> {
     let id = id.trim();

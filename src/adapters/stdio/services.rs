@@ -6,6 +6,7 @@ use std::{collections::HashMap, pin::Pin};
 type Response = Pin<Box<dyn Future<Output = Result<Value, Error>> + Send>>;
 type Handler = Box<dyn Fn(&Value) -> Response + Send + Sync>;
 type NoticeHandler = Box<dyn Fn(&Notice) + Send + Sync>;
+type TitleHandler = Box<dyn Fn(&str, Option<&str>) + Send + Sync>;
 type ThoughtHandler = Box<dyn Fn(&str) + Send + Sync>;
 type DiffHandler = Box<dyn Fn(ToolDiffSnapshot<'_>) + Send + Sync>;
 
@@ -29,6 +30,7 @@ pub struct ClientServices {
     pub(crate) initial: Option<Box<(crate::Method, NewSessionRequest)>>,
     pub(super) dialect: super::Dialect,
     pub(super) notices: Option<NoticeHandler>,
+    pub(super) titles: Option<TitleHandler>,
     pub(super) thoughts: Option<ThoughtHandler>,
     pub(super) diffs: Option<DiffHandler>,
     pub(super) plan: Option<super::extensions::PlanHandler>,
@@ -41,6 +43,27 @@ enum ProviderAction {
     Disable(DisableProviderRequest),
 }
 impl ClientServices {
+    /// Live title updates scoped to this native session. Omitted fields do
+    /// nothing, explicit null clears the title. Never broadcast title text.
+    pub fn on_session_title(
+        mut self,
+        send: impl Fn(&str, Option<&str>) + Send + Sync + 'static,
+    ) -> Self {
+        self.titles = Some(Box::new(send));
+        self
+    }
+
+    pub(super) fn observe_title(&self, id: &SessionId, update: &SessionUpdate) {
+        use agent_client_protocol::schema::MaybeUndefined;
+        if let (SessionUpdate::SessionInfoUpdate(info), Some(send)) = (update, &self.titles) {
+            match &info.title {
+                MaybeUndefined::Value(title) => send(&id.0, Some(title)),
+                MaybeUndefined::Null => send(&id.0, None),
+                _ => {}
+            }
+        }
+    }
+
     /// Observe only text explicitly published as a live ACP agent thought.
     /// This stream is separate from assistant output, SDK metadata and replay.
     pub fn on_agent_thought(mut self, send: impl Fn(&str) + Send + Sync + 'static) -> Self {

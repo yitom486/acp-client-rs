@@ -8,7 +8,7 @@ mod claude_mcp;
 pub use session::{FileCheckpoint, FileRewindResult};
 #[cfg(feature = "runtimes")]
 mod pi;
-pub use catalog::{BUILTINS, Dialect, Protocol, Runtime, lookup};
+pub use catalog::{BUILTINS, Dialect, LEGACY_ACP, Protocol, Runtime, lookup};
 #[cfg(feature = "runtimes")]
 mod capabilities;
 #[cfg(feature = "runtimes")]

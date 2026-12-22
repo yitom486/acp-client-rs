@@ -107,6 +107,50 @@ async fn automatic_mode_never_guesses_or_grants_persistent_access() {
 }
 
 #[tokio::test]
+async fn embedded_tool_call_marker_is_compatible_only_with_explicit_auto() {
+    let mut req = ask("run_command", "call_1", 1);
+    req["toolCall"]["title"] = json!("Get-ChildItem");
+    req["toolCall"]["rawInput"] = json!({"CommandLine":"Get-ChildItem","Cwd":"D:\\repo"});
+    req["toolCall"]["sessionUpdate"] = json!("tool_call");
+    let mut requests = vec![req.clone()];
+    for (pointer, value) in [
+        ("/toolCall/sessionUpdate", json!("tool_call_update")),
+        ("/toolCall/sessionUpdate", json!(true)),
+        ("/toolCall/other", json!("extension")),
+        ("/toolCall/rawInput/question", json!("continue?")),
+        ("/nonAutoApprovable", json!(true)),
+        ("/securityWarning", json!("confirm")),
+        (
+            "/options/2/_meta",
+            json!({"agy.security.warning":{"text":"confirm"}}),
+        ),
+        ("/options/0/kind", json!("allow_once")),
+        ("/options/2/kind", json!("allow_always")),
+    ] {
+        let mut other = req.clone();
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        other.pointer_mut(parent).unwrap()[field] = value;
+        requests.push(other);
+    }
+    let policy = Permissions::new(PermissionMode::Auto).with_reviewer(|r| async move {
+        assert!(r.params["toolCall"].get("sessionUpdate").is_some());
+        Some("no".into())
+    });
+    let answers = run(policy, vec![], &requests).await.unwrap();
+    assert_eq!(answers[0], "yes");
+    assert!(answers[1..].iter().all(|a| a == "no"), "{answers:?}");
+    for mode in [PermissionMode::Manual, PermissionMode::Session] {
+        let policy = Permissions::new(mode).with_reviewer(|_| async { Some("no".into()) });
+        assert_eq!(
+            run(policy, vec![], std::slice::from_ref(&req))
+                .await
+                .unwrap(),
+            ["no"]
+        );
+    }
+}
+
+#[tokio::test]
 async fn host_reviews_sensitive_extensions_and_must_select_an_offered_id() {
     let mut req = ask("read", "a", 1);
     req["securityWarning"] = json!("needs review");

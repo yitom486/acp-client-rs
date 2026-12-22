@@ -232,7 +232,7 @@ let options = SessionOptions {
 | --- | --- |
 | `Permissions::default()` | 手动模式。未匹配显式信任规则时咨询 `with_reviewer` 回调，未配置则取消 |
 | `Permissions::new(PermissionMode::Session)` | 重复请求的工具、输入、选项等完全相同，可复用本次连接上已明确批准的一次性选择。重连清空 |
-| `Permissions::new(PermissionMode::Auto)` | 对普通授权请求选择唯一的 `allow_once`。范围包含非 MCP 工具，例如 Agent 的命令执行。只应对可信 Agent 和工作区启用 |
+| `Permissions::new(PermissionMode::Auto)` | 对普通授权请求选择唯一的 `allow_once`。兼容 toolCall.sessionUpdate 为 tool_call 的嵌入式工具调用，其他未识别扩展或安全提示仍交给宿主审核。范围包含非 MCP 工具，例如 Agent 的命令执行。只应对可信 Agent 和工作区启用 |
 
 `trust_tool` 接受已配置的服务名与精确工具名，适合仅放行指定工具。自动决策遇到风险提示、未知扩展、交互提问或缺少唯一一次性选项时会交给宿主。全自动模式不会代答用户表单。两轮之间可用 `chat.set_permissions(Permissions::default())?` 替换当前宿主策略。成功后清除旧会话授权，规则无效时保留原策略。
 
