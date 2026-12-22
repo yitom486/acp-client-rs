@@ -20,7 +20,10 @@ fn native(dir: &Path, mode: &str) -> codex::Config {
 #[tokio::test]
 async fn list_without_creating_or_resuming_any_session() {
     let tmp = tempdir().unwrap();
-    let dir = tmp.path();
+    // Windows CI may use a short TEMP path. Give the peer the expanded
+    // directory while still exercising verbatim paths in the title lookup.
+    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let dir = root.as_path();
     let codex_dir = tempdir().unwrap();
     let config = native(codex_dir.path(), "life");
     for cursor in [None, Some("next")] {
