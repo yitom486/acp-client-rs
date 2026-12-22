@@ -22,8 +22,10 @@ async fn list_without_creating_or_resuming_any_session() {
     let tmp = tempdir().unwrap();
     // Windows CI may use a short TEMP path. Give the peer the expanded
     // directory while still exercising verbatim paths in the title lookup.
-    let root = dunce::canonicalize(tmp.path()).unwrap();
+    let root = tmp.path().canonicalize().unwrap();
     let dir = root.as_path();
+    #[cfg(windows)]
+    let dir = dunce::simplified(dir);
     let codex_dir = tempdir().unwrap();
     let config = native(codex_dir.path(), "life");
     for cursor in [None, Some("next")] {
