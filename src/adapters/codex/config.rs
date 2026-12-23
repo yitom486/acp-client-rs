@@ -55,6 +55,8 @@ type DetailSink = Box<dyn Fn(super::TurnDetail<'_>) + Send + Sync>;
 pub struct Config {
     /// Executable started directly with app-server --listen stdio://.
     pub program: PathBuf,
+    /// Trusted overrides for this App Server process only. Never sent as RPC parameters.
+    pub environment: std::collections::BTreeMap<String, String>,
     /// Optional model for both new and resumed threads.
     pub model: Option<String>,
     /// Optional native reasoning effort for every prompt.
@@ -88,6 +90,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             program: "codex".into(),
+            environment: Default::default(),
             model: None,
             effort: None,
             collaboration_mode: None,

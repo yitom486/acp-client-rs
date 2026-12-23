@@ -20,10 +20,6 @@ pub(super) struct Process {
     output: FramedRead<ChildStdout, LinesCodec>,
 }
 impl Process {
-    pub fn spawn(program: &Path, cwd: &Path, args: &[&str]) -> Result<Self, Error> {
-        Self::spawn_with_env(program, cwd, args, &[])
-    }
-
     pub fn spawn_with_env(
         program: &Path,
         cwd: &Path,

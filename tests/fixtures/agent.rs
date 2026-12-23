@@ -35,6 +35,21 @@ fn mode_options(current: &str) -> Value {
 fn main() {
     let dir = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let mode = std::env::args().nth(2).unwrap();
+    if mode == "mcp-handshake" {
+        let mut lines = io::stdin().lock().lines();
+        let request: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(request["method"], "initialize");
+        assert_eq!(std::env::var("PROJECT_PROBE").unwrap(), "server");
+        assert_eq!(std::env::var("PROJECT_ONLY").unwrap(), "project");
+        respond(
+            &request["id"],
+            json!({"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}),
+        );
+        let ack: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+        assert_eq!(ack["method"], "notifications/initialized");
+        fs::write(dir.join("probe-ok"), "ok").unwrap();
+        return;
+    }
     let lock = File::create(dir.join("alive")).unwrap();
     lock.try_lock().unwrap();
     let mut log = OpenOptions::new()

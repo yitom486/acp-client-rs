@@ -34,6 +34,9 @@ fn main() {
     let lock = File::create("alive").unwrap();
     lock.try_lock().unwrap();
     let mode = fs::read_to_string("mode").unwrap();
+    if let Ok(value) = std::env::var("FORGE_TEST_CHILD_MARKER") {
+        fs::write("child-marker", value).unwrap();
+    }
     let mut log = OpenOptions::new()
         .append(true)
         .create(true)

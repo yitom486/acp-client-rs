@@ -88,7 +88,7 @@ pub(super) async fn inspect<T>(
     if !cwd.is_absolute() {
         return Err(Error::RelativeDirectory);
     }
-    let mut wire = Wire::spawn(&config.program, cwd)?;
+    let mut wire = Wire::spawn(config, cwd)?;
     let result = timeout(config.limits.setup, async {
         let identity = initialize(&mut wire, config).await?;
         read(&mut wire, identity).await

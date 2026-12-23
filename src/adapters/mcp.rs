@@ -96,6 +96,70 @@ fn endpoint(url: &str, headers: &[HttpHeader]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Explicit health check for a trusted local server. Does not enumerate or invoke tools.
+/// Only handshake success is exposed to the host, never arbitrary server text.
+#[cfg(feature = "runtimes")]
+pub async fn probe_stdio(
+    server: &McpServerStdio,
+    cwd: &std::path::Path,
+    environment: &std::collections::BTreeMap<String, String>,
+) -> Result<(), Error> {
+    use super::jsonl::Process;
+    use serde_json::json;
+    use tokio::time::{Duration, timeout};
+    if !server.command.is_absolute() || !cwd.is_absolute() {
+        return Err(Error::Configuration);
+    }
+    validate(&[McpServer::Stdio(server.clone())], &McpCapabilities::new())?;
+    let args: Vec<_> = server.args.iter().map(String::as_str).collect();
+    let env: Vec<_> = environment
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(
+            server
+                .env
+                .iter()
+                .map(|e| (e.name.as_str(), e.value.as_str())),
+        )
+        .collect();
+    let mut process = Process::spawn_with_env(&server.command, cwd, &args, &env)?;
+    let handshake = timeout(Duration::from_secs(8), async {
+        process
+            .send(json!({"jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"acp-client","version":env!("CARGO_PKG_VERSION")}}}))
+            .await?;
+        loop {
+            let frame = process.read().await?;
+            if frame["jsonrpc"] != "2.0" {
+                return Err(Error::InvalidResponse);
+            }
+            if frame["method"].is_string() && frame.get("id").is_none() {
+                continue;
+            }
+            let result = &frame["result"];
+            if frame["id"] != 1
+                || frame.get("error").is_some()
+                || !result["capabilities"].is_object()
+                || !result["serverInfo"]["name"].is_string()
+                || !result["serverInfo"]["version"].is_string()
+                || !matches!(
+                    result["protocolVersion"].as_str(),
+                    Some("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25")
+                )
+            {
+                return Err(Error::InvalidResponse);
+            }
+            return process
+                .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await;
+        }
+    })
+    .await;
+    let _ = process.close().await;
+    handshake.map_err(|_| Error::TimedOut)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

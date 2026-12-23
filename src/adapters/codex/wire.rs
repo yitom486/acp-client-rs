@@ -42,12 +42,18 @@ pub(super) struct Request {
 }
 
 impl Wire {
-    pub fn spawn(program: &Path, cwd: &Path) -> Result<Self, Error> {
+    pub fn spawn(config: &super::Config, cwd: &Path) -> Result<Self, Error> {
+        let env: Vec<_> = config
+            .environment
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         Ok(Self {
-            endpoint: Endpoint::Direct(Process::spawn(
-                program,
+            endpoint: Endpoint::Direct(Process::spawn_with_env(
+                &config.program,
                 cwd,
                 &["app-server", "--listen", "stdio://"],
+                &env,
             )?),
             serial: Default::default(),
             events: Default::default(),

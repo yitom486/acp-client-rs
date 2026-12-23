@@ -295,7 +295,7 @@ async fn connect(
     mode: OpenMode<'_>,
 ) -> Result<(Wire, OpenedSession, String, Option<String>), Error> {
     let params = config.thread_params(cwd)?;
-    let mut wire = Wire::spawn(&config.program, cwd)?;
+    let mut wire = Wire::spawn(config, cwd)?;
     let setup = async {
         initialize(&mut wire, config).await?;
         attach(&mut wire, params, cwd, mode).await

@@ -240,6 +240,7 @@ pub struct ThreadGroup {
     chats: Vec<Conversation>,
     cwd: PathBuf,
     program: PathBuf,
+    environment: std::collections::BTreeMap<String, String>,
     experimental: bool,
     abandoned: HashSet<String>,
     usable: bool,
@@ -264,6 +265,7 @@ impl Conversation {
             server,
             cwd: self.cwd.clone(),
             program: self.config.program.clone(),
+            environment: self.config.environment.clone(),
             experimental: self.config.experimental(),
             chats: vec![self],
             abandoned: HashSet::new(),
@@ -365,7 +367,10 @@ impl ThreadGroup {
         if !self.live() {
             return Err(Error::SessionClosed);
         }
-        if config.program != self.program || (!self.experimental && config.experimental()) {
+        if config.program != self.program
+            || config.environment != self.environment
+            || (!self.experimental && config.experimental())
+        {
             return Err(Error::Configuration);
         }
         if let OpenMode::RestoreOnly(id) | OpenMode::RestoreOrCreate(id) = mode {

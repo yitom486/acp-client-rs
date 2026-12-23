@@ -2150,3 +2150,42 @@ async fn codex_completion_racing_interrupt_is_never_confirmed_cancelled() {
     assert_eq!(log.matches("turn/start").count(), 1);
     chat.disconnect().await.unwrap();
 }
+
+#[tokio::test]
+async fn project_stdio_probe_uses_child_env_and_completes_handshake() {
+    use acp_client::adapters::mcp::{self, EnvVariable, McpServerStdio};
+    let folder = tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let server = McpServerStdio::new("test", env!("CARGO_BIN_EXE_acp-test-agent"))
+        .args(vec![
+            root.to_string_lossy().into_owned(),
+            "mcp-handshake".into(),
+        ])
+        .env(vec![EnvVariable::new("PROJECT_PROBE", "server")]);
+    let env = [
+        ("PROJECT_PROBE".into(), "wrong".into()),
+        ("PROJECT_ONLY".into(), "project".into()),
+    ]
+    .into();
+    mcp::probe_stdio(&server, &root, &env).await.unwrap();
+    assert!(root.join("probe-ok").is_file());
+}
+#[tokio::test]
+async fn codex_environment_is_scoped_to_the_child() {
+    use acp_client::adapters::codex;
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("mode"), "desk-read").unwrap();
+    let mut config = codex::Config::default();
+    config.program = env!("CARGO_BIN_EXE_codex-test-server").into();
+    config
+        .environment
+        .insert("FORGE_TEST_CHILD_MARKER".into(), "scoped".into());
+    let before = std::env::var_os("FORGE_TEST_CHILD_MARKER");
+    codex::list_models(&config, &root).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("child-marker")).unwrap(),
+        "scoped"
+    );
+    assert_eq!(std::env::var_os("FORGE_TEST_CHILD_MARKER"), before);
+}
