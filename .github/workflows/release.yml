@@ -48,6 +48,8 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   package:
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -56,6 +58,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: "false"
+          save-if: ${{ github.ref_type == 'branch' }}
       - name: Verify packaged sources without uploading to crates.io
         run: cargo publish --dry-run --locked --registry crates-io --features runtimes
       - name: Build the downloadable archive and verify its source revision
@@ -63,7 +69,8 @@ jobs:
           VERSION: ${{ inputs.version }}
         shell: bash
         run: |
-          cargo package --locked --features runtimes
+          # The dry run above has already compiled the packaged sources.
+          cargo package --locked --features runtimes --no-verify
           crate="acp-client-$VERSION"
           tar -xOf "target/package/$crate.crate" "$crate/.cargo_vcs_info.json" |
             jq -e --arg sha "$GITHUB_SHA" '.git.sha1 == $sha and (.git.dirty != true)'
