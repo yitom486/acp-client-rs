@@ -420,3 +420,28 @@ async fn ephemeral_threads_send_ephemeral_true_and_unsubscribe_cleanly() {
         ]
     );
 }
+
+#[tokio::test]
+async fn codex_retry_error_publishes_retry_notice() {
+    use acp_client::adapters::events::{Notice, SessionEvent};
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut chat = Conversation::open(fixture(dir, "normal"), dir, OpenMode::New)
+        .await
+        .unwrap();
+    let mut events = chat.subscribe();
+    let mut text = String::new();
+    chat.prompt("retry", |chunk| text.push_str(chunk))
+        .await
+        .unwrap();
+    assert_eq!(text, "draftfinal");
+    let mut saw_retry = false;
+    while let Ok(ev) = events.try_recv() {
+        if ev == SessionEvent::Notice(Notice::Retry) {
+            saw_retry = true;
+        }
+    }
+    assert!(saw_retry, "expected SessionEvent::Notice(Notice::Retry)");
+    chat.disconnect().await.unwrap();
+    released(dir).await;
+}

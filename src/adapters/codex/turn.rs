@@ -252,6 +252,13 @@ impl Conversation {
                         Err(Error::InvalidResponse)
                     }
                 };
+            } else if method == "error"
+                && params["willRetry"] == true
+                && (matches || (params["threadId"] == *thread && params["turnId"].is_null()))
+            {
+                output.items.clear();
+                self.events
+                    .publish(SessionEvent::Notice(crate::adapters::events::Notice::Retry));
             } else if matches {
                 if method.starts_with("item/")
                     || matches!(
@@ -394,6 +401,7 @@ async fn begin(
                         | "item/commandExecution/outputDelta"
                         | "item/fileChange/outputDelta"
                         | "item/fileChange/patchUpdated"
+                        | "error"
                         | "turn/completed"
                 )
             )

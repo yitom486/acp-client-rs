@@ -591,6 +591,19 @@ fn main() {
                     continue;
                 }
                 match text {
+                    "retry" => {
+                        delta("saved", &turn, "draft");
+                        send(
+                            json!({"method":"error","params":{"threadId":"saved","turnId":turn,"willRetry":true,"message":"transient"}}),
+                        );
+                        send(
+                            json!({"method":"item/agentMessage/delta","params":{"threadId":"saved","turnId":turn,"itemId":"final","delta":"final"}}),
+                        );
+                        send(
+                            json!({"method":"item/completed","params":{"threadId":"saved","turnId":turn,"item":{"type":"agentMessage","id":"final","text":"final"}}}),
+                        );
+                        end(&turn, "completed");
+                    }
                     "early" => {
                         delta("different", &turn, "private");
                         delta("saved", "wrong", "private");
