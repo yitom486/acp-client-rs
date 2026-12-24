@@ -151,6 +151,43 @@ async fn embedded_tool_call_marker_is_compatible_only_with_explicit_auto() {
 }
 
 #[tokio::test]
+async fn explicit_null_optional_fields_and_empty_meta_are_auto_approved_without_weakening_guards() {
+    let mut benign = ask("run_command", "call_nulls", 1);
+    benign["_meta"] = json!({});
+    benign["kind"] = json!(null);
+    benign["nonAutoApprovable"] = json!(null);
+    benign["securityWarning"] = json!(null);
+    benign["toolCall"]["sessionUpdate"] = json!("tool_call");
+    benign["toolCall"]["_meta"] = json!({});
+    benign["toolCall"]["rawOutput"] = json!(null);
+    benign["toolCall"]["content"] = json!(null);
+    benign["toolCall"]["status"] = json!(null);
+    benign["toolCall"]["locations"] = json!([{"path": "src/main.rs", "line": null, "_meta": {}}]);
+    benign["options"][0]["_meta"] = json!(null);
+    benign["options"][2]["_meta"] = json!({});
+
+    let mut with_warning_meta = benign.clone();
+    with_warning_meta["options"][2]["_meta"] = json!({"agy.security.warning": {"text": "confirm"}});
+
+    let mut with_unknown_field = benign.clone();
+    with_unknown_field["toolCall"]["unknownFlag"] = json!(true);
+
+    let mut with_bad_type = benign.clone();
+    with_bad_type["toolCall"]["name"] = json!(123);
+
+    let policy =
+        Permissions::new(PermissionMode::Auto).with_reviewer(|_| async { Some("no".into()) });
+    let answers = run(
+        policy,
+        vec![],
+        &[benign, with_warning_meta, with_unknown_field, with_bad_type],
+    )
+    .await
+    .unwrap();
+    assert_eq!(answers, ["yes", "no", "no", "no"]);
+}
+
+#[tokio::test]
 async fn host_reviews_sensitive_extensions_and_must_select_an_offered_id() {
     let mut req = ask("read", "a", 1);
     req["securityWarning"] = json!("needs review");

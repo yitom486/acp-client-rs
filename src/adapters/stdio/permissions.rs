@@ -225,17 +225,95 @@ impl Approvals {
     }
 }
 
+fn has_nonempty_meta(meta: Option<&agent_client_protocol::v1::schema::Meta>) -> bool {
+    meta.is_some_and(|m| !m.is_empty())
+}
+
+fn strip_optional_nulls(obj: &mut serde_json::Map<String, Value>, fields: &[&str]) {
+    for &field in fields {
+        if obj.get(field).is_some_and(Value::is_null) {
+            obj.remove(field);
+        }
+    }
+}
+
+fn strip_empty_meta(obj: &mut serde_json::Map<String, Value>) {
+    if obj
+        .get("_meta")
+        .is_some_and(|v| v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty))
+    {
+        obj.remove("_meta");
+    }
+}
+
+fn normalize_standard_params(params: &Value) -> Value {
+    let mut normalized = params.clone();
+    let Some(root) = normalized.as_object_mut() else {
+        return normalized;
+    };
+    strip_empty_meta(root);
+    strip_optional_nulls(root, &["kind", "nonAutoApprovable", "securityWarning"]);
+    if let Some(call) = root.get_mut("toolCall").and_then(Value::as_object_mut) {
+        strip_empty_meta(call);
+        strip_optional_nulls(
+            call,
+            &[
+                "kind",
+                "status",
+                "title",
+                "name",
+                "content",
+                "locations",
+                "rawInput",
+                "rawOutput",
+            ],
+        );
+        if let Some(locations) = call.get_mut("locations").and_then(Value::as_array_mut) {
+            for loc in locations {
+                if let Some(obj) = loc.as_object_mut() {
+                    strip_empty_meta(obj);
+                    strip_optional_nulls(obj, &["line"]);
+                }
+            }
+        }
+        if let Some(content) = call.get_mut("content").and_then(Value::as_array_mut) {
+            for item in content {
+                if let Some(obj) = item.as_object_mut() {
+                    strip_empty_meta(obj);
+                    strip_optional_nulls(obj, &["oldText"]);
+                }
+            }
+        }
+    }
+    if let Some(options) = root.get_mut("options").and_then(Value::as_array_mut) {
+        for opt in options {
+            if let Some(obj) = opt.as_object_mut() {
+                strip_empty_meta(obj);
+            }
+        }
+    }
+    normalized
+}
+
 // Unknown extension fields, questions and security metadata need host review.
 // Never infer the identity of a trusted tool from a human-readable title.
 fn ordinary(review: &Review, mode: PermissionMode) -> bool {
     let params = &review.params;
     if review.is_question()
-        || params.get("kind").is_some_and(|v| v != "permission")
-        || params.get("nonAutoApprovable").is_some_and(|v| v != false)
+        || params
+            .get("kind")
+            .is_some_and(|v| !v.is_null() && v != "permission")
+        || params
+            .get("nonAutoApprovable")
+            .is_some_and(|v| !v.is_null() && v != false)
         || !params["securityWarning"].is_null()
-        || review.request.meta.is_some()
-        || review.request.tool_call.meta.is_some()
-        || review.request.options.iter().any(|o| o.meta.is_some())
+        || has_nonempty_meta(review.request.meta.as_ref())
+        || has_nonempty_meta(review.request.tool_call.meta.as_ref())
+        || review
+            .request
+            .options
+            .iter()
+            .any(|o| has_nonempty_meta(o.meta.as_ref()))
     {
         return false;
     }
@@ -244,18 +322,20 @@ fn ordinary(review: &Review, mode: PermissionMode) -> bool {
     let Ok(mut standard) = serde_json::to_value(&review.request) else {
         return false;
     };
+    let normalized = normalize_standard_params(params);
+    standard = normalize_standard_params(&standard);
     for key in ["kind", "nonAutoApprovable", "securityWarning"] {
-        if let Some(value) = params.get(key) {
+        if let Some(value) = normalized.get(key) {
             standard[key] = value.clone();
         }
     }
     // Antigravity embeds a tool_call event in the permission request. Its
     // discriminator is not part of ToolCallUpdate. Accept only this exact
     // marker for explicit Auto, preserving all other fields for comparison.
-    if mode == PermissionMode::Auto && params["toolCall"]["sessionUpdate"] == "tool_call" {
+    if mode == PermissionMode::Auto && normalized["toolCall"]["sessionUpdate"] == "tool_call" {
         standard["toolCall"]["sessionUpdate"] = Value::from("tool_call");
     }
-    standard == *params
+    standard == normalized
 }
 
 pub(super) async fn respond(
