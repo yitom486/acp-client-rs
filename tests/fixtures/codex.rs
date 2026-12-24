@@ -168,6 +168,10 @@ fn main() {
             "thread/delete" if std::path::Path::new("referenced").exists() => {
                 send(json!({"id":id,"error":{"code":-32600,"message":"referenced parent"}}))
             }
+            "thread/unsubscribe" if mode == "ephemeral" => {
+                assert_eq!(p["threadId"], "saved");
+                ok(id, json!({"status": "unsubscribed"}));
+            }
             "thread/unsubscribe" | "thread/archive" | "thread/delete" if mode == "life" => {
                 assert_eq!(p["threadId"], "saved");
                 ok(
@@ -247,8 +251,10 @@ fn main() {
             }
             "thread/start" | "thread/resume" => {
                 if method == "thread/start" {
-                    assert_eq!(p["ephemeral"], false);
-                    fs::write("saved", "thread").unwrap();
+                    assert_eq!(p["ephemeral"], mode == "ephemeral");
+                    if mode != "ephemeral" {
+                        fs::write("saved", "thread").unwrap();
+                    }
                 } else {
                     assert_eq!(p["excludeTurns"], true);
                     assert!(p.get("ephemeral").is_none());

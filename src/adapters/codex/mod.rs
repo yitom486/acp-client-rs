@@ -45,6 +45,7 @@ use wire::Wire;
 struct Backend<'a> {
     wire: &'a mut Wire,
     params: Value,
+    ephemeral: bool,
     model: Option<String>,
     provider: Option<String>,
 }
@@ -61,7 +62,7 @@ impl SessionBackend for Backend<'_> {
         let mut params = self.params.clone();
         let method = match request {
             Request::New => {
-                params["ephemeral"] = json!(false);
+                params["ephemeral"] = json!(self.ephemeral);
                 "thread/start"
             }
             Request::Resume(id) => {
@@ -298,7 +299,7 @@ async fn connect(
     let mut wire = Wire::spawn(config, cwd)?;
     let setup = async {
         initialize(&mut wire, config).await?;
-        attach(&mut wire, params, cwd, mode).await
+        attach(&mut wire, params, config.ephemeral, cwd, mode).await
     };
     let (opened, model, provider) = timeout(config.limits.setup, setup)
         .await
@@ -309,12 +310,14 @@ async fn connect(
 async fn attach(
     wire: &mut Wire,
     params: Value,
+    ephemeral: bool,
     cwd: &Path,
     mode: OpenMode<'_>,
 ) -> Result<(OpenedSession, String, Option<String>), Error> {
     let mut backend = Backend {
         wire,
         params,
+        ephemeral,
         model: None,
         provider: None,
     };

@@ -394,3 +394,29 @@ async fn standalone_model_catalog_pages_without_opening_threads() {
     );
     released(dir).await;
 }
+
+#[tokio::test]
+async fn ephemeral_threads_send_ephemeral_true_and_unsubscribe_cleanly() {
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path();
+    let mut config = fixture(dir, "ephemeral");
+    config.ephemeral = true;
+    let mut chat = Conversation::open(config, dir, OpenMode::New)
+        .await
+        .unwrap();
+    assert_eq!(chat.opened().id, "saved");
+    assert!(!dir.join("saved").exists());
+    chat.close().await.unwrap();
+    chat.disconnect().await.unwrap();
+    released(dir).await;
+    assert_eq!(
+        log(dir),
+        [
+            "initialize",
+            "initialized",
+            "thread/start",
+            "thread/unsubscribe",
+            "eof"
+        ]
+    );
+}

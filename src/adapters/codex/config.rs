@@ -69,6 +69,9 @@ pub struct Config {
     pub sandbox: Sandbox,
     /// Whether Codex may ask for approval.
     pub approval: ApprovalPolicy,
+    /// Start new threads as ephemeral (`ephemeral: true`, no on-disk rollout).
+    /// Applies to `thread/start` only; ignored on `thread/resume`.
+    pub ephemeral: bool,
     /// Optional native stdio and HTTP MCP overrides.
     pub mcp_servers: Vec<McpServer>,
     /// Setup, turn, output and cancellation limits.
@@ -97,6 +100,7 @@ impl Default for Config {
             experimental_queue: false,
             sandbox: Sandbox::default(),
             approval: ApprovalPolicy::default(),
+            ephemeral: false,
             mcp_servers: vec![],
             limits: Limits::default(),
             reviewer: None,

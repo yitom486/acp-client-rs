@@ -390,7 +390,7 @@ impl ThreadGroup {
             .drive(async {
                 tokio::time::timeout(
                     config.limits.setup,
-                    attach(&mut wire, params, &self.cwd, mode),
+                    attach(&mut wire, params, config.ephemeral, &self.cwd, mode),
                 )
                 .await
                 .map_err(|_| Error::TimedOut)?
